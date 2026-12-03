@@ -5,7 +5,7 @@ All notable changes to GPTPS are recorded here. Format follows
 semantic versioning; the ABI version (`GPTPS_ABI_VERSION_*`) moves independently of
 the release version and is documented in `include/gptps.h`.
 
-## [Unreleased]
+## [1.15.1] - 2026-12-03
 
 The dashboard fits the terminal: every frame of every pane, at any size and with any
 text. This is a patch release: no API, setting or default changes, and the core is
