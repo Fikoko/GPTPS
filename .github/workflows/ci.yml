@@ -347,8 +347,10 @@ jobs:
           cd build-werror
           cc=$(ninja -t commands test_tui_fit | grep -- '-c .*test_tui_fit\.c' | tail -1)
           ln=$(ninja -t commands test_tui_fit | tail -1)
+          cc="${cc//\\//}"; ln="${ln//\\//}"
           echo "compile: $cc"; echo "link: $ln"
-          for f in "" -fno-inline -fno-inline-functions -fno-inline-small-functions -fno-ipa-cp -fno-ipa-sra \
+          for f in "" -fno-ipa-cp -fno-ipa-cp-clone -fno-ipa-vrp -fno-ipa-bit-cp -fno-inline \
+                   -fno-inline-functions -fno-inline-small-functions -fno-ipa-sra \
                    -fno-ipa-modref -fno-ipa-pure-const -fno-tree-vrp -fno-strict-aliasing -fno-tree-pre \
                    -fno-tree-vectorize -fno-tree-slp-vectorize -fno-tree-ccp -fno-tree-dse -fno-tree-dominator-opts \
                    -fno-optimize-strlen -fno-tree-loop-distribute-patterns -fno-builtin -fno-peel-loops \
@@ -362,6 +364,8 @@ jobs:
           cd ..; awk '/^rows_marker[.a-z0-9]*:/,/\.seh_endproc/' tfit.s | head -200
           awk '/^u8_fit_n[.a-z0-9]*:/,/\.seh_endproc/' tfit.s | head -120
           grep -n "^rows_marker\|^u8_fit_n\|^frame_fit\|^u8_width\|^u8_in" tfit.s
+          echo "== callers of rows_marker"; grep -n -B60 "call[[:space:]]*rows_marker" tfit.s | head -500
+          echo "== fit functions"; grep -n "^[a-z_]*fit[a-z_.0-9]*:\|^tui_finish\|call[[:space:]]*frame_fit\|call[[:space:]]*line_fit" tfit.s | head -80
       - name: Test (-Werror)
         run: ctest --test-dir build-werror --output-on-failure --no-tests=error
       # Exercise the installed CMake exports on Windows, not just in-tree targets.
