@@ -131,6 +131,21 @@ static gptps_status fail_fn(gptps_ctx *c, void *u) { (void)c; (void)u; return GP
 #define FULL "\xef\xbc\xa1\xef\xbc\xa2\xef\xbc\xa3"                        /* fullwidth ABC */
 
 static char names[34][96];
+/* On a failed frame comparison, print what was there, escaped, so a platform that differs
+ * says how (the Windows -O2 leg of CI saw these two differ once). */
+static void show(const char *what, const char *got)
+{
+    const unsigned char *u = (const unsigned char *)got;
+    printf("  %s: \"", what);
+    for (; *u; ++u) {
+        if (*u == '\n') printf("\\n");
+        else if (*u == 0x1b) printf("\\e");
+        else if (*u < 32 || *u >= 127) printf("\\x%02x", *u);
+        else putchar(*u);
+    }
+    printf("\"\n");
+}
+
 static void make_names(void)
 {
     int k;
@@ -396,12 +411,14 @@ static void test_frame_fit_unit(void)
     {
         static const char want[] = "title\n1\n\x1b[2m\xe2\x80\xa6 7 more lines (a taller terminal shows them)\x1b[0m\n";
         CHECK(strncmp(b, want, sizeof want - 1) == 0);
+        if (strncmp(b, want, sizeof want - 1) != 0) { show("got", b); show("want", want); }
     }
     CHECK(strstr(b, "keys:") != NULL && strstr(b, "q quit\n") != NULL);
     /* no "keys:": the last line kept */
     strcpy(b, "a\nb\nc\nd\ne\nlast\n");
     frame_fit(b, sizeof b, strlen(b), 80, 4, 0, 0);
     CHECK(strcmp(b, "a\n... 4 more lines (a taller terminal shows them)\nlast\n") == 0);
+    if (strcmp(b, "a\n... 4 more lines (a taller terminal shows them)\nlast\n") != 0) show("got", b);
     /* a buffer with no room for the marker's words: shorter words, then more lines go */
     strcpy(b, "a\nb\nc\nd\ne\nf\ng\nh\n\n\n\n\n\n\n\nkeys: x\n");
     n = strlen(b);
