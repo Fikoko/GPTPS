@@ -496,10 +496,13 @@ static size_t tui_clean(const char *s, size_t n, char *out, size_t cap, int maxc
 }
 
 /* The number of bytes of s (already clean) that fit in `cols` columns. */
-static size_t u8_fit(const char *s, int cols)
+static size_t u8_fit_n(const char *s, size_t n, int cols);
+static size_t u8_fit(const char *s, int cols) { return u8_fit_n(s, strlen(s), cols); }
+/* u8_fit over s[0..n), the length given (a caller that built s knows it). */
+static size_t u8_fit_n(const char *s, size_t n, int cols)
 {
     const unsigned char *u = (const unsigned char *)s;
-    size_t i = 0, n = strlen(s);
+    size_t i = 0;
     int used = 0;
     while (i < n) {
         uint32_t cp = 0;
@@ -1836,7 +1839,10 @@ static size_t rows_marker(char *out, size_t cap, unsigned long more, int W, int 
     for (k = nl; k > 0; --k) txt[tl++] = num[k - 1];  /* the digits, most significant first */
     memcpy(txt + tl, WORDS[variant], strlen(WORDS[variant])); tl += strlen(WORDS[variant]);
     txt[tl] = 0;
-    n = u8_fit(txt, W);                              /* the bytes that fit W columns */
+    /* the bytes that fit W columns - over the length just built, not strlen(txt): CI's
+     * MSYS2 gcc 15 -O2 measured this buffer one character long once inlined (twice, with
+     * snprintf and with the copies), cutting the marker to its first character */
+    n = u8_fit_n(txt, tl, W);
     if (!cap) return 0;
     k = strlen(on);  if (o + k < cap) { memcpy(out + o, on, k);  o += k; }
     if (o + n < cap) { memcpy(out + o, txt, n); o += n; }
