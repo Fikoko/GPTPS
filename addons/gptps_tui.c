@@ -1821,11 +1821,22 @@ static int line_is_keys(const char *s, size_t n)
     return n - i >= 5 && memcmp(s + i, "keys:", 5) == 0;
 }
 
-/* The rows' marker for `more` lines cut, fitted to W, into out; its bytes. Built with
- * plain copies, no printf: on CI's Windows -O2 leg (MSYS2 gcc 15, mingw's snprintf) the
- * snprintf'd text came back cut after its first character once frame_fit was inlined
- * with constant arguments - a string-length folding the copies below cannot meet. */
-static size_t rows_marker(char *out, size_t cap, unsigned long more, int W, int uni, int color, int variant)
+/* Kept out of GCC's interprocedural passes. MSYS2's gcc 16.2 at -O2/-O3 (x86_64, UCRT)
+ * cloned this function (rows_marker.constprop.0, cap folded to 160) and in the clone
+ * called u8_fit_n with the constant 1 instead of W - which the callers pass as 80, 10, or
+ * frame_fit's W clamped to [1, INT_MAX] - so the marker came out one character wide. The
+ * code has no undefined behaviour that allows it (ASan/UBSan clean; gcc 13/14, clang 18,
+ * MSVC and mingw gcc 13 agree); the clone's own assembly ignores the W register. noipa
+ * costs nothing here: the marker is built once per cut frame. tests/test_tui_fit.c's
+ * frame_fit cases catch a recurrence. */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+#define TUI_NOIPA __attribute__((noipa))
+#else
+#define TUI_NOIPA
+#endif
+
+/* The rows' marker for `more` lines cut, fitted to W, into out; its bytes. */
+static TUI_NOIPA size_t rows_marker(char *out, size_t cap, unsigned long more, int W, int uni, int color, int variant)
 {
     static const char *const WORDS[3] = { " more lines (a taller terminal shows them)", " more lines", "" };
     const char *dots = uni ? "\xe2\x80\xa6" : "...";
@@ -1839,10 +1850,7 @@ static size_t rows_marker(char *out, size_t cap, unsigned long more, int W, int 
     for (k = nl; k > 0; --k) txt[tl++] = num[k - 1];  /* the digits, most significant first */
     memcpy(txt + tl, WORDS[variant], strlen(WORDS[variant])); tl += strlen(WORDS[variant]);
     txt[tl] = 0;
-    /* the bytes that fit W columns - over the length just built, not strlen(txt): CI's
-     * MSYS2 gcc 15 -O2 measured this buffer one character long once inlined (twice, with
-     * snprintf and with the copies), cutting the marker to its first character */
-    n = u8_fit_n(txt, tl, W);
+    n = u8_fit_n(txt, tl, W);                        /* the bytes that fit W columns */
     if (!cap) return 0;
     k = strlen(on);  if (o + k < cap) { memcpy(out + o, on, k);  o += k; }
     if (o + n < cap) { memcpy(out + o, txt, n); o += n; }

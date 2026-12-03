@@ -58,6 +58,11 @@ unchanged (ABI 2.11).
   9. The rule under the title.
 
   The settings and detail panes drop their details block before the list goes below 3 rows.
+- **The rows marker is full width with MSYS2 gcc 16.** At -O2/-O3, gcc 16.2 (x86_64,
+  UCRT) cloned the marker's builder and passed the constant 1 in place of the terminal's
+  width, so the marker shrank to "…". The builder is now kept out of GCC's
+  interprocedural passes (`noipa`, GCC 8 and later). This costs nothing measurable: it
+  runs once per cut frame. Other compilers are unaffected.
 
 ### Tests
 
