@@ -338,7 +338,7 @@ jobs:
       # TEMPORARY (1.15.1 diagnosis): which gcc optimization cuts tui_fit's rows marker
       # to one character on this toolchain. Rebuilds that one test per flag; removed again
       # once the cause is known.
-      - name: TEMP gcc 16 IPA probe (fixed and stripped source, several flag sets)
+      - name: TEMP gcc 16 IPA probe (with and without the pragma; full suite -O3 -fno-inline)
         continue-on-error: true
         shell: msys2 {0}
         run: |
@@ -346,19 +346,21 @@ jobs:
           gcc --version | head -1
           mkdir -p old/tests old/addons
           cp tests/test_tui_fit.c tests/test_tui_unit.c old/tests/; cp addons/*.h old/addons/
-          sed 's/^#define TUI_NOIPA __attribute__((noipa))$/#define TUI_NOIPA/' addons/gptps_tui.c > old/addons/gptps_tui.c
+          grep -v 'pragma GCC optimize("no-ipa-bit-cp")' addons/gptps_tui.c > old/addons/gptps_tui.c
+          echo "pragma lines: fixed=$(grep -c 'no-ipa-bit-cp")' addons/gptps_tui.c) stripped=$(grep -c 'no-ipa-bit-cp")' old/addons/gptps_tui.c)"
           lib=build-werror/libgptps.a
           for src in addons old/addons; do
-            for f in "-O3" "-O3 -fno-inline" "-O3 -fno-inline -fno-ipa-bit-cp" "-O3 -fno-inline -fno-ipa-cp" \
-                     "-O2" "-Os" "-O1" "-O3 -flto"; do
+            for f in "-O3" "-O3 -fno-inline" "-O2" "-Os" "-O3 -flto" "-O3 -fno-inline -flto"; do
               t=tests; [ $src = old/addons ] && t=old/tests
-              if gcc -std=c99 $f -DNDEBUG -Iinclude -I$src $t/test_tui_fit.c "$lib" -o tfit.exe 2>err.txt; then
+              if gcc -std=c99 $f -DNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude -I$src $t/test_tui_fit.c "$lib" -o tfit.exe 2>err.txt; then
                 ./tfit.exe > out.txt 2>/dev/null; r=$(grep -c "^FAIL" out.txt)
-                echo "[$src] [$f]: FAIL lines=$r"; [ "$r" != 0 ] && grep "^FAIL\|^  got\|^  want" out.txt | sort | uniq -c | sort -rn | head -8
+                echo "[$src] [$f]: FAIL lines=$r"
               else echo "[$src] [$f]: build failed: $(head -3 err.txt)"; fi
             done
           done
-          gcc -std=c99 -O3 -fno-inline -DNDEBUG -Iinclude -Iaddons tests/test_tui_unit.c "$lib" -o tunit.exe && ./tunit.exe 2>&1 | grep -v "^\[gptps\]" | tail -5
+          cmake -S . -B build-noinl -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-std=c99 -O3 -fno-inline" > /dev/null && \
+            cmake --build build-noinl > build-noinl.txt 2>&1; echo "noinline build rc=$?"
+          ctest --test-dir build-noinl --output-on-failure -j2 2>&1 | grep -E "tests passed|\*\*\*|^FAIL" | head -30
       - name: Test (-Werror)
         run: ctest --test-dir build-werror --output-on-failure --no-tests=error
       # Exercise the installed CMake exports on Windows, not just in-tree targets.

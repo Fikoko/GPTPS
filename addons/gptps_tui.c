@@ -23,6 +23,20 @@
 #include <stdio.h>
 #include <errno.h>
 
+/* GCC 16: no IPA known-bits propagation in this file. MSYS2's gcc 16.2 (x86_64, UCRT)
+ * miscompiles it here: at -O3 it cloned rows_marker and, in the clone, used the constant
+ * 1 for the width the callers pass (80, 10, or frame_fit's W clamped to [1, INT_MAX]) -
+ * the "N more lines" marker came out one character wide; at -O3 -fno-inline more clones
+ * went wrong (frame_small, the key legend). -fno-ipa-bit-cp (or -fno-ipa-cp) alone makes
+ * every case right, and the code has no undefined behaviour that allows it (ASan/UBSan
+ * clean; gcc 13/14, clang 18, MSVC, mingw gcc 13 agree). Scoped with push/pop, so a file
+ * that #includes this one keeps its own options; tests/test_tui_fit.c catches a recurrence. */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 16
+#  pragma GCC push_options
+#  pragma GCC optimize("no-ipa-bit-cp")
+#  define TUI_GCC_OPTIONS_PUSHED 1
+#endif
+
 /* ---- portable mutex + tty + terminal control ---- */
 /* TUI_LOCK_HOOK(m, d): a test that compiles this file in may define it to follow a lock
  * (d = +1 when m is taken, -1 before it is let go) - tests/test_tui_arm.c checks with it
@@ -1821,22 +1835,8 @@ static int line_is_keys(const char *s, size_t n)
     return n - i >= 5 && memcmp(s + i, "keys:", 5) == 0;
 }
 
-/* Kept out of GCC's interprocedural passes. MSYS2's gcc 16.2 at -O2/-O3 (x86_64, UCRT)
- * cloned this function (rows_marker.constprop.0, cap folded to 160) and in the clone
- * called u8_fit_n with the constant 1 instead of W - which the callers pass as 80, 10, or
- * frame_fit's W clamped to [1, INT_MAX] - so the marker came out one character wide. The
- * code has no undefined behaviour that allows it (ASan/UBSan clean; gcc 13/14, clang 18,
- * MSVC and mingw gcc 13 agree); the clone's own assembly ignores the W register. noipa
- * costs nothing here: the marker is built once per cut frame. tests/test_tui_fit.c's
- * frame_fit cases catch a recurrence. */
-#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
-#define TUI_NOIPA __attribute__((noipa))
-#else
-#define TUI_NOIPA
-#endif
-
 /* The rows' marker for `more` lines cut, fitted to W, into out; its bytes. */
-static TUI_NOIPA size_t rows_marker(char *out, size_t cap, unsigned long more, int W, int uni, int color, int variant)
+static size_t rows_marker(char *out, size_t cap, unsigned long more, int W, int uni, int color, int variant)
 {
     static const char *const WORDS[3] = { " more lines (a taller terminal shows them)", " more lines", "" };
     const char *dots = uni ? "\xe2\x80\xa6" : "...";
@@ -6682,3 +6682,8 @@ void gptps_tui_snapshot(gptps_tui *t)
     fputs(f.b, t->cfg.out); fputc('\n', t->cfg.out); fflush(t->cfg.out);
     rt_free(t, f.b, f.cap);
 }
+
+#ifdef TUI_GCC_OPTIONS_PUSHED
+#  pragma GCC pop_options
+#  undef TUI_GCC_OPTIONS_PUSHED
+#endif
