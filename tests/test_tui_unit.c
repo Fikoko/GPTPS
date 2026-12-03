@@ -2171,8 +2171,15 @@ static void test_journals(void)
     CHECK(h.problems_held == 3 && h.activity_held == 4);   /* the failures are still there */
     gptps_tui_render(t, frame, sizeof frame);
     CHECK(strstr(frame, "RECENT  996 not shown") != NULL);
-    CHECK(occurs(frame, "QUEUED") == 4 && occurs(frame, "FAILED") == 0);   /* newest 4 lines: activity */
+    /* 1.15.1: RECENT shows every record both journals hold when the terminal has the room
+     * (1.15.0 showed the larger journal's size, 4 lines: the newest activity only, and the
+     * retained failures were out of view - the bug a user's screenshot showed) */
+    CHECK(occurs(frame, "QUEUED") == 4 && occurs(frame, "FAILED") == 3);
     CHECK(strstr(frame, "lost:") == NULL);               /* an activity loss is not a lost problem */
+    t->rows = 16;                                        /* short of room: the problems keep half of it */
+    gptps_tui_render(t, frame, sizeof frame);
+    CHECK(occurs(frame, "FAILED") >= 1 && occurs(frame, "FAILED") + occurs(frame, "QUEUED") < 7);
+    t->rows = 60;
     for (i = 0; i < 4; ++i) CHECK(gptps_tui_press(t, 'k') == 2);
     gptps_tui_render(t, frame, sizeof frame);            /* scrolled back: the failures, kept */
     CHECK(occurs(frame, "FAILED") == 3 && strstr(frame, "not shown") == NULL);
@@ -2596,35 +2603,46 @@ static void test_header(void)
 }
 
 /* 43) run's and snapshot's frame grows to what it needs, to 256 KiB (16 KiB cut a tall
- * colour frame); past that the cut is visible and counted */
+ * colour frame); past that the cut is visible and counted. 1.15.1: the frame was made big
+ * with a 40000-character title, which every pane now fits to the width (a long title
+ * wrapped every pane but the dashboard's); the settings pane's rows - 1100 settings with a
+ * 252-byte value each, on a tall terminal - make it big instead. */
 static void test_frame_grows(void)
 {
-    static char title[300000];
+    static char small[64];
     gptps *e = open_manual(); gptps_tui *t; gptps_tui_config c; FILE *out;
     long n;
-    char tail[64];
+    int i;
+    char tail[64], key[32], val[256];
     if (!e) return;
+    for (i = 0; i < 84; ++i) memcpy(val + 3 * i, "\xe4\xb8\xad", 3);   /* 84 wide characters */
+    val[252] = 0;
+    for (i = 0; i < 1100; ++i) {
+        snprintf(key, sizeof key, "big.k%04d", i);
+        CHECK(gptps_define_global(e, key, GPTPS_SETTING_STRING, val, NULL, 0) == GPTPS_OK);
+    }
     out = tmpfile();
     memset(&c, 0, sizeof c);
-    c.struct_size = sizeof c; c.out = out; c.title = title;
-    memset(title, 'x', 40000); title[40000] = 0;         /* a frame of ~40 KiB */
+    c.struct_size = sizeof c; c.out = out;
     t = out ? gptps_tui_install(e, &c) : NULL;
     CHECK(t != NULL);
     if (t) {
-        gptps_tui_snapshot(t);
+        mu_lock(&t->rmu); t->cols = 200; t->rows = 200; mu_unlock(&t->rmu);
+        t->pane = TUI_PANE_SETTINGS;
+        gptps_tui_snapshot(t);                           /* ~190 rows of ~290 bytes */
         n = ftell(out);
         CHECK(n > 40000 && health(t).frames_truncated == 0);
         fseek(out, n - 40, SEEK_SET);
         CHECK(fread(tail, 1, 40, out) == 40);
         tail[40] = 0;
         CHECK(strstr(tail, "q quit") != NULL);           /* all of it: the legend, at the end */
-        memset(title, 'y', sizeof title - 1); title[sizeof title - 1] = 0;   /* past the cap */
+        mu_lock(&t->rmu); t->rows = 1000; mu_unlock(&t->rmu);   /* past the cap */
         rewind(out);
         gptps_tui_snapshot(t);
         n = ftell(out);
         CHECK(n <= (long)TUI_FRAME_MAX + 2 && n > (long)TUI_FRAME_MAX / 2);
         CHECK(health(t).frames_truncated == 1);
-        gptps_tui_render(t, title, 64);                  /* a caller's buffer is never grown */
+        gptps_tui_render(t, small, sizeof small);        /* a caller's buffer is never grown */
         CHECK(health(t).frames_truncated == 2);
     }
     gptps_shutdown(e);

@@ -335,19 +335,89 @@ typedef struct { uint64_t ts; gptps_handle handle; int32_t row; uint8_t kind; } 
  *     become '?'. An invalid sequence costs its first byte only, so the bytes after it
  *     are judged on their own - an ESC after a stray lead byte is a space too.
  * The result is valid UTF-8, never cut inside a character, and also measured in
- * terminal columns (u8_width, an approximation of wcwidth good for the common wide
- * and combining ranges), so a line can be fitted to the screen. */
+ * terminal columns (u8_width, a compact table-driven wcwidth: see there), so a line
+ * can be fitted to the screen. */
 
-/* Display columns of code point cp: 0 for a combining mark, 2 for East Asian wide and
- * full-width forms and emoji, else 1. */
+/* Display columns of code point cp (a compact wcwidth, no locale): 0 for a combining
+ * mark, a zero-width joiner or a variation selector, 2 for East Asian Wide / Fullwidth
+ * and emoji presentation, else 1. The ranges are Markus Kuhn's wcwidth (combining:
+ * Unicode Mn / Me / Cf; wide: EastAsianWidth W / F), with the later combining blocks
+ * (U+1AB0.., U+1DC0..U+1DFF, U+20D0..U+20FF, U+FE20..U+FE2F) and the emoji blocks
+ * terminals draw two columns wide added. Sorted, not overlapping: a binary search. */
+typedef struct { uint32_t lo, hi; } tui_range;
+static const tui_range TUI_ZERO_W[] = {
+    { 0x0300, 0x036F }, { 0x0483, 0x0489 }, { 0x0591, 0x05BD }, { 0x05BF, 0x05BF },
+    { 0x05C1, 0x05C2 }, { 0x05C4, 0x05C5 }, { 0x05C7, 0x05C7 }, { 0x0600, 0x0605 },
+    { 0x0610, 0x061A }, { 0x064B, 0x065F }, { 0x0670, 0x0670 }, { 0x06D6, 0x06DD },
+    { 0x06DF, 0x06E4 }, { 0x06E7, 0x06E8 }, { 0x06EA, 0x06ED }, { 0x070F, 0x070F },
+    { 0x0711, 0x0711 }, { 0x0730, 0x074A }, { 0x07A6, 0x07B0 }, { 0x07EB, 0x07F3 },
+    { 0x0816, 0x082D }, { 0x0859, 0x085B }, { 0x08D3, 0x0902 }, { 0x093A, 0x093A },
+    { 0x093C, 0x093C }, { 0x0941, 0x0948 }, { 0x094D, 0x094D }, { 0x0951, 0x0957 },
+    { 0x0962, 0x0963 }, { 0x0981, 0x0981 }, { 0x09BC, 0x09BC }, { 0x09C1, 0x09C4 },
+    { 0x09CD, 0x09CD }, { 0x09E2, 0x09E3 }, { 0x0A01, 0x0A02 }, { 0x0A3C, 0x0A3C },
+    { 0x0A41, 0x0A42 }, { 0x0A47, 0x0A48 }, { 0x0A4B, 0x0A4D }, { 0x0A70, 0x0A71 },
+    { 0x0A81, 0x0A82 }, { 0x0ABC, 0x0ABC }, { 0x0AC1, 0x0AC5 }, { 0x0AC7, 0x0AC8 },
+    { 0x0ACD, 0x0ACD }, { 0x0AE2, 0x0AE3 }, { 0x0B01, 0x0B01 }, { 0x0B3C, 0x0B3C },
+    { 0x0B3F, 0x0B3F }, { 0x0B41, 0x0B44 }, { 0x0B4D, 0x0B4D }, { 0x0B56, 0x0B56 },
+    { 0x0B82, 0x0B82 }, { 0x0BC0, 0x0BC0 }, { 0x0BCD, 0x0BCD }, { 0x0C3E, 0x0C40 },
+    { 0x0C46, 0x0C48 }, { 0x0C4A, 0x0C4D }, { 0x0C55, 0x0C56 }, { 0x0CBC, 0x0CBC },
+    { 0x0CBF, 0x0CBF }, { 0x0CC6, 0x0CC6 }, { 0x0CCC, 0x0CCD }, { 0x0CE2, 0x0CE3 },
+    { 0x0D41, 0x0D44 }, { 0x0D4D, 0x0D4D }, { 0x0DCA, 0x0DCA }, { 0x0DD2, 0x0DD4 },
+    { 0x0DD6, 0x0DD6 }, { 0x0E31, 0x0E31 }, { 0x0E34, 0x0E3A }, { 0x0E47, 0x0E4E },
+    { 0x0EB1, 0x0EB1 }, { 0x0EB4, 0x0EBC }, { 0x0EC8, 0x0ECD }, { 0x0F18, 0x0F19 },
+    { 0x0F35, 0x0F35 }, { 0x0F37, 0x0F37 }, { 0x0F39, 0x0F39 }, { 0x0F71, 0x0F7E },
+    { 0x0F80, 0x0F84 }, { 0x0F86, 0x0F87 }, { 0x0F8D, 0x0FBC }, { 0x0FC6, 0x0FC6 },
+    { 0x102D, 0x1030 }, { 0x1032, 0x1037 }, { 0x1039, 0x103A }, { 0x1058, 0x1059 },
+    { 0x1160, 0x11FF }, { 0x135D, 0x135F }, { 0x1712, 0x1714 }, { 0x1732, 0x1734 },
+    { 0x1752, 0x1753 }, { 0x1772, 0x1773 }, { 0x17B4, 0x17B5 }, { 0x17B7, 0x17BD },
+    { 0x17C6, 0x17C6 }, { 0x17C9, 0x17D3 }, { 0x17DD, 0x17DD }, { 0x180B, 0x180F },
+    { 0x18A9, 0x18A9 }, { 0x1920, 0x1922 }, { 0x1927, 0x1928 }, { 0x1932, 0x1932 },
+    { 0x1939, 0x193B }, { 0x1A17, 0x1A18 }, { 0x1AB0, 0x1AFF }, { 0x1B00, 0x1B03 },
+    { 0x1B34, 0x1B34 }, { 0x1B36, 0x1B3A }, { 0x1B3C, 0x1B3C }, { 0x1B42, 0x1B42 },
+    { 0x1B6B, 0x1B73 }, { 0x1DC0, 0x1DFF }, { 0x200B, 0x200F }, { 0x202A, 0x202E },
+    { 0x2060, 0x2064 }, { 0x206A, 0x206F }, { 0x20D0, 0x20FF }, { 0x302A, 0x302D },
+    { 0x3099, 0x309A }, { 0xA806, 0xA806 }, { 0xA80B, 0xA80B }, { 0xA825, 0xA826 },
+    { 0xFB1E, 0xFB1E }, { 0xFE00, 0xFE0F }, { 0xFE20, 0xFE2F }, { 0xFEFF, 0xFEFF },
+    { 0xFFF9, 0xFFFB }, { 0x10A01, 0x10A03 }, { 0x10A05, 0x10A06 }, { 0x10A0C, 0x10A0F },
+    { 0x10A38, 0x10A3A }, { 0x10A3F, 0x10A3F }, { 0x1D167, 0x1D169 }, { 0x1D173, 0x1D182 },
+    { 0x1D185, 0x1D18B }, { 0x1D1AA, 0x1D1AD }, { 0x1D242, 0x1D244 }, { 0xE0001, 0xE0001 },
+    { 0xE0020, 0xE007F }, { 0xE0100, 0xE01EF }
+};
+static const tui_range TUI_WIDE[] = {
+    { 0x1100, 0x115F }, { 0x231A, 0x231B }, { 0x2329, 0x232A }, { 0x23E9, 0x23EC },
+    { 0x23F0, 0x23F0 }, { 0x23F3, 0x23F3 }, { 0x25FD, 0x25FE }, { 0x2614, 0x2615 },
+    { 0x2648, 0x2653 }, { 0x267F, 0x267F }, { 0x2693, 0x2693 }, { 0x26A1, 0x26A1 },
+    { 0x26AA, 0x26AB }, { 0x26BD, 0x26BE }, { 0x26C4, 0x26C5 }, { 0x26CE, 0x26CE },
+    { 0x26D4, 0x26D4 }, { 0x26EA, 0x26EA }, { 0x26F2, 0x26F3 }, { 0x26F5, 0x26F5 },
+    { 0x26FA, 0x26FA }, { 0x26FD, 0x26FD }, { 0x2705, 0x2705 }, { 0x270A, 0x270B },
+    { 0x2728, 0x2728 }, { 0x274C, 0x274C }, { 0x274E, 0x274E }, { 0x2753, 0x2755 },
+    { 0x2757, 0x2757 }, { 0x2795, 0x2797 }, { 0x27B0, 0x27B0 }, { 0x27BF, 0x27BF },
+    { 0x2B1B, 0x2B1C }, { 0x2B50, 0x2B50 }, { 0x2B55, 0x2B55 }, { 0x2E80, 0x303E },
+    { 0x3040, 0xA4CF }, { 0xA960, 0xA97F }, { 0xAC00, 0xD7A3 }, { 0xF900, 0xFAFF },
+    { 0xFE10, 0xFE19 }, { 0xFE30, 0xFE6F }, { 0xFF00, 0xFF60 }, { 0xFFE0, 0xFFE6 },
+    { 0x16FE0, 0x16FE4 }, { 0x17000, 0x18CFF }, { 0x1B000, 0x1B2FF }, { 0x1F004, 0x1F004 },
+    { 0x1F0CF, 0x1F0CF }, { 0x1F18E, 0x1F18E }, { 0x1F191, 0x1F19A }, { 0x1F200, 0x1F202 },
+    { 0x1F210, 0x1F23B }, { 0x1F240, 0x1F248 }, { 0x1F250, 0x1F251 }, { 0x1F260, 0x1F265 },
+    { 0x1F300, 0x1F64F }, { 0x1F680, 0x1F6FF }, { 0x1F7E0, 0x1F7EB }, { 0x1F900, 0x1F9FF },
+    { 0x1FA70, 0x1FAFF }, { 0x20000, 0x2FFFD }, { 0x30000, 0x3FFFD }
+};
+static int u8_in(uint32_t cp, const tui_range *r, int n)
+{
+    int lo = 0, hi = n - 1;
+    if (cp < r[0].lo || cp > r[n - 1].hi) return 0;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (cp > r[mid].hi) lo = mid + 1;
+        else if (cp < r[mid].lo) hi = mid - 1;
+        else return 1;
+    }
+    return 0;
+}
 static int u8_width(uint32_t cp)
 {
-    if ((cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x1ab0 && cp <= 0x1aff) || (cp >= 0x1dc0 && cp <= 0x1dff) ||
-        (cp >= 0x20d0 && cp <= 0x20ff) || (cp >= 0xfe20 && cp <= 0xfe2f)) return 0;
-    if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf && cp != 0x303f) ||
-        (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xfe4f) ||
-        (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1f64f) ||
-        (cp >= 0x1f900 && cp <= 0x1f9ff) || (cp >= 0x20000 && cp <= 0x3fffd)) return 2;
+    if (cp < 0x0300) return 1;                         /* ASCII and Latin: the common case */
+    if (u8_in(cp, TUI_ZERO_W, (int)(sizeof TUI_ZERO_W / sizeof TUI_ZERO_W[0]))) return 0;
+    if (cp >= 0x1100 && u8_in(cp, TUI_WIDE, (int)(sizeof TUI_WIDE / sizeof TUI_WIDE[0]))) return 2;
     return 1;
 }
 
@@ -669,6 +739,7 @@ typedef struct {
     double   rate;
     uint64_t q, s, fin, fail, retr, dead, drop, cancel, alive, inflt, pend, peak;
     int      exact, lb, miss;          /* miss: the parts the tier runs without (bits, see dash_format) */
+    int      lay;                      /* what a short terminal shed (LAY_* bits, 1.15.1; view_take) */
     uint64_t l_folded, l_untracked, l_plost, l_trunc, l_nomem;
     /* TASKS */
     int      has_tasks, pcols, mcols, nrows, more, nfold, fold_more, max_tasks, lat_cap, has_tab;
@@ -683,6 +754,7 @@ typedef struct {
     char     pline[1280];
     int      nplines;
     unsigned shed;
+    int      tcols;                    /* TASKS: the columns shown (TC_* bits), from bit 16 the label's width */
     uint64_t shed_why;
     int      kpi_req;
     /* ARM (1.13): the "recording since first view" line - shown while the record is younger
@@ -783,6 +855,7 @@ struct gptps_tui {
     int              ntasks, tasks_cap;
     int32_t         *tidx;
     uint32_t         tidx_mask;
+    int              help_top;      /* the help pane's first body line shown (k / j scroll it; rmu) */
     uint64_t        *fold;
     int              nfold, fold_more;
     /* The RECENT journals (see "journals"): rings of pcap / acap records (NULL, 0: off),
@@ -1615,6 +1688,261 @@ static size_t frame_finish(int color, char *buf, size_t cap, size_t pos)
     return pos;
 }
 
+/* ---- the final fit (1.15.1) ------------------------------------------------------------
+ * Every frame of every pane - gptps_tui_render, gptps_tui_snapshot, the live loop - ends in
+ * tui_finish, and there, last, frame_fit makes it fit the terminal whatever the pane did:
+ *   - a line wider than W display columns (u8_width; escapes are zero-width) is cut on a
+ *     character boundary, never inside an escape sequence, and its last column becomes a
+ *     marker (an ellipsis, or '~' without unicode); a cut made while a colour / attribute
+ *     is on is followed by a reset, so nothing bleeds into the next line;
+ *   - a frame of more rows than the terminal has (the frame's last newline is a row too: it
+ *     must not scroll the screen) keeps its first lines and its last ones - from the line
+ *     that starts with "keys:", the key legend, or else the last line - and says where it
+ *     cut, dimmed: "... N more lines (a taller terminal shows them)".
+ * Never silent: what is cut is marked where it was. In place, O(frame bytes), and a line
+ * whose bytes outside its escapes are not more than W is not decoded (no character is
+ * wider than its bytes).
+ * A cut line is never longer in bytes than the line was (the cut backs off a character
+ * when the marker and the reset need the room), so the pass needs no memory; the rows'
+ * marker shortens, then takes more lines, when the buffer has no room for it. */
+#define TUI_MIN_W 20                      /* below this a frame says "terminal too small" */
+#define TUI_MIN_R 5
+
+/* An escape sequence at s[0] == ESC (n bytes available): its length; *sgr: 1 when it
+ * sets an attribute, 0 when it resets them all, -1 when it is no SGR. */
+static size_t esc_len(const char *s, size_t n, int *sgr)
+{
+    size_t i = 2, p0;
+    *sgr = -1;
+    if (n < 2) return n;
+    if (s[1] != '[') return 2;                       /* ESC and one byte: zero-width */
+    p0 = i;
+    while (i < n && (unsigned char)s[i] >= 0x20 && (unsigned char)s[i] < 0x40) ++i;
+    if (i >= n) return n;                            /* unfinished: the rest of the line */
+    if (s[i] == 'm') *sgr = !(i == p0 || (i == p0 + 1 && s[p0] == '0'));
+    return i + 1;
+}
+
+/* One line s[0..n): its display columns - or, once they pass `maxcols`, a number past it
+ * (the scan stops there); *cut: the bytes of its longest prefix of at most `maxcols`
+ * columns (whole characters with the zero-width ones after them, and the escapes between
+ * them), *active: whether an attribute is on at the end of that prefix, *end: at the end
+ * of the line when it fits - from `act`, whether one was on when the line began. */
+static int line_scan(const char *s, size_t n, int maxcols, int act, size_t *cut, int *active, int *end)
+{
+    const unsigned char *u = (const unsigned char *)s;
+    size_t i = 0;
+    int cols = 0, done = 0;
+    *cut = 0; *active = act;
+    while (i < n) {
+        size_t len;
+        int w, sgr;
+        uint32_t cp = 0;
+        if (u[i] == 0x1b) {
+            len = esc_len(s + i, n - i, &sgr);
+            if (sgr >= 0) act = sgr;
+            i += len;
+            continue;
+        }
+        if (u[i] < 0x80) { len = 1; w = u[i] >= 0x20 && u[i] != 0x7f; }
+        else {
+            len = u8_decode(u + i, n - i, &cp);
+            if (len == 0) { len = 1; w = 1; } else w = u8_width(cp);
+        }
+        if (!done && cols + w > maxcols) done = 1;
+        cols += w; i += len;
+        if (!done) { *cut = i; *active = act; }
+        else if (cols > maxcols) { *end = act; return cols; }   /* past it: the rest changes nothing asked */
+    }
+    *end = act;
+    return cols;
+}
+
+/* The display columns of s, its escapes zero-width. */
+static int vis_cols(const char *s)
+{
+    size_t cut;
+    int a, e;
+    return line_scan(s, strlen(s), 1 << 30, 0, &cut, &a, &e);
+}
+
+/* Line s[0..n) fitted to W columns, written at d (d <= s; never more bytes than n).
+ * *state: whether an attribute is on as the line begins (a legend's rows share one dim);
+ * updated to its end. Returns the bytes written. */
+static size_t line_fit(char *d, const char *s, size_t n, int W, int uni, int *state)
+{
+    static const char RESET[] = "\x1b[0m";
+    const char *mk = uni ? "\xe2\x80\xa6" : "~";
+    size_t cut, ml = strlen(mk);
+    int active, end, keep, st = *state;
+    {   /* the fast path: a character is never wider than its bytes, so a line whose bytes
+         * outside its escapes are not more than W fits - most lines, colour or not */
+        const char *e = memchr(s, '\x1b', n);
+        size_t esc = 0;
+        while (e) {
+            int sgr;
+            size_t at = (size_t)(e - s), l = esc_len(e, n - at, &sgr);
+            if (sgr >= 0) st = sgr;
+            esc += l; at += l;
+            e = at < n ? memchr(s + at, '\x1b', n - at) : NULL;
+        }
+        if (n - esc <= (size_t)W) {
+            *state = st;
+            if (d != s) memmove(d, s, n);
+            return n;
+        }
+    }
+    if (line_scan(s, n, W, *state, &cut, &active, &end) <= W) {
+        *state = end;
+        if (d != s) memmove(d, s, n);
+        return n;
+    }
+    for (keep = W - 1; ; --keep) {                   /* back off until marker and reset fit */
+        if (keep < 0) { mk = "~"; ml = 1; line_scan(s, n, 0, *state, &cut, &active, &end); break; }
+        line_scan(s, n, keep, *state, &cut, &active, &end);
+        if (cut + (active ? sizeof RESET - 1 : 0) + ml <= n) break;
+    }
+    if (d != s) memmove(d, s, cut);
+    if (active && cut + sizeof RESET - 1 + ml <= n) { memcpy(d + cut, RESET, sizeof RESET - 1); cut += sizeof RESET - 1; active = 0; }
+    if (cut + ml <= n) { memcpy(d + cut, mk, ml); cut += ml; }
+    *state = active;                                 /* reset: off; else what the kept part left on */
+    return cut;
+}
+
+/* Whether line s[0..n) is the key legend's first: "keys:" after its escapes. */
+static int line_is_keys(const char *s, size_t n)
+{
+    size_t i = 0;
+    int sgr;
+    while (i < n && s[i] == '\x1b') i += esc_len(s + i, n - i, &sgr);
+    return n - i >= 5 && memcmp(s + i, "keys:", 5) == 0;
+}
+
+/* The rows' marker for `more` lines cut, fitted to W, into out; its bytes. */
+static size_t rows_marker(char *out, size_t cap, unsigned long more, int W, int uni, int color, int variant)
+{
+    const char *dots = uni ? "\xe2\x80\xa6" : "...";
+    char txt[96];
+    size_t n;
+    if (variant == 0) snprintf(txt, sizeof txt, "%s %lu more lines (a taller terminal shows them)", dots, more);
+    else if (variant == 1) snprintf(txt, sizeof txt, "%s %lu more lines", dots, more);
+    else snprintf(txt, sizeof txt, "%s+%lu", dots, more);
+    n = u8_fit(txt, W);
+    return (size_t)snprintf(out, cap, "%s%.*s%s\n", color ? "\x1b[2m" : "", (int)n, txt, color ? "\x1b[0m" : "");
+}
+
+/* frame_fit: see above. buf holds len bytes (NUL at len), cap its room. Returns the new
+ * length (NUL-terminated); never more than cap - 1. */
+static size_t frame_fit(char *buf, size_t cap, size_t len, int W, int R, int uni, int color)
+{
+    size_t nl = 0, i, r, w, lines, tail_at = 0, avail;
+    long keys = -1;
+    int trailing, state = 0;
+    if (!cap || !len) return len;
+    if (W < 1) W = 1;
+    if (R < 1) R = 1;
+    {
+        const char *q = buf, *z = buf + len;
+        while ((q = memchr(q, '\n', (size_t)(z - q))) != NULL) { ++nl; ++q; }
+    }
+    trailing = buf[len - 1] == '\n';
+    lines = nl + !trailing;                          /* content lines */
+    avail = (size_t)R - (size_t)trailing;            /* lines + trailing newline <= R */
+    if (lines > avail) {
+        /* the legend: the last line that starts with "keys:", to the end; else the last line */
+        size_t ln = 0, s = 0, tail, head, off_h = 0, off_t = 0, off_e = len, k;
+        unsigned long more;
+        for (i = 0; i <= len; ++i)
+            if (i == len || buf[i] == '\n') {
+                if (i > s || i < len) { if (line_is_keys(buf + s, i - s)) keys = (long)ln; ++ln; }
+                s = i + 1;
+            }
+        tail = keys >= 0 ? lines - (size_t)keys : 1;
+        if (avail == 0) { tail = 0; head = 0; }
+        else {                                       /* the marker takes a line; the title keeps one */
+            if (tail > avail - 1 - (avail >= 3 ? 1 : 0)) tail = avail - 1 - (avail >= 3 ? 1 : 0);
+            head = avail - 1 - tail;
+        }
+        for (;;) {
+            char mk[160];
+            size_t ml = 0, nlen;
+            int v;
+            /* byte offsets: the head's end, the tail's start and end */
+            for (i = 0, ln = 0, off_h = head ? len : 0; i < len && ln < head; ++i)
+                if (buf[i] == '\n' && ++ln == head) off_h = i + 1;
+            tail_at = keys >= 0 ? (size_t)keys : lines - 1;
+            if (tail == 0) { off_t = off_e = len; }
+            else {
+                for (i = 0, ln = 0, off_t = 0; i < len && ln < tail_at; ++i)
+                    if (buf[i] == '\n' && ++ln == tail_at) off_t = i + 1;
+                for (i = off_t, k = 0, off_e = len; i < len; ++i)
+                    if (buf[i] == '\n' && ++k == tail) { off_e = i + 1; break; }
+            }
+            more = (unsigned long)(lines - head - tail);
+            for (v = 0; v < 3 && avail > 0; ++v) {    /* shorter words when the buffer is short */
+                ml = rows_marker(mk, sizeof mk, more, W, uni, color, v);
+                if (off_h + ml + (off_e - off_t) + 1 <= cap) break;
+            }
+            if (avail > 0 && v == 3 && head > 0) { --head; continue; }   /* no room: one more line goes */
+            if (avail == 0 || v == 3) ml = 0;
+            nlen = off_h + ml + (off_e - off_t);
+            memmove(buf + off_h + ml, buf + off_t, off_e - off_t);
+            memcpy(buf + off_h, mk, ml);
+            len = nlen;
+            if (!trailing && len && buf[len - 1] == '\n') --len;   /* as it ended: no row after it */
+            buf[len] = 0;
+            break;
+        }
+    }
+    /* every line to W columns, in place (a line never grows) */
+    for (r = 0, w = 0; r < len; ) {
+        size_t e = r, n;
+        const char *q = memchr(buf + r, '\n', len - r);
+        e = q ? (size_t)(q - buf) : len;
+        n = line_fit(buf + w, buf + r, e - r, W, uni, &state);
+        w += n;
+        if (e < len) buf[w++] = '\n';
+        r = e + 1;
+    }
+    buf[w] = 0;
+    return w;
+}
+
+/* The frame below the minimum size: "terminal too small (needs 20x5)", in the words the
+ * W x R it has holds, centred, with no newline after its last line (it must not scroll a
+ * screen of one row). */
+static size_t frame_small(char *buf, size_t cap, int W, int R)
+{
+    /* the first that fits: one line, or two (a, b) when there are two rows */
+    static const char *const A[] = { "terminal too small (needs %dx%d)", "too small (needs %dx%d)", "too small",
+                                     "small", "too small", "small" };
+    static const char *const B[] = { "", "", "needs %dx%d", "%dx%d", "", "" };
+    char a[64], b[64];
+    int v, top, lines = 1, wa = 0, wb = 0;
+    size_t pos = 0;
+    if (W < 1) W = 1;
+    if (R < 1) R = 1;
+    for (v = 0; v < 6; ++v) {
+        snprintf(a, sizeof a, A[v], TUI_MIN_W, TUI_MIN_R);
+        snprintf(b, sizeof b, B[v], TUI_MIN_W, TUI_MIN_R);
+        lines = b[0] ? 2 : 1;
+        wa = (int)strlen(a); wb = (int)strlen(b);
+        if (lines <= R && wa <= W && wb <= W) break;
+    }
+    if (v == 6) { snprintf(a, sizeof a, "%.*s", W, "small"); wa = (int)strlen(a); b[0] = 0; wb = 0; lines = 1; }
+    top = (R - lines) / 2;
+    while (top-- > 0) pos = appendf(buf, cap, pos, "\n");
+    pos = appendf(buf, cap, pos, "%*s%s", (W - wa) / 2, "", a);
+    if (b[0]) pos = appendf(buf, cap, pos, "\n%*s%s", (W - wb) / 2, "", b);
+    return pos;
+}
+
+static int draw_width(const gptps_tui *t);
+static int draw_rows(const gptps_tui *t);
+static size_t keys_wrap(const gptps_tui *t, char *buf, size_t cap, size_t pos, const char *items, int *rows);
+static size_t wrap_text(char *buf, size_t cap, size_t pos, int W, const char *ind, const char *pre,
+                        const char *post, const char *p, int *rows);
+
 /* frame_finish for a pane, counting a frame that did not fit (gptps_tui_health). Called
  * with rmu held, mu NOT held. A dashboard frame cut after its header (tui_view.rows_at,
  * set by this frame's dash_format) is one that fewer rows can make fit: h_trunc_dash, what
@@ -1632,7 +1960,9 @@ static size_t tui_finish(gptps_tui *t, char *buf, size_t cap, size_t pos)
         if (rows) t->h_trunc_dash++;
         mu_unlock(&t->mu);
     }
-    return frame_finish(t->cfg.color, buf, cap, pos);
+    /* last, whatever the pane did: the frame fits the terminal (see "the final fit") */
+    return frame_fit(buf, cap, frame_finish(t->cfg.color, buf, cap, pos), draw_width(t), draw_rows(t),
+                     t->cfg.unicode, t->cfg.color);
 }
 
 /* Whether the status / toast is still shown: every pane fades it after TUI_TOAST_MS. */
@@ -1697,8 +2027,55 @@ static int draw_rows(const gptps_tui *t)
     return R > TUI_ROWS_MAX ? TUI_ROWS_MAX : R;
 }
 
-/* terminal width clamped to a sane drawing range */
-static int draw_width(const gptps_tui *t) { int W = t->cols > 0 ? t->cols : 80; if (W < 24) W = 24; if (W > 200) W = 200; return W; }
+/* The columns a frame is fitted to: the terminal's (80 headless), at most 200 - a wider
+ * terminal just has room to the right. Never more than the terminal has: 1.15.0 drew 24
+ * columns on a narrower one, and every line wrapped (below TUI_MIN_W a frame now says
+ * "terminal too small"). */
+static int draw_width(const gptps_tui *t) { int W = t->cols > 0 ? t->cols : 80; if (W > 200) W = 200; return W; }
+
+/* The cut marker of a text fitted to its room (1.15.1): an ellipsis, or '~' without unicode. */
+static const char *cut_mark(const gptps_tui *t) { return t->cfg.unicode ? "\xe2\x80\xa6" : "~"; }
+
+/* Clean text s fitted to `cols` columns into out (cap bytes): whole when it fits, else cut
+ * at a character with the cut marker as its last column (nothing when cols < 1). Returns
+ * the columns it takes. */
+static int fit_text(const gptps_tui *t, const char *s, int cols, char *out, size_t cap)
+{
+    int c = u8_cols(s);
+    size_t n;
+    if (!cap) return 0;
+    if (cols < 1) { out[0] = 0; return 0; }
+    if (c <= cols) { copy_u8(out, cap, s); return u8_cols(out); }
+    {
+        const char *mk = cut_mark(t);
+        size_t ml = strlen(mk);
+        if (cap < ml + 1) { out[0] = 0; return 0; }
+        n = u8_fit(s, cols - 1);
+        while (n && (n + ml + 1 > cap || ((unsigned char)s[n] & 0xc0u) == 0x80u)) --n;   /* whole characters */
+        memcpy(out, s, n);
+        memcpy(out + n, mk, ml + 1);
+    }
+    return u8_cols(out);
+}
+
+/* A pane's title line: bold `lead` + `text` (the host's: cleaned, and the part that is cut
+ * when the width is short, marked) + `after`, then "  " and `extra` (dimmed when dim). The
+ * lead goes before the text is cut to nothing, and the extra after it; 1.15.0 printed the
+ * title whole and a long one wrapped every pane but the dashboard's. */
+static size_t title_line(const gptps_tui *t, char *buf, size_t cap, size_t pos, const char *lead,
+                         const char *text, const char *after, const char *extra, int dim)
+{
+    int color = t->cfg.color, W = draw_width(t) - 1, room;
+    const char *B = color ? "\x1b[1m" : "", *D = color && dim ? "\x1b[2m" : "", *X = color ? "\x1b[0m" : "";
+    char tx[1024], fit[1024];
+    tui_cl(text, tx, sizeof tx);
+    room = W - u8_cols(lead) - u8_cols(after) - (extra ? 2 + u8_cols(extra) : 0);
+    if (room < 4 && u8_cols(tx) > room && extra) { room += 2 + u8_cols(extra); extra = NULL; }
+    if (room < 4 && u8_cols(tx) > room && *lead) { room += u8_cols(lead); lead = ""; }
+    fit_text(t, tx, room, fit, sizeof fit);
+    if (extra) return appendf(buf, cap, pos, "%s%s%s%s%s  %s%s%s\n", B, lead, fit, after, X, D, extra, D[0] ? X : "");
+    return appendf(buf, cap, pos, "%s%s%s%s%s\n", B, lead, fit, after, X);
+}
 
 /* A number with '.' for its decimal point whatever the locale: the form a value is
  * typed in, and the form a config file holds. */
@@ -1778,7 +2155,7 @@ static size_t setting_details(gptps_tui *t, char *buf, size_t cap, size_t pos, c
     char desc[GPTPS_SETTINGS_VALUE_MAX * 2], key[GPTPS_SETTINGS_VALUE_MAX * 2], ckind[640],
          dv[GPTPS_SETTINGS_VALUE_MAX * 2];
     const char *p = tui_cl(in->desc_copy, desc, sizeof desc);
-    if (W < 20) W = 20;
+    if (W < 8) W = 8;                                /* 1.15.0: 20, wider than a narrow terminal */
     pos = appendf(buf, cap, pos, "\n  %s%s%s\n", B, tui_cl(skey(in), key, sizeof key), X);
     while (*p && lines < 3) {                       /* word wrap, by columns, whole characters */
         int n = (int)u8_fit(p, W);
@@ -1798,23 +2175,34 @@ static size_t setting_details(gptps_tui *t, char *buf, size_t cap, size_t pos, c
         ++lines;
     }
     tui_cl(kind, ckind, sizeof ckind);              /* an enum's choices are the host's text */
-    pos = appendf(buf, cap, pos, "  %s%s \xc2\xb7 default %s \xc2\xb7 %s%s\n", D, ckind,
-                  in->defval[0] ? tui_cl(in->defval, dv, sizeof dv) : "(empty)",
-                  in->hot ? "applies at once" : "applies at the next start (save with w, then restart)", X);
+    {   /* wrapped to the width (1.15.1: one row, however long the choices) */
+        char ln[GPTPS_SETTINGS_VALUE_MAX * 2 + 640 + 160];
+        snprintf(ln, sizeof ln, "%s \xc2\xb7 default %s \xc2\xb7 %s", ckind,
+                 in->defval[0] ? tui_cl(in->defval, dv, sizeof dv) : "(empty)",
+                 in->hot ? "applies at once" : "applies at the next start (save with w, then restart)");
+        pos = wrap_text(buf, cap, pos, W + 4, "  ", D, X, ln, NULL);
+    }
     return pos;
 }
 
 /* One row of a settings list: "> key = value (46.9 GiB) (restart)", the key padded
  * to kw columns. Key and value are cleaned: a STRING setting can hold any byte the
  * host or a config file put there (TOML's \u001B is an ESC). */
-static size_t setting_row(char *buf, size_t cap, size_t pos, const char *value, int hot, const char *key,
-                          int kw, int selected, const char *INV, const char *X)
+static int fit_text(const gptps_tui *t, const char *s, int cols, char *out, size_t cap);
+static size_t setting_row(const gptps_tui *t, char *buf, size_t cap, size_t pos, const char *value, int hot,
+                          const char *key, int kw, int selected, const char *INV, const char *X)
 {
-    char k[GPTPS_SETTINGS_VALUE_MAX * 2], v[GPTPS_SETTINGS_VALUE_MAX * 2], hint[32];
-    int pad;
-    tui_cl(key, k, sizeof k);
+    char k[GPTPS_SETTINGS_VALUE_MAX * 2], v[GPTPS_SETTINGS_VALUE_MAX * 2], hint[32], kc[GPTPS_SETTINGS_VALUE_MAX * 2];
+    int pad, W = draw_width(t) - 1;
+    tui_cl(key, kc, sizeof kc);
     tui_cl(value, v, sizeof v);
-    bytes_hint(k, value, hint, sizeof hint);
+    /* the key column, narrower on a narrow terminal (to 10), and a key longer than it cut
+     * and marked when the row would not fit (1.15.1) - the value stays in view; the selected
+     * setting's whole key is under the list */
+    if (kw > W - 30) kw = W - 30 > 10 ? W - 30 : 10;
+    if (u8_cols(kc) > kw && u8_cols(kc) + 3 + u8_cols(v) + 12 > W) fit_text(t, kc, kw, k, sizeof k);
+    else copy_u8(k, sizeof k, kc);
+    bytes_hint(kc, value, hint, sizeof hint);
     pad = kw - u8_cols(k);
     if (pad < 0) pad = 0;
     return appendf(buf, cap, pos, "%s%s%s%*s = %s%s%s %s%s\n", selected ? INV : "", selected ? "> " : "  ",
@@ -1834,31 +2222,42 @@ static size_t status_line(gptps_tui *t, char *buf, size_t cap, size_t pos, const
  * around it. */
 static int list_rows(const gptps_tui *t, int used)
 {
-    int r = (t->rows > 0 ? t->rows : 24) - used;
-    return r < 3 ? 3 : r;
+    int r = draw_rows(t) - used;
+    return r < 1 ? 1 : r;            /* 1.15.0 kept 3, and a short terminal scrolled (the final fit cuts) */
 }
 
 static size_t setting_details(gptps_tui *t, char *buf, size_t cap, size_t pos, const gptps_setting_info *in,
                               const char *kind);
 static size_t pc_footer(gptps_tui *t, char *buf, size_t cap, size_t pos, const char *what, const char *D, const char *X);
 
+/* The settings and detail panes' legend (the same keys). */
+static const char *settings_keys(const gptps_tui *t, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s move\t%s edit\t%s back\tw save\tR re-read\tq quit", a_ud(t), a_rt(t), a_lt(t));
+    return out;
+}
+
 /* The lines a settings or detail pane prints besides its list, as this frame has them:
  * the title and its blank line, the selected setting's details (4 to 6), the edit prompt
- * (2), the status, the age line, the blank line and the legend, and the frame's last
- * newline. 1.11 stage D took a fixed 14, which hid one of a task's 11 settings at 24 rows. */
-static int settings_used(gptps_tui *t)
+ * (2), the status, the age line, the blank line and the legend (its rows at this width),
+ * and the frame's last newline. 1.11 stage D took a fixed 14, which hid one of a task's 11
+ * settings at 24 rows. *details: whether the details are shown - on a short terminal
+ * (1.15.1) they go before the list shrinks under 3 rows, and the frame fits. */
+static int settings_used(gptps_tui *t, int *details)
 {
     const tui_pcache *c = &t->pc;
-    int used = 2 + (t->editing ? 2 : 0) + (status_live(t->status, t->status_ms, TUI_NOW_MS()) ? 1 : 0) + 1 + 2 + 1;
+    char keys[160];
+    int krows, used, nl = 0;
+    keys_wrap(t, NULL, 0, 0, settings_keys(t, keys, sizeof keys), &krows);
+    used = 2 + (t->editing ? 2 : 0) + (status_live(t->status, t->status_ms, TUI_NOW_MS()) ? 1 : 0) + 1 + 1 + krows + 1;
     if (c->n && c->have_sel) {
         char tmp[4096];
         size_t n = setting_details(t, tmp, sizeof tmp, 0, &c->sel, c->sel_kind), i;
-        int nl = 0;
         if (n >= sizeof tmp) nl = 6;                       /* the most it prints */
         else for (i = 0; i < n; ++i) nl += tmp[i] == '\n';
-        used += nl;
     }
-    return used;
+    *details = nl > 0 && (draw_rows(t) - used - nl >= 3 || draw_rows(t) - used - nl >= (int)c->n);
+    return used + (*details ? nl : 0);
 }
 
 static size_t edit_line(gptps_tui *t, char *buf, size_t cap, size_t pos, const char *B, const char *D, const char *X);
@@ -2098,22 +2497,28 @@ static size_t render_settings(gptps_tui *t, char *buf, size_t cap)
 {
     const tui_pcache *c = &t->pc;
     size_t pos = 0, i, n = c->pane == TUI_PANE_SETTINGS ? c->n : 0;
-    int color = t->cfg.color, kw = c->kw, rows = list_rows(t, settings_used(t)), first;
+    int color = t->cfg.color, kw = c->kw, det, rows = list_rows(t, settings_used(t, &det)), first;
     const char *B = color ? "\x1b[1m" : "", *INV = color ? "\x1b[7m" : "", *D = color ? "\x1b[2m" : "", *X = color ? "\x1b[0m" : "";
+    char keys[160];
     first = t->sel - rows / 2;
     if (first > (int)n - rows) first = (int)n - rows;
     if (first < 0) first = 0;
-    pos = appendf(buf, cap, pos, "%s%s%s \xc2\xb7 settings%s  %s(%d of %lu)%s\n\n", B, brand(t), t->cfg.title, X,
-                  D, n ? t->sel + 1 : 0, (unsigned long)n, X);
+    {
+        char ex[64];
+        snprintf(ex, sizeof ex, "(%d of %lu)", n ? t->sel + 1 : 0, (unsigned long)n);
+        pos = title_line(t, buf, cap, pos, brand(t), t->cfg.title, " \xc2\xb7 settings", ex, 1);
+        pos = appendf(buf, cap, pos, "\n");
+    }
     for (i = (size_t)first; i < n && (int)(i - (size_t)first) < rows; ++i) {
         const tui_cset *st = &c->sets[i];
-        pos = setting_row(buf, cap, pos, c->pool + st->val, st->hot, c->pool + st->key, kw, i == (size_t)t->sel, INV, X);
+        pos = setting_row(t, buf, cap, pos, c->pool + st->val, st->hot, c->pool + st->key, kw, i == (size_t)t->sel, INV, X);
     }
-    if (n && c->have_sel) pos = setting_details(t, buf, cap, pos, &c->sel, c->sel_kind);
+    if (n && c->have_sel && det) pos = setting_details(t, buf, cap, pos, &c->sel, c->sel_kind);
     if (t->editing) pos = edit_line(t, buf, cap, pos, B, D, X);
     pos = status_line(t, buf, cap, pos, "", D, X);
     pos = pc_footer(t, buf, cap, pos, "settings read", D, X);
-    pos = appendf(buf, cap, pos, "\n%skeys:%s %s move  %s edit  %s back  w save  R re-read  q quit\n", D, X, a_ud(t), a_rt(t), a_lt(t));
+    pos = appendf(buf, cap, pos, "\n");
+    pos = keys_wrap(t, buf, cap, pos, settings_keys(t, keys, sizeof keys), NULL);
     return pos;                           /* unclamped: gptps_tui_render / tui_frame finish it */
 }
 
@@ -2160,44 +2565,169 @@ static void toast(gptps_tui *t, const char *fmt, ...)
 }
 
 
-/* Help overlay: every key + what it does. Pure; reads only cfg. */
+/* The bytes of the next line of a word wrap of p to `cols` columns: whole words where a
+ * space allows, else cut at a character (never less than one). */
+static size_t wrap_take(const char *p, int cols)
+{
+    size_t n, sp;
+    uint32_t cp;
+    if (u8_cols(p) <= cols) return strlen(p);
+    n = u8_fit(p, cols > 0 ? cols : 0);
+    if (p[n] != ' ') {
+        for (sp = n; sp > 0 && p[sp] != ' '; --sp) { }
+        if (sp > 0) n = sp;
+    }
+    if (n == 0) { n = u8_decode((const unsigned char *)p, strlen(p), &cp); if (n == 0) n = 1; }
+    return n;
+}
+
+/* Text p word-wrapped to the width: each line `ind` (spaces) + `pre` + a piece + `post`
+ * ("" for none; pre / post the escapes the piece is shown in). Returns the new pos; *rows
+ * (may be NULL) gets the lines. With cap 0 it only counts. */
+static size_t wrap_text(char *buf, size_t cap, size_t pos, int W, const char *ind, const char *pre,
+                        const char *post, const char *p, int *rows)
+{
+    int r = 0, room = W - 1 - u8_cols(ind);
+    if (room < 1) room = 1;
+    while (*p == ' ') ++p;
+    do {
+        size_t n = wrap_take(p, room);
+        pos = appendf(buf, cap, pos, "%s%s%.*s%s\n", ind, pre, (int)n, p, post);
+        p += n; ++r;
+        while (*p == ' ') ++p;
+    } while (*p);
+    if (rows) *rows = r;
+    return pos;
+}
+
+/* A pane's key legend: "keys:" (dimmed) and its items ('\t' between two, '\n' where a row
+ * must end), wrapped to the width - a row taken by an item that does not fit, indented 6.
+ * 1.15.0 printed them in fixed rows, and the dead-letter view's first was 86 columns wide.
+ * Returns the new pos; *rows (may be NULL) gets the rows. With cap 0 it only counts. */
+static size_t keys_wrap(const gptps_tui *t, char *buf, size_t cap, size_t pos, const char *items, int *rows)
+{
+    int color = t->cfg.color, W = draw_width(t) - 1, col = 5, r = 1;
+    const char *D = color ? "\x1b[2m" : "", *X = color ? "\x1b[0m" : "", *p = items;
+    pos = appendf(buf, cap, pos, "%skeys:%s", D, X);
+    while (*p) {
+        size_t n = strcspn(p, "\t\n");
+        char item[128];
+        int w;
+        snprintf(item, sizeof item, "%.*s", (int)(n < sizeof item ? n : sizeof item - 1), p);
+        w = u8_cols(item);
+        if (col > 6 && col + 2 + w > W) { pos = appendf(buf, cap, pos, "\n     "); col = 5; ++r; }
+        pos = appendf(buf, cap, pos, "%s%s", col > 5 ? "  " : " ", item);
+        col += (col > 5 ? 2 : 1) + w;
+        p += n;
+        if (*p == '\n' && p[1]) { pos = appendf(buf, cap, pos, "\n     "); col = 5; ++r; }
+        if (*p) ++p;
+    }
+    pos = appendf(buf, cap, pos, "\n");
+    if (rows) *rows = r;
+    return pos;
+}
+
+/* Help overlay: every key + what it does. Reads only cfg - and the scroll: it is fitted to
+ * the terminal's height and k / j (the arrows) scroll it, "lines a-b of n" in its title;
+ * 1.15.0 printed 36 rows whatever the terminal had, and the top scrolled off. Each entry
+ * is word-wrapped to the width under its text's column. */
+typedef struct { char kind; const char *key, *text; } tui_help;   /* kind: H heading, K key, d dim text, A dim line, ' ' gap */
+static const tui_help TUI_HELP[] = {
+    { 'H', "", "Dashboard" },
+    { 'K', "<hotkey>", "submit its task" },
+    { 'K', "k / j", "scroll the event log (older / newer)" },
+    { 'K', "s", "open the settings editor" },
+    { 'K', "t", "open the task manager" },
+    { 'K', "l", "open the dead-letter view" },
+    { 'K', "m", "KPI tier up: minimal gauge problems tasks normal latency full, then minimal again (never off)" },
+    { 'K', "u", "undo a degrade (tui.adapt=degrade): the requested KPI tier again" },
+    { 'K', "p", "pause / resume live updates" },
+    { 'K', "?", "toggle this help" },
+    { 'K', "q / Esc", "quit" },
+    { 'A', "Arrows", "Up/Down move, Right select, Left back (= k / j / Enter / Esc)" },
+    { ' ', "", "" },
+    { 'H', "", "Settings editor" },
+    { 'K', "k / j", "move; the selected setting is explained under the list" },
+    { 'K', "Enter", "edit its value (Enter applies, Esc cancels)" },
+    { 'K', "w", "save the values you changed into the config file, in place" },
+    { 'd', "", "(the file keeps its comments and the lines you did not change)" },
+    { 'K', "s / Esc", "back to dashboard" },
+    { 'K', "R", NULL },                  /* read again: its text names pane_refresh_ms */
+    { ' ', "", "" },
+    { 'H', "", "Task manager" },
+    { 'K', "Enter", "inspect a task's settings" },
+    { 'K', "a/c/n/d", "pause/resume \xc2\xb7 clone \xc2\xb7 new \xc2\xb7 delete" },
+    { 'K', "R", "read the engine's counts again now (the same rule)" },
+    { ' ', "", "" },
+    { 'H', "", "Dead letters" },
+    { 'K', "g", "load the engine's here (takes them), to see each one and why" },
+    { 'K', "r/e/x/D", "re-submit all \xc2\xb7 this one \xc2\xb7 discard this one \xc2\xb7 all" },
+    { 'd', "", "(a re-submit the engine refuses stays here, with the reason)" },
+};
+#define TUI_HELP_N ((int)(sizeof TUI_HELP / sizeof TUI_HELP[0]))
+#define TUI_HELP_BODY 8192                 /* every entry wrapped at 20 columns fits */
+
 static size_t render_help(gptps_tui *t, char *buf, size_t cap)
 {
-    size_t pos = 0;
-    int color = t->cfg.color;
+    size_t pos = 0, bp = 0, i;
+    int color = t->cfg.color, W = draw_width(t), nb = 0, k, room, first, krows, scroll;
     const char *B = color ? "\x1b[1m" : "", *D = color ? "\x1b[2m" : "", *X = color ? "\x1b[0m" : "";
-    pos = appendf(buf, cap, pos, "%s%s%s \xc2\xb7 help%s\n\n", B, brand(t), t->cfg.title, X);
-    pos = appendf(buf, cap, pos, "%sDashboard%s\n", B, X);
-    pos = appendf(buf, cap, pos, "  %-9s submit its task\n", "<hotkey>");
-    pos = appendf(buf, cap, pos, "  %-9s scroll the event log (older / newer)\n", "k / j");
-    pos = appendf(buf, cap, pos, "  %-9s open the settings editor\n", "s");
-    pos = appendf(buf, cap, pos, "  %-9s open the task manager\n", "t");
-    pos = appendf(buf, cap, pos, "  %-9s open the dead-letter view\n", "l");
-    pos = appendf(buf, cap, pos, "  %-9s KPI tier up: minimal gauge problems tasks normal latency full,\n", "m");
-    pos = appendf(buf, cap, pos, "  %-9s then minimal again (never off)\n", "");
-    pos = appendf(buf, cap, pos, "  %-9s undo a degrade (tui.adapt=degrade): the requested KPI tier again\n", "u");
-    pos = appendf(buf, cap, pos, "  %-9s pause / resume live updates\n", "p");
-    pos = appendf(buf, cap, pos, "  %-9s toggle this help\n", "?");
-    pos = appendf(buf, cap, pos, "  %-9s quit\n", "q / Esc");
-    pos = appendf(buf, cap, pos, "  %s%-9s Up/Down move, Right select, Left back (= k / j / Enter / Esc)%s\n\n", D, "Arrows", X);
-    pos = appendf(buf, cap, pos, "%sSettings editor%s\n", B, X);
-    pos = appendf(buf, cap, pos, "  %-9s move; the selected setting is explained under the list\n", "k / j");
-    pos = appendf(buf, cap, pos, "  %-9s edit its value (Enter applies, Esc cancels)\n", "Enter");
-    pos = appendf(buf, cap, pos, "  %-9s save the values you changed into the config file, in place\n", "w");
-    pos = appendf(buf, cap, pos, "  %-9s %s(the file keeps its comments and the lines you did not change)%s\n", "", D, X);
-    pos = appendf(buf, cap, pos, "  %-9s back to dashboard\n", "s / Esc");
-    pos = appendf(buf, cap, pos, "  %-9s read the settings again now (else every %.1f s, or less often when\n", "R",
-                  (double)t->cfg.pane_refresh_ms / 1000.0);
-    pos = appendf(buf, cap, pos, "  %-9s a read is slow: the pane shows what it costs and how old it is)\n", "");
-    pos = appendf(buf, cap, pos, "\n%sTask manager%s\n", B, X);
-    pos = appendf(buf, cap, pos, "  %-9s inspect a task's settings\n", "Enter");
-    pos = appendf(buf, cap, pos, "  %-9s pause/resume \xc2\xb7 clone \xc2\xb7 new \xc2\xb7 delete\n", "a/c/n/d");
-    pos = appendf(buf, cap, pos, "  %-9s read the engine's counts again now (the same rule)\n", "R");
-    pos = appendf(buf, cap, pos, "\n%sDead letters%s\n", B, X);
-    pos = appendf(buf, cap, pos, "  %-9s load the engine's here (takes them), to see each one and why\n", "g");
-    pos = appendf(buf, cap, pos, "  %-9s re-submit all \xc2\xb7 this one \xc2\xb7 discard this one \xc2\xb7 all\n", "r/e/x/D");
-    pos = appendf(buf, cap, pos, "  %-9s %s(a re-submit the engine refuses stays here, with the reason)%s\n", "", D, X);
-    pos = appendf(buf, cap, pos, "\n%spress any key to return%s\n", D, X);
+    char body[TUI_HELP_BODY], rd[448], keys[160], ex[64];   /* rd: room for any %.1f of a double */
+    snprintf(rd, sizeof rd, "read the settings again now (else every %.1f s, or less often when a read is "
+             "slow: the pane shows what it costs and how old it is)", (double)t->cfg.pane_refresh_ms / 1000.0);
+    for (k = 0; k < TUI_HELP_N; ++k) {   /* the body, wrapped, into its own buffer */
+        const tui_help *h = &TUI_HELP[k];
+        const char *tx = h->text ? h->text : rd;
+        char ind[32];
+        int r = 0;
+        if (h->kind == ' ') { bp = appendf(body, sizeof body, bp, "\n"); ++nb; continue; }
+        if (h->kind == 'H') { bp = appendf(body, sizeof body, bp, "%s%s%s\n", B, tx, X); ++nb; continue; }
+        snprintf(ind, sizeof ind, "  %-9s ", h->key);                  /* the first row: the key */
+        if (W - 1 - 12 < 12) snprintf(ind, sizeof ind, "  %s ", h->key);   /* narrow: the text right after it */
+        {
+            size_t n = wrap_take(tx, W - 1 - u8_cols(ind) > 0 ? W - 1 - u8_cols(ind) : 1);
+            const char *pre = h->kind == 'K' ? "" : D, *post = h->kind == 'K' ? "" : X;
+            if (h->kind == 'A') bp = appendf(body, sizeof body, bp, "%s%s%.*s%s\n", D, ind, (int)n, tx, X);
+            else bp = appendf(body, sizeof body, bp, "%s%s%.*s%s\n", ind, pre, (int)n, tx, post);
+            ++nb;
+            tx += n;
+            while (*tx == ' ') ++tx;
+            if (*tx) {                      /* the rest under the text's column */
+                const char *in2 = W - 1 - 12 < 12 ? "    " : "            ";
+                bp = wrap_text(body, sizeof body, bp, W, in2, h->kind == 'K' ? "" : D, h->kind == 'K' ? "" : X, tx, &r);
+                nb += r;
+            }
+        }
+    }
+    if (bp >= sizeof body) bp = sizeof body - 1;   /* cannot happen (TUI_HELP_BODY); whole lines all the same */
+    while (bp && body[bp - 1] != '\n') --bp;
+    body[bp] = 0;
+    snprintf(keys, sizeof keys, "%s scroll\tany other key returns\tq quit", a_ud(t));
+    keys_wrap(t, NULL, 0, 0, keys, &krows);
+    /* the rows: the title and its gap, the body, a gap and the legend, the last newline */
+    room = draw_rows(t) - 2 - 1 - krows - 1;
+    if (room < 1) room = 1;
+    scroll = nb > room;
+    first = t->help_top;
+    if (first > nb - room) first = nb - room;
+    if (first < 0) first = 0;
+    t->help_top = first;                  /* clamped: a key past the end does not stick */
+    if (scroll) snprintf(ex, sizeof ex, "(lines %d-%d of %d)", first + 1, first + room, nb);
+    pos = title_line(t, buf, cap, pos, brand(t), t->cfg.title, " \xc2\xb7 help", scroll ? ex : NULL, 1);
+    pos = appendf(buf, cap, pos, "\n");
+    for (i = 0, k = 0; body[i] && k < first + room; ) {   /* rows first .. first + room - 1 */
+        size_t e = i;
+        while (body[e] && body[e] != '\n') ++e;
+        if (k >= first) pos = appendf(buf, cap, pos, "%.*s\n", (int)(e - i), body + i);
+        ++k; i = body[e] ? e + 1 : e;
+    }
+    if (scroll) {
+        pos = appendf(buf, cap, pos, "\n");
+        pos = keys_wrap(t, buf, cap, pos, keys, NULL);
+    } else {
+        pos = appendf(buf, cap, pos, "\n");
+        pos = keys_wrap(t, buf, cap, pos, "any key returns\tq quit", NULL);
+    }
     return pos;                           /* unclamped: gptps_tui_render / tui_frame finish it */
 }
 
@@ -2214,44 +2744,71 @@ static size_t render_tasks(gptps_tui *t, char *buf, size_t cap)
     int color = t->cfg.color;
     const char *B = color ? "\x1b[1m" : "", *INV = color ? "\x1b[7m" : "", *D = color ? "\x1b[2m" : "",
                *R = color ? "\x1b[31m" : "", *G = color ? "\x1b[32m" : "", *Y = color ? "\x1b[33m" : "", *X = color ? "\x1b[0m" : "";
-    char pn[sizeof t->prompt_name * 2];
-    int room, first, more;
+    char pn[sizeof t->prompt_name * 2], keys[200];
+    int room, first, more, krows, W = draw_width(t) - 1, nw = 18, wexec = 1, wpri = 1, dsplit = 0;
+    const tui_ctask *dk = NULL;           /* the task a delete prompt asks about, by its NAME */
+    snprintf(keys, sizeof keys, "%s move\t%s inspect\t%s back\ta pause\tc clone\tn new\nd delete\tR re-read\tq quit",
+             a_ud(t), a_rt(t), a_lt(t));
+    keys_wrap(t, NULL, 0, 0, keys, &krows);
+    if (t->prompt_kind == TUI_PK_CONFIRM_DELETE) {
+        char one[512];
+        for (i = 0; i < n && !dk; ++i) if (strcmp(c->tasks[i].name, t->prompt_name) == 0) dk = &c->tasks[i];
+        if (dk) {                         /* one row when it fits, else the question and the keys */
+            snprintf(one, sizeof one, "Delete '%s'?  %u queued, %u in-flight.  [y] remove (pause+drain)  [x] cancel-force  [n] no",
+                     tui_cl(t->prompt_name, pn, sizeof pn), dk->queued, dk->running);
+            dsplit = u8_cols(one) > W;
+        }
+    }
+    /* the columns, narrower with the width (1.15.1): the name from 18 down to 8, then exec
+     * goes, then pri - a row used to be 58 columns whatever the terminal had */
+    if (nw + 40 > W) nw = W - 40 > 8 ? W - 40 : 8;
+    if (nw + 40 > W) { wexec = 0; nw = W - 32 > 8 ? (W - 32 < 18 ? W - 32 : 18) : 8; }
+    if (!wexec && nw + 32 > W) { wpri = 0; nw = W - 27 > 8 ? (W - 27 < 18 ? W - 27 : 18) : 8; }
     /* Fitted to the terminal's height, around the selection, with "+N more" for the rest:
      * a list taller than the screen scrolled it on every paint. Rows: the title and its
-     * blank line, the column header, a prompt (2), the status, the age line, the legend
-     * (two rows: one was wider than 80 columns) and its blank line, and the frame's last
-     * newline. */
-    room = draw_rows(t) - 3 - (t->prompt_kind != TUI_PK_NONE ? 2 : 0) -
-           (status_live(t->status, t->status_ms, TUI_NOW_MS()) ? 1 : 0) - 1 - 3 - 1;
-    if (room < 2) room = 2;
-    if ((int)n > room) --room;                       /* the "+N more" line */
+     * blank line, the column header, a prompt (2, or 3 when the delete question is split),
+     * the status, the age line, the legend (wrapped to the width) and its blank line, and
+     * the frame's last newline. */
+    room = draw_rows(t) - 3 - (t->prompt_kind != TUI_PK_NONE ? 2 + dsplit : 0) -
+           (status_live(t->status, t->status_ms, TUI_NOW_MS()) ? 1 : 0) - 1 - 1 - krows - 1;
+    if (room < 1) room = 1;
+    if ((int)n > room && room > 1) --room;           /* the "+N more" line */
     first = t->task_sel - room / 2;
     if (first > (int)n - room) first = (int)n - room;
     if (first < 0) first = 0;
     more = (int)n > room ? (int)n - room : 0;
-    pos = appendf(buf, cap, pos, "%s%s%s \xc2\xb7 tasks%s  (%lu)\n\n", B, brand(t), t->cfg.title, X, (unsigned long)n);
+    {
+        char ex[32];
+        snprintf(ex, sizeof ex, "(%lu)", (unsigned long)n);
+        pos = title_line(t, buf, cap, pos, brand(t), t->cfg.title, " \xc2\xb7 tasks", ex, 0);
+        pos = appendf(buf, cap, pos, "\n");
+    }
     if (n == 0 && c->short_by)            /* not "none": they could not be read */
         pos = appendf(buf, cap, pos, "  %s%s to list %lu task types%s\n", D, PC_SHORT(c), (unsigned long)c->short_by, X);
     else if (n == 0) pos = appendf(buf, cap, pos, "  %s(no task types registered)%s\n", D, X);
-    else pos = appendf(buf, cap, pos, "%s  %-18s %-7s %4s %4s %4s %4s  %s%s\n", D, "name", "exec", "pri", "que", "run", "dl", "state", X);
+    else pos = appendf(buf, cap, pos, "%s  %-*s%s%s%s%s %4s %4s %4s  %s%s\n", D, nw, "name", wexec ? " " : "", wexec ? "exec   " : "",
+                       wpri ? " " : "", wpri ? " pri" : "", "que", "run", "dl", "state", X);
     for (i = (size_t)first; i < n && (int)(i - (size_t)first) < room; ++i) {
         const tui_ctask *k = &c->tasks[i];
         const char *st, *sc;
-        char nm[GPTPS_TASK_NAME_MAX * 2 + 2];
+        char nm[GPTPS_TASK_NAME_MAX * 2 + 2], ex[16], pr[16];
         st = k->removed ? "draining" : !k->enabled ? "paused" : "on";
         sc = k->removed ? Y : !k->enabled ? D : G;
-        pos = appendf(buf, cap, pos, "%s%s%s %-7s %4d %4u %4u %4u  %s%s%s%s\n",
+        ex[0] = pr[0] = 0;
+        if (wexec) snprintf(ex, sizeof ex, " %-7s", exec_str(k->exec));
+        if (wpri) snprintf(pr, sizeof pr, " %4d", (int)k->pri);
+        pos = appendf(buf, cap, pos, "%s%s%s%s%s %4u %4u %4u  %s%s%s%s\n",
                       (i == (size_t)t->task_sel) ? INV : "", (i == (size_t)t->task_sel) ? "> " : "  ",
-                      tui_cell(k->name, nm, sizeof nm, 18), exec_str(k->exec), (int)k->pri, k->queued, k->running, k->dead,
+                      tui_cell(k->name, nm, sizeof nm, nw), ex, pr, k->queued, k->running, k->dead,
                       sc, st, color ? X : "", X);
     }
     if (more) pos = appendf(buf, cap, pos, "  %s+%d more (%s to scroll)%s\n", D, more, a_ud(t), X);
     if (t->prompt_kind == TUI_PK_CONFIRM_DELETE) {
-        const tui_ctask *k = NULL;            /* resolve by the captured NAME, not a stale index */
-        for (i = 0; i < n && !k; ++i) if (strcmp(c->tasks[i].name, t->prompt_name) == 0) k = &c->tasks[i];
+        const tui_ctask *k = dk;              /* resolved by the captured NAME, not a stale index */
         if (k)
-            pos = appendf(buf, cap, pos, "\n%sDelete '%s'?%s  %u queued, %u in-flight.  %s[y]%s remove (pause+drain)  %s[x]%s cancel-force  %s[n]%s no\n",
-                          R, tui_cl(t->prompt_name, pn, sizeof pn), X, k->queued, k->running, B, X, B, X, B, X);
+            pos = appendf(buf, cap, pos, "\n%sDelete '%s'?%s  %u queued, %u in-flight.%s%s[y]%s remove (pause+drain)  %s[x]%s cancel-force  %s[n]%s no\n",
+                          R, tui_cl(t->prompt_name, pn, sizeof pn), X, k->queued, k->running, dsplit ? "\n" : "  ",
+                          B, X, B, X, B, X);
         else
             pos = appendf(buf, cap, pos, "\n%s'%s' is gone.%s  any key to dismiss\n", R, tui_cl(t->prompt_name, pn, sizeof pn), X);
     } else if (t->prompt_kind == TUI_PK_CLONE_NAME || t->prompt_kind == TUI_PK_NEW_NAME || t->prompt_kind == TUI_PK_NEW_ARGV) {
@@ -2266,8 +2823,8 @@ static size_t render_tasks(gptps_tui *t, char *buf, size_t cap)
     }
     pos = status_line(t, buf, cap, pos, "", D, X);
     pos = pc_footer(t, buf, cap, pos, "core counts", D, X);
-    pos = appendf(buf, cap, pos, "\n%skeys:%s %s move  %s inspect  %s back  a pause  c clone  n new\n"
-                  "      d delete  R re-read  q quit\n", D, X, a_ud(t), a_rt(t), a_lt(t));
+    pos = appendf(buf, cap, pos, "\n");
+    pos = keys_wrap(t, buf, cap, pos, keys, NULL);
     return pos;                           /* unclamped: gptps_tui_render / tui_frame finish it */
 }
 
@@ -2277,30 +2834,34 @@ static size_t render_detail(gptps_tui *t, char *buf, size_t cap)
 {
     const tui_pcache *c = &t->pc;
     size_t pos = 0, i, n = c->pane == TUI_PANE_DETAIL ? c->n : 0, plen;
-    int color = t->cfg.color, kw = c->kw, rows = list_rows(t, settings_used(t)), first;
-    char prefix[160];   /* "tasks.<name>." - sized for the full detail_task buffer */
-    char title[sizeof t->detail_task * 2];
+    int color = t->cfg.color, kw = c->kw, det, rows = list_rows(t, settings_used(t, &det)), first;
+    char prefix[160], keys[160];   /* prefix: "tasks.<name>." - sized for the full detail_task buffer */
     const char *B = color ? "\x1b[1m" : "", *INV = color ? "\x1b[7m" : "", *D = color ? "\x1b[2m" : "", *X = color ? "\x1b[0m" : "";
     plen = detail_prefix(t->detail_task, prefix, sizeof prefix);
     first = t->detail_sel - rows / 2;
     if (first > (int)n - rows) first = (int)n - rows;
     if (first < 0) first = 0;
-    pos = appendf(buf, cap, pos, "%sGPTPS \xc2\xb7 task '%s'%s  %s(%lu settings)%s\n\n", B,
-                  tui_cl(t->detail_task, title, sizeof title), X, D, (unsigned long)n, X);
+    {
+        char ex[48];
+        snprintf(ex, sizeof ex, "(%lu settings)", (unsigned long)n);
+        pos = title_line(t, buf, cap, pos, "GPTPS \xc2\xb7 task '", t->detail_task, "'", ex, 1);
+        pos = appendf(buf, cap, pos, "\n");
+    }
     if (n == 0 && c->pane == TUI_PANE_DETAIL && c->short_by)
         pos = appendf(buf, cap, pos, "  %s%s to list its %lu settings%s\n", D, PC_SHORT(c), (unsigned long)c->short_by, X);
     else if (n == 0) pos = appendf(buf, cap, pos, "  %s(task no longer present)%s\n", D, X);
     for (i = (size_t)first; i < n && (int)(i - (size_t)first) < rows; ++i) {
         const tui_cset *st = &c->sets[i];
         const char *k = c->pool + st->key;
-        pos = setting_row(buf, cap, pos, c->pool + st->val, st->hot, strlen(k) >= plen ? k + plen : k, kw,
+        pos = setting_row(t, buf, cap, pos, c->pool + st->val, st->hot, strlen(k) >= plen ? k + plen : k, kw,
                           i == (size_t)t->detail_sel, INV, X);
     }
-    if (n && c->have_sel) pos = setting_details(t, buf, cap, pos, &c->sel, c->sel_kind);
+    if (n && c->have_sel && det) pos = setting_details(t, buf, cap, pos, &c->sel, c->sel_kind);
     if (t->editing) pos = edit_line(t, buf, cap, pos, B, D, X);
     pos = status_line(t, buf, cap, pos, "", D, X);
     pos = pc_footer(t, buf, cap, pos, "settings read", D, X);
-    pos = appendf(buf, cap, pos, "\n%skeys:%s %s move  %s edit  %s back  w save  R re-read  q quit\n", D, X, a_ud(t), a_rt(t), a_lt(t));
+    pos = appendf(buf, cap, pos, "\n");
+    pos = keys_wrap(t, buf, cap, pos, settings_keys(t, keys, sizeof keys), NULL);
     return pos;                           /* unclamped: gptps_tui_render / tui_frame finish it */
 }
 
@@ -2317,14 +2878,28 @@ static size_t render_detail(gptps_tui *t, char *buf, size_t cap)
 static size_t render_deadletter(gptps_tui *t, char *buf, size_t cap)
 {
     size_t pos = 0, dn = gptps_dead_letter_count(t->e), i;
-    int color = t->cfg.color, rows = list_rows(t, 14), first, W = draw_width(t);
-    const char *B = color ? "\x1b[1m" : "", *D = color ? "\x1b[2m" : "", *R = color ? "\x1b[31m" : "",
+    int color = t->cfg.color, rows, first, W = draw_width(t), xrows, krows;
+    const char *D = color ? "\x1b[2m" : "", *R = color ? "\x1b[31m" : "",
                *INV = color ? "\x1b[7m" : "", *X = color ? "\x1b[0m" : "";
-    pos = appendf(buf, cap, pos, "%s%s%s \xc2\xb7 dead letter%s\n\n", B, brand(t), t->cfg.title, X);
+    static const char EXPL[] = "these exhausted retries (or were denied). g loads the engine's here (it takes them "
+                               "from the engine); re-submit them, or discard them.";
+    char keys[200];
+    snprintf(keys, sizeof keys, "g load\tr re-submit all\te re-submit this one\tx discard this one\tD discard all\t"
+             "%s move\t%s back\tq quit", a_ud(t), a_lt(t));
+    /* wrapped to the width (1.15.1: 84 and 86 columns, fixed), and the list fitted to what
+     * the rows leave: the title and its gap, the counts, the explanation, the loss line, the
+     * list's gap and header, the status (and its gap), the legend's gap and rows, the last
+     * newline */
+    wrap_text(NULL, 0, 0, W, "  ", D, X, EXPL, &xrows);
+    keys_wrap(t, NULL, 0, 0, keys, &krows);
+    rows = draw_rows(t) - 2 - 1 - xrows - (t->held_lost ? 1 : 0) - 2 -
+           (status_live(t->status, t->status_ms, TUI_NOW_MS()) ? 2 : 0) - 1 - krows - 1;
+    if (rows < 1) rows = 1;
+    pos = title_line(t, buf, cap, pos, brand(t), t->cfg.title, " \xc2\xb7 dead letter", NULL, 0);
+    pos = appendf(buf, cap, pos, "\n");
     pos = appendf(buf, cap, pos, "  %s%lu%s retained by the engine \xc2\xb7 %s%lu%s held here\n",
                   dn ? R : "", (unsigned long)dn, X, t->nheld ? R : "", (unsigned long)t->nheld, X);
-    pos = appendf(buf, cap, pos, "  %sthese exhausted retries (or were denied). g loads the engine's here (it takes them\n"
-                  "  from the engine); re-submit them, or discard them.%s\n", D, X);
+    pos = wrap_text(buf, cap, pos, W, "  ", D, X, EXPL, NULL);
     if (t->held_lost)
         pos = appendf(buf, cap, pos, "  %s%lu could not be kept here (no memory, or more than %d) and are gone%s\n",
                       R, t->held_lost, TUI_HELD_MAX, X);
@@ -2353,8 +2928,8 @@ static size_t render_deadletter(gptps_tui *t, char *buf, size_t cap)
         }
     }
     pos = status_line(t, buf, cap, pos, "\n", D, X);
-    pos = appendf(buf, cap, pos, "\n%skeys:%s g load  r re-submit all  e re-submit this one  x discard this one  D discard all\n"
-                  "      %s move  %s back  q quit\n", D, X, a_ud(t), a_lt(t));
+    pos = appendf(buf, cap, pos, "\n");
+    pos = keys_wrap(t, buf, cap, pos, keys, NULL);
     return pos;                           /* unclamped: gptps_tui_render / tui_frame finish it */
 }
 
@@ -2536,6 +3111,99 @@ static int view_ready(gptps_tui *t, int R)
     return v != NULL;
 }
 
+/* ---- the dashboard at this size (1.15.1) ----------------------------------------------
+ * The gauge row breaks onto two when it does not fit: "queued .. started .. pending .." and
+ * "in-flight .. [bar] peak .." (the bar narrower, down to none); MINIMAL's one sum too. */
+typedef struct { char r1[160], left[96], right[48]; int gw; } tui_gauge;
+static int gauge_make(const tui_view *v, int W, tui_gauge *g)
+{
+    char pc[16];
+    const char *mk = v->exact ? (v->lb ? ">=" : "") : "~";
+    int ll, rl, room;
+    g->r1[0] = g->left[0] = g->right[0] = 0; g->gw = 0;
+    if (!v->gline) {                 /* MINIMAL keeps no gauge (nor a SUM source): what is alive, as one sum */
+        snprintf(g->r1, sizeof g->r1, "queued %llu  started %llu  pending+in-flight ~%s",
+                 (unsigned long long)v->q, (unsigned long long)v->s, fmt_count(pc, sizeof pc, v->alive));
+        if (u8_cols(g->r1) <= W - 1) return 1;
+        snprintf(g->r1, sizeof g->r1, "queued %llu  started %llu", (unsigned long long)v->q, (unsigned long long)v->s);
+        snprintf(g->left, sizeof g->left, "pending+in-flight ~%s", fmt_count(pc, sizeof pc, v->alive));
+        return 2;
+    }
+    ll = snprintf(g->left, sizeof g->left, "queued %llu  started %llu  pending %s%s  in-flight %s%llu  ",
+                  (unsigned long long)v->q, (unsigned long long)v->s, mk, fmt_count(pc, sizeof pc, v->pend), mk,
+                  (unsigned long long)v->inflt);
+    rl = snprintf(g->right, sizeof g->right, " peak %llu", (unsigned long long)v->peak);
+    if (ll >= (int)sizeof g->left) ll = (int)sizeof g->left - 1;
+    g->gw = W / 3; if (g->gw > 40) g->gw = 40;
+    room = W - 1 - ll - 2 - rl;
+    if (room >= 10) { if (g->gw > room) g->gw = room; if (g->gw < 10) g->gw = 10; return 1; }
+    snprintf(g->r1, sizeof g->r1, "queued %llu  started %llu  pending %s%s", (unsigned long long)v->q,
+             (unsigned long long)v->s, mk, fmt_count(pc, sizeof pc, v->pend));
+    ll = snprintf(g->left, sizeof g->left, "in-flight %s%llu  ", mk, (unsigned long long)v->inflt);
+    room = W - 1 - ll - 2 - rl;
+    if (g->gw > room) g->gw = room;
+    if (g->gw < 3) g->gw = 0;        /* no room for a bar worth the name: the numbers alone */
+    return 2;
+}
+
+/* The counts row: "finished .. failed .. retried .. dead .. dropped ..", each with its
+ * colours, flowed onto as many rows as the width needs (1.15.1: it was cut, colourless, and
+ * failed / dead could be the part cut). Returns the rows; with cap 0 it only counts. */
+static size_t counts_flow(const tui_view *v, int W, char *buf, size_t cap, size_t pos, int *rows)
+{
+    int color = v->color, k, col = 0, r = 1;
+    const char *R = color ? "\x1b[31m" : "", *G = color ? "\x1b[32m" : "", *X = color ? "\x1b[0m" : "";
+    char it[5][96], cn[48];
+    cn[0] = 0;                                   /* cancelled: part of failed, named when any */
+    if (v->cancel) snprintf(cn, sizeof cn, " (%llu cancelled)", (unsigned long long)v->cancel);
+    snprintf(it[0], sizeof it[0], "%sfinished %llu%s", G, (unsigned long long)v->fin, X);
+    snprintf(it[1], sizeof it[1], "%sfailed %llu%s%s", v->fail ? R : "", (unsigned long long)v->fail, X, cn);
+    snprintf(it[2], sizeof it[2], "retried %llu", (unsigned long long)v->retr);
+    snprintf(it[3], sizeof it[3], "%sdead %llu%s", v->dead ? R : "", (unsigned long long)v->dead, X);
+    snprintf(it[4], sizeof it[4], "%sdropped %llu%s", v->drop ? R : "", (unsigned long long)v->drop, X);
+    for (k = 0; k < 5; ++k) {
+        int w = vis_cols(it[k]);
+        if (k && col + 2 + w > W - 1) { pos = appendf(buf, cap, pos, "\n"); col = 0; ++r; }
+        else if (k) { pos = appendf(buf, cap, pos, "  "); col += 2; }
+        pos = appendf(buf, cap, pos, "%s", it[k]);
+        col += w;
+    }
+    pos = appendf(buf, cap, pos, "\n");
+    if (rows) *rows = r;
+    return pos;
+}
+static int counts_rows(const tui_view *v, int W) { int r; counts_flow(v, W, NULL, 0, 0, &r); return r; }
+
+/* The TASKS columns (TC_* bits) and the label's width at width W: the 77-column row of 1.15.0,
+ * with max ms and the percentiles past it when they fit (88 / 100 / 109 columns, as before);
+ * narrower, the columns go in this order - peak MB, avg ms, then the label from 16 to 12
+ * columns, ok%, drop, ok, dead, the label to 8, key, fail - and run stays. A row used to be
+ * 77 columns whatever the terminal had, and wrapped. */
+/* what a short terminal sheds (tui_view.lay): the sections, the gaps before the toast and the
+ * legend, the kpi line, the rule under the title */
+enum { LAY_HIDE_TASKS = 1, LAY_HIDE_REC = 2, LAY_NO_GAP = 4, LAY_NO_KPI = 8, LAY_NO_RULE = 16 };
+enum { TC_RUN = 1, TC_OK = 2, TC_FAIL = 4, TC_DEAD = 8, TC_DROP = 16, TC_PCT = 32, TC_AVG = 64, TC_MAX = 128,
+       TC_PCS = 256, TC_PEAK = 512, TC_KEY = 1024 };
+static int tasks_width(int cols, int lw)
+{
+    static const int BIT[] = { TC_RUN, TC_OK, TC_FAIL, TC_DEAD, TC_DROP, TC_PCT, TC_AVG, TC_MAX, TC_PCS, TC_PEAK, TC_KEY };
+    static const int WID[] = { 6, 6, 6, 6, 6, 6, 9, 9, 21, 9, 5 };
+    int k, w = 2 + lw;
+    for (k = 0; k < (int)(sizeof BIT / sizeof BIT[0]); ++k) if (cols & BIT[k]) w += WID[k];
+    return w;
+}
+static void tasks_columns(tui_view *v, int W)
+{
+    static const int SHED[] = { TC_PEAK, TC_AVG, -12, TC_PCT, TC_DROP, TC_OK, TC_DEAD, -8, TC_KEY, TC_FAIL };
+    int cols = TC_RUN | TC_OK | TC_FAIL | TC_DEAD | TC_DROP | TC_PCT | TC_AVG | TC_PEAK | TC_KEY |
+               (v->mcols ? TC_MAX : 0) | (v->pcols ? TC_PCS : 0), lw = 16, k;
+    for (k = 0; k < (int)(sizeof SHED / sizeof SHED[0]) && tasks_width(cols, lw) > W - 1; ++k) {
+        if (SHED[k] < 0) lw = -SHED[k];
+        else cols &= ~SHED[k];
+    }
+    v->tcols = cols | lw << 16;
+}
+
 /* rmu held: copy out under mu what the dashboard pane shows at `now` (see "render").
  * Layout first - which TASKS rows and RECENT records the terminal has room for - so that
  * only those are copied. `loop`: the live loop's frame, which clears `dirty`. *warn_plost:
@@ -2651,32 +3319,60 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
     v->nrows = v->more = v->nrec = 0;
     {   /* the layout: every line of the frame is one terminal row (each is fitted to W), and
          * the frame's last newline must not scroll the screen */
-        int budget = R - 1 - (v->color ? 2 : 1) - 3 - (v->miss ? 1 : 0) - v->nplines - (v->shed ? 1 : 0)
-                   - (v->arm_show ? 1 : 0)
-                   - (v->src == 2 ? 1 : 0)
-                   - ((v->l_folded || v->l_untracked || v->l_plost || v->l_trunc || v->l_nomem) ? 1 : 0)
-                   - (v->toast_on ? 2 : 0) - 1 - v->legrows;
-        int want_rows = 0, other = 0, want_rec = 0, np = 0, na = 0, lines = 0;
+        int fixed, budget, tmin, rres = 0, glines, clines;
+        int want_rows = 0, other = 0, want_rec = 0, np = 0, na = 0, tasks_hdr = 0;
         int srcrows = v->src == 1 && v->has_tasks;
+        tui_gauge gg;
+        glines = gauge_make(v, W, &gg);
+        clines = counts_rows(v, W);
+        tasks_columns(v, W);
+        v->lay = 0;
+        fixed = (v->color ? 2 : 1) + glines + clines + 1 + (v->miss ? 1 : 0) + v->nplines + (v->shed ? 1 : 0)
+              + (v->arm_show ? 1 : 0)
+              + (v->src == 2 ? 1 : 0)
+              + ((v->l_folded || v->l_untracked || v->l_plost || v->l_trunc || v->l_nomem) ? 1 : 0)
+              + (v->toast_on ? 2 : 0) + 1 + v->legrows;
+        budget = R - 1 - fixed;
         if (srcrows) {
             want_rows = v->src_n > ((size_t)1 << 30) ? 1 << 30 : (int)v->src_n;
-            budget -= 3;
+            tasks_hdr = 3;
         } else if (t->tasks) {
             tui_task *o = &t->tasks[0];
             uint64_t oterm = o->finished + o->dead + o->dropped;
             other = t->nfold || o->started || o->failed || o->retried || oterm;   /* '(other)' once it counted something */
             want_rows = t->ntasks - 1 + other;
-            budget -= 3 + (t->nfold ? 1 : 0) + ((t->tab && (t->lat_untracked || t->lat_unmatched)) ? 1 : 0);
+            tasks_hdr = 3 + (t->nfold ? 1 : 0) + ((t->tab && (t->lat_untracked || t->lat_unmatched)) ? 1 : 0);
         }
         if (v->has_rec) {
+            /* RECENT shows what the room has, up to every record both journals hold (1.15.0: at
+             * most the larger journal's size, so on a tall terminal the successes pushed the
+             * failures out of view) */
             np = (int)ring_held(t->p_seq, t->p_base, t->prob ? t->pcap : 0);
             na = (int)ring_held(t->a_seq, t->a_base, t->act ? t->acap : 0);
-            lines = (t->prob && t->pcap > (t->act ? t->acap : 0)) ? t->pcap : t->acap;
-            want_rec = np + na < lines ? np + na : lines;
-            budget -= 2;
+            want_rec = np + na;
         }
-        if (srcrows || t->tasks) {   /* TASKS first, leaving RECENT a few lines; "+N more" for the rest */
-            int room = budget - (want_rec < 3 ? want_rec : 3), show;
+        /* A short terminal sheds, in this order: RECENT's lines past 3, TASKS rows past 3 ("+N
+         * more" says how many), RECENT's lines to 1, TASKS rows to none, the RECENT section, the
+         * TASKS section (one line says what is hidden), the gaps before the toast and the legend,
+         * the kpi line, the rule under the title - then the final fit cuts what still does not
+         * fit, and says so. */
+        tmin = tasks_hdr ? tasks_hdr + (want_rows > 0 ? 1 : 0) : 0;   /* the header and a row or "+N more" */
+        if (v->has_rec && budget < tmin + 2 + 1) { v->lay |= LAY_HIDE_REC; budget -= 1; }   /* -1: the line saying so */
+        if (tasks_hdr && budget < tmin) { v->lay |= LAY_HIDE_TASKS; if (!(v->lay & LAY_HIDE_REC)) budget -= 1; }
+        if (v->lay & LAY_HIDE_TASKS) tasks_hdr = 0;
+        if (v->has_rec && !(v->lay & LAY_HIDE_REC)) {
+            int few = tasks_hdr ? tasks_hdr + (want_rows <= 3 ? want_rows : 4) : 0;   /* TASKS' few rows, "+N more" */
+            budget -= 2;
+            rres = want_rec < 3 ? want_rec : 3;      /* RECENT keeps a few lines from TASKS ... */
+            if (rres > budget - few) rres = budget - few;   /* ... once TASKS has its few */
+            if (rres < 1) rres = 1;
+        }
+        if (budget < 0) { v->lay |= LAY_NO_GAP; budget += 1 + (v->toast_on ? 1 : 0); }
+        if (budget < 0) { v->lay |= LAY_NO_KPI; budget += 1; }
+        if (budget < 0 && v->color) { v->lay |= LAY_NO_RULE; budget += 1; }
+        if (tasks_hdr) budget -= tasks_hdr;
+        if (tasks_hdr && (srcrows || t->tasks)) {   /* TASKS first, leaving RECENT a few lines; "+N more" for the rest */
+            int room = budget - rres, show;
             if (want_rows <= room) show = want_rows;
             else show = room - 1 > 0 ? room - 1 : 0;          /* one line says how many more */
             if (show > v->rows_cap) show = v->rows_cap;      /* no memory for more: still counted */
@@ -2716,10 +3412,13 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
             }
             v->nrows = n;
         }
-        if (v->has_rec) {
-            /* The two journals merged by time, newest last; `scroll` lines back. Shown: at
-             * most the larger journal's size, and what the screen has room for. */
-            int shown = want_rec, total = np + na, maxoff, ip = 0, ia = 0, m;
+        if (v->has_rec && !(v->lay & LAY_HIDE_REC)) {
+            /* The two journals merged by time, newest last; `scroll` lines back. Shown: every
+             * record they hold that the screen has room for - and when the room is short of
+             * them, at least min(problems held, half the room) are problems (the newest; the
+             * newest activity fills the rest), so the successes never push a retained failure
+             * out of view; scrolled back (k), the merged log as it is. */
+            int shown = want_rec, total = np + na, maxoff, ip = 0, ia = 0, m, pres = 0, ta = 0;
             if (shown > budget) shown = budget;
             if (shown < 1) shown = 1;
             if (shown > v->recs_cap) shown = v->recs_cap;
@@ -2730,11 +3429,14 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
             /* newest first: the k-th newest of a ring is (head - 1 - k) mod cap; a tie in time
              * puts the problem after the activity (a STARTED, then its FAILED, in one ms).
              * Stored newest first; the format prints them oldest at the top. */
+            if (t->scroll == 0 && shown < total) pres = np < (shown + 1) / 2 ? np : (shown + 1) / 2;
             for (k = 0, m = 0; k < t->scroll + shown && (ip < np || ia < na); ++k) {
                 int pi = ip < np ? (t->phead - 1 - ip + t->pcap * 2) % t->pcap : -1,
                     ai = ia < na ? (t->ahead - 1 - ia + t->acap * 2) % t->acap : -1;
                 int isp = pi >= 0 && (ai < 0 || t->prob[pi].ts >= t->act[ai].ts);
                 if (isp) ++ip; else ++ia;
+                if (pres && !isp && ta >= shown - pres) { --k; continue; }   /* the room left is the problems' */
+                if (!isp) ++ta;
                 if (k < t->scroll || m >= shown) continue;
                 if (isp) v->recs[m] = t->prob[pi];
                 else {
@@ -3163,23 +3865,21 @@ static void adapt_frame_us(gptps_tui *t, uint64_t us)
     mu_unlock(&t->mu);
 }
 
-/* full-width inverse title bar (color mode): left title, right-aligned stats */
+/* full-width inverse title bar (color mode): left title, right-aligned stats. Measured in
+ * columns (1.15.1: it counted bytes, so a non-ASCII title was padded short and could be cut
+ * inside a character); a title too long is cut, marked, before the stats go, and the stats
+ * go before the title is cut to fewer than 4 columns. */
 static size_t titlebar(char *buf, size_t cap, size_t pos, const gptps_tui *t, int W, const char *stats)
 {
-    char line[256];
-    int len, sl = (int)strlen(stats);
-    if (W > (int)sizeof line - 1) W = (int)sizeof line - 1;
-    len = snprintf(line, sizeof line, *brand(t) ? " GPTPS  %s" : " %s", t->cfg.title);
-    if (len < 0) len = 0;
-    if (len > (int)sizeof line - 1) len = (int)sizeof line - 1;
-    if (len + 2 + sl + 1 <= W) {
-        while (len < W - sl - 1) line[len++] = ' ';
-        memcpy(line + len, stats, (size_t)sl); len += sl;
-    }
-    if (len > W) len = W;
-    while (len < W) line[len++] = ' ';
-    line[len] = 0;
-    return appendf(buf, cap, pos, "\x1b[7m\x1b[1m%s\x1b[0m\n", line);
+    char tx[1024], fit[1024];
+    const char *lead = *brand(t) ? " GPTPS  " : " ";
+    int lc = u8_cols(lead), sl = u8_cols(stats), room, used;
+    tui_cl(t->cfg.title, tx, sizeof tx);
+    room = W - lc - 2 - sl - 1;                       /* the title's room beside the stats */
+    if (u8_cols(tx) > room && room < 4) { stats = ""; sl = 0; room = W - lc; }
+    used = lc + fit_text(t, tx, room, fit, sizeof fit);
+    return appendf(buf, cap, pos, "\x1b[7m\x1b[1m%s%s%*s%s%s\x1b[0m\n", lead, fit,
+                   sl ? W - used - sl - 1 : (W - used > 0 ? W - used : 0), "", stats, sl ? " " : "");
 }
 
 /* The dashboard pane, formatted from its view with no lock held. Returns the length it
@@ -3210,9 +3910,16 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
             memcpy(v->rule + rp, "\x1b[0m\n", 6);
             v->rule_W = W; v->rule_uni = uni;
         }
-        pos = appendf(buf, cap, pos, "%s", v->rule);
+        if (!(v->lay & LAY_NO_RULE)) pos = appendf(buf, cap, pos, "%s", v->rule);
     } else {
-        pos = appendf(buf, cap, pos, "%s%s%s%s   %s done/s\n", brand(t), t->cfg.title, up[0] ? "   " : "", up, rt);
+        char tail[160], fit[1024], tx[1024];
+        int room;
+        snprintf(tail, sizeof tail, "%s%s   %.40s done/s", up[0] ? "   " : "", up, rt);
+        tui_cl(t->cfg.title, tx, sizeof tx);
+        room = W - 1 - u8_cols(brand(t)) - u8_cols(tail);
+        if (u8_cols(tx) > room && room < 4) { tail[0] = 0; room = W - 1 - u8_cols(brand(t)); }
+        fit_text(t, tx, room, fit, sizeof fit);
+        pos = appendf(buf, cap, pos, "%s%s%s\n", brand(t), fit, tail);
     }
     if (v->shed) {                       /* ADAPT: what DEGRADE shed, under the header, until undone */
         char dl[320], sn[64], wn[160];
@@ -3243,47 +3950,31 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
         pos = appendf(buf, cap, pos, "%s%.*s%s\n", D, (int)u8_fit(al, W - 1), al, X);
     }
 
-    if (!v->gline) {                 /* MINIMAL keeps no gauge (nor a SUM source): what is alive, as one sum */
-        char pc[16], gl[128];
-        snprintf(gl, sizeof gl, "queued %llu  started %llu  pending+in-flight ~%s",
-                 (unsigned long long)v->q, (unsigned long long)v->s, fmt_count(pc, sizeof pc, v->alive));
-        pos = appendf(buf, cap, pos, "%.*s\n", (int)u8_fit(gl, W - 1), gl);   /* one row: the fit counts '\n' */
-    } else {   /* the gauges, and an in-flight bar fitted to what the line leaves of the width */
-        const char *mk = v->exact ? (v->lb ? ">=" : "") : "~";
-        unsigned j, gw, w;
-        int ll, rl;
-        char left[160], right[48], pc[16];
+    {   /* the gauges (gauge_make: one row, or two on a narrow terminal), and an in-flight bar
+         * fitted to what the row leaves of the width */
+        tui_gauge g;
+        unsigned j, w;
         const char *fillc = uni ? "\xe2\x96\x88" : "#";   /* full block / hash */
         const char *trakc = uni ? "\xe2\x96\x91" : ".";   /* light shade / dot  */
         const char *C = color ? "\x1b[36m" : "";          /* cyan bar */
-        ll = snprintf(left, sizeof left, "queued %llu  started %llu  pending %s%s  in-flight %s%llu  ",
-                      (unsigned long long)v->q, (unsigned long long)v->s, mk, fmt_count(pc, sizeof pc, v->pend), mk,
-                      (unsigned long long)v->inflt);
-        rl = snprintf(right, sizeof right, " peak %llu", (unsigned long long)v->peak);
-        gw = (unsigned)(W / 3); if (gw > 40) gw = 40;
-        if ((int)gw > W - 1 - ll - 2 - rl) gw = (unsigned)(W - 1 - ll - 2 - rl > 0 ? W - 1 - ll - 2 - rl : 0);
-        if (gw < 10) gw = 10;
-        w = (v->peak && v->inflt) ? (unsigned)((double)v->inflt * gw / (double)v->peak) : 0; if (w > gw) w = gw;
-        pos = appendf(buf, cap, pos, "%s%s[%s", left, D, C);
-        for (j = 0; j < gw; ++j) pos = appendf(buf, cap, pos, "%s", j < w ? fillc : trakc);
-        pos = appendf(buf, cap, pos, "%s%s]%s%s\n", X, D, X, right);
+        int rows = gauge_make(v, W, &g);
+        if (!v->gline) {
+            pos = appendf(buf, cap, pos, "%s\n", g.r1);
+            if (rows == 2) pos = appendf(buf, cap, pos, "%s\n", g.left);
+        } else {
+            if (rows == 2) pos = appendf(buf, cap, pos, "%s\n", g.r1);
+            if (g.gw > 0) {
+                unsigned gw = (unsigned)g.gw;
+                w = (v->peak && v->inflt) ? (unsigned)((double)v->inflt * gw / (double)v->peak) : 0; if (w > gw) w = gw;
+                pos = appendf(buf, cap, pos, "%s%s[%s", g.left, D, C);
+                for (j = 0; j < gw; ++j) pos = appendf(buf, cap, pos, "%s", j < w ? fillc : trakc);
+                pos = appendf(buf, cap, pos, "%s%s]%s%s\n", X, D, X, g.right);
+            } else {
+                pos = appendf(buf, cap, pos, "%s%s\n", g.left, g.right + 1);   /* no bar: "in-flight N  peak M" */
+            }
+        }
     }
-    {
-        char cn[48], pl[256];
-        int plen;
-        cn[0] = 0;                                   /* cancelled: part of failed, named when any */
-        if (v->cancel) snprintf(cn, sizeof cn, " (%llu cancelled)", (unsigned long long)v->cancel);
-        plen = snprintf(pl, sizeof pl, "finished %llu  failed %llu%s  retried %llu  dead %llu  dropped %llu",
-                        (unsigned long long)v->fin, (unsigned long long)v->fail, cn, (unsigned long long)v->retr,
-                        (unsigned long long)v->dead, (unsigned long long)v->drop);
-        if (plen >= 0 && (size_t)plen < sizeof pl && (int)u8_fit(pl, W - 1) == plen)
-            pos = appendf(buf, cap, pos, "%sfinished %llu%s  %sfailed %llu%s%s  retried %llu  %sdead %llu%s  %sdropped %llu%s\n",
-                          G, (unsigned long long)v->fin, X, (v->fail ? R : ""), (unsigned long long)v->fail, X, cn,
-                          (unsigned long long)v->retr, (v->dead ? R : ""), (unsigned long long)v->dead, X,
-                          (v->drop ? R : ""), (unsigned long long)v->drop, X);
-        else   /* narrower than the line: one row, cut, without its colors (the fit counts '\n') */
-            pos = appendf(buf, cap, pos, "%.*s\n", (int)u8_fit(pl, W - 1), pl);
-    }
+    pos = counts_flow(v, W, buf, cap, pos, NULL);   /* one row, or more when it does not fit */
     {   /* the tier, and the parts it runs without for want of memory (logged) */
         static const char *const MISS[5] = { "problems log", "tasks", "activity log", "latency", "percentiles" };
         char kl[320];
@@ -3292,7 +3983,7 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
         char sn[sizeof v->src_name * 2];
         snprintf(kl, sizeof kl, "kpi:%s mode:%s refresh:%ums%s%s", kpi_str(v->kpi), mode_str(v->mode), v->refresh,
                  v->src ? " source:" : "", v->src ? tui_cl(v->src_name, sn, sizeof sn) : "");
-        pos = appendf(buf, cap, pos, "%s%.*s%s\n", D, (int)u8_fit(kl, W - 1), kl, X);
+        if (!(v->lay & LAY_NO_KPI)) pos = appendf(buf, cap, pos, "%s%.*s%s\n", D, (int)u8_fit(kl, W - 1), kl, X);
         if (v->src == 2) {               /* never silent: what this frame shows instead */
             snprintf(kl, sizeof kl, "source %s: read failed (%s), %llu errors - own counts shown",
                      tui_cl(v->src_name, sn, sizeof sn), gptps_strerror(v->src_st), (unsigned long long)v->src_errors);
@@ -3338,13 +4029,24 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
     }
 
     v->rows_at = pos;                    /* what a DEGRADE step can shorten starts here */
-    if (v->has_tasks) {                  /* the TASKS tier and up, and shown (else not built) */
+    {   /* a short terminal: never silent about a section it hides */
+        int ht = (v->lay & LAY_HIDE_TASKS) && v->has_tasks, hr = (v->lay & LAY_HIDE_REC) && v->has_rec;
+        if (ht || hr)
+            pos = appendf(buf, cap, pos, "%s(%s%s%s hidden: a taller terminal shows %s)%s\n", D, ht ? "TASKS" : "",
+                          ht && hr ? " and " : "", hr ? "RECENT" : "", ht && hr ? "them" : "it", X);
+    }
+    if (v->has_tasks && !(v->lay & LAY_HIDE_TASKS)) {   /* the TASKS tier and up, and shown (else not built) */
+        int tc = v->tcols & 0xffff, lw = v->tcols >> 16;
         pos = appendf(buf, cap, pos, "\n%sTASKS%s\n", B, X);
         /* max ms beside avg ms once the handle table is on (LATENCY and up) and the width has
-         * room: the slowest queue->finish a FINISHED item of the type took since install */
-        pos = appendf(buf, cap, pos, "%s  %-16s %5s %5s %5s %5s %5s %5s %8s%s%s %8s  key%s\n",
-                      D, "label", "run", "ok", "fail", "dead", "drop", "ok%", "avg ms",
-                      v->mcols ? "   max ms" : "", v->pcols ? "    p50    p95    p99" : "", "peak MB", X);
+         * room: the slowest queue->finish a FINISHED item of the type took since install. The
+         * columns the width has room for (tasks_columns). */
+        pos = appendf(buf, cap, pos, "%s  %-*s%s%s%s%s%s%s%s%s%s%s%s\n", D, lw, "label",
+                      tc & TC_RUN ? "   run" : "", tc & TC_OK ? "    ok" : "", tc & TC_FAIL ? "  fail" : "",
+                      tc & TC_DEAD ? "  dead" : "", tc & TC_DROP ? "  drop" : "", tc & TC_PCT ? "   ok%" : "",
+                      tc & TC_AVG ? "   avg ms" : "", tc & TC_MAX ? "   max ms" : "",
+                      tc & TC_PCS ? "    p50    p95    p99" : "", tc & TC_PEAK ? "  peak MB" : "",
+                      tc & TC_KEY ? "  key" : "", X);
         /* the types in the order first seen, then '(other)' once anything was folded there */
         for (i = 0; i < v->nrows; ++i) {
             const tui_vrow *k = &v->rows[i];
@@ -3377,11 +4079,17 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
             else            strcpy(peak, "      --");
             pcs[0] = 0;
             if (v->pcols) snprintf(pcs, sizeof pcs, " %6s %6s %6s", k->pq[0], k->pq[1], k->pq[2]);
-            pos = appendf(buf, cap, pos, "  %s %5s %5s %5s %5s %5s %s%5s%s %8s%s%s %8s  %s\n",
-                          tui_cell(k->label, lb, sizeof lb, 16), fmt_count(c[0], sizeof c[0], k->started),
-                          fmt_count(c[1], sizeof c[1], k->finished), fmt_count(c[2], sizeof c[2], k->failed),
-                          fmt_count(c[3], sizeof c[3], k->dead), fmt_count(c[4], sizeof c[4], k->dropped),
-                          pc, pct, color ? X : "", lat, mx, pcs, peak, key);
+            pos = appendf(buf, cap, pos, "  %s", tui_cell(k->label, lb, sizeof lb, lw));
+            if (tc & TC_RUN)  pos = appendf(buf, cap, pos, " %5s", fmt_count(c[0], sizeof c[0], k->started));
+            if (tc & TC_OK)   pos = appendf(buf, cap, pos, " %5s", fmt_count(c[1], sizeof c[1], k->finished));
+            if (tc & TC_FAIL) pos = appendf(buf, cap, pos, " %5s", fmt_count(c[2], sizeof c[2], k->failed));
+            if (tc & TC_DEAD) pos = appendf(buf, cap, pos, " %5s", fmt_count(c[3], sizeof c[3], k->dead));
+            if (tc & TC_DROP) pos = appendf(buf, cap, pos, " %5s", fmt_count(c[4], sizeof c[4], k->dropped));
+            if (tc & TC_PCT)  pos = appendf(buf, cap, pos, " %s%5s%s", pc, pct, color ? X : "");
+            if (tc & TC_AVG)  pos = appendf(buf, cap, pos, " %8s", lat);
+            pos = appendf(buf, cap, pos, "%s%s", tc & TC_MAX ? mx : "", tc & TC_PCS ? pcs : "");
+            if (tc & TC_PEAK) pos = appendf(buf, cap, pos, " %8s", peak);
+            pos = appendf(buf, cap, pos, "%s%s\n", tc & TC_KEY ? "  " : "", tc & TC_KEY ? key : "");
         }
         if (v->more)                     /* fitted to the terminal: the rows it has no room for */
             pos = appendf(buf, cap, pos, "  %s+%d more (a taller terminal shows them)%s\n", D, v->more, X);
@@ -3394,7 +4102,7 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
                           D, (unsigned long long)v->lat_untracked, v->lat_cap, (unsigned long long)v->lat_unmatched, X);
     }
 
-    if (v->has_rec) {                    /* a journal's tier and up, and shown (else not built) */
+    if (v->has_rec && !(v->lay & LAY_HIDE_REC)) {    /* a journal's tier and up, and shown (else not built) */
         char lost[48];
         lost[0] = 0;
         if (v->frame_unseen)
@@ -3431,11 +4139,11 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
     if (v->toast_on) {
         char shown[sizeof v->status * 2];
         tui_clean(v->status, strlen(v->status), shown, sizeof shown, W - 1, NULL);
-        pos = appendf(buf, cap, pos, "\n%s%s%s\n", (color ? "\x1b[36m" : ""), shown, X);
+        pos = appendf(buf, cap, pos, "%s%s%s%s\n", (v->lay & LAY_NO_GAP) ? "" : "\n", (color ? "\x1b[36m" : ""), shown, X);
     }
 
     /* key legend: task hotkeys first, then the global keys, wrapped to the width (cached) */
-    pos = appendf(buf, cap, pos, "\n%s%s%s\n", D, v->legend, X);
+    pos = appendf(buf, cap, pos, "%s%s%s%s\n", (v->lay & LAY_NO_GAP) ? "" : "\n", D, v->legend, X);
     return pos;
 }
 
@@ -3443,6 +4151,8 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
  * finished. The dashboard formats its view, which the caller has just taken. */
 static size_t pane_format(gptps_tui *t, char *buf, size_t cap)
 {
+    if (draw_width(t) < TUI_MIN_W || draw_rows(t) < TUI_MIN_R)   /* no pane is legible there */
+        return frame_small(buf, cap, draw_width(t), draw_rows(t));
     switch (t->pane) {
         case TUI_PANE_SETTINGS: return render_settings(t, buf, cap);
         case TUI_PANE_HELP:     return render_help(t, buf, cap);
@@ -4027,15 +4737,17 @@ int gptps_tui_press(gptps_tui *t, int key)
     if (t->pane == TUI_PANE_TASKS)    return tasks_press(t, key);
     if (t->pane == TUI_PANE_DETAIL)   return detail_press(t, key);
     if (t->pane == TUI_PANE_DL)       return deadletter_press(t, key);
-    if (t->pane == TUI_PANE_HELP) {                     /* help overlay: any key returns */
+    if (t->pane == TUI_PANE_HELP) {                     /* help overlay: k / j scroll it, any other key returns */
         if (key == 'q' || key == 'Q') { tui_quit(t); return -1; }
+        if (key == 'k' || key == 'K') { mu_lock(&t->rmu); if (t->help_top > 0) t->help_top--; mu_unlock(&t->rmu); return 2; }
+        if (key == 'j' || key == 'J') { mu_lock(&t->rmu); t->help_top++; mu_unlock(&t->rmu); return 2; }   /* clamped when drawn */
         t->pane = TUI_PANE_DASH; return 4;
     }
     if (key == 'q' || key == 'Q' || key == 27) {
         tui_quit(t);
         return -1;
     }
-    if (key == '?') { t->pane = TUI_PANE_HELP; return 4; }      /* open the help overlay */
+    if (key == '?') { mu_lock(&t->rmu); t->help_top = 0; mu_unlock(&t->rmu); t->pane = TUI_PANE_HELP; return 4; }      /* open the help overlay */
     /* Copies, taken under the lock and used without it: add_task on another thread may
      * grow the entries' array or replace this entry's payload meanwhile. The payload's
      * copy is allocated with the lock released, then filled under it if its size still

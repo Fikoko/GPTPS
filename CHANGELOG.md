@@ -5,6 +5,78 @@ All notable changes to GPTPS are recorded here. Format follows
 semantic versioning; the ABI version (`GPTPS_ABI_VERSION_*`) moves independently of
 the release version and is documented in `include/gptps.h`.
 
+## [Unreleased]
+
+The dashboard fits the terminal: every frame of every pane, at any size and with any
+text. This is a patch release: no API, setting or default changes, and the core is
+unchanged (ABI 2.11).
+
+### Fixed
+
+- **Every frame fits the terminal.** This covers `gptps_tui_render`, `gptps_tui_snapshot`
+  and the live loop, on every pane. A final pass now runs on each frame.
+  - It cuts each line to the terminal's columns. The cut lands on a character boundary and
+    never inside an escape sequence. It is marked with "…" ("~" without unicode), and a
+    colour active at the cut is reset.
+  - It keeps the frame within the terminal's rows. It cuts body lines, shows a dim "… N
+    more lines (a taller terminal shows them)" marker, and keeps the key legend.
+  - A line wider than the terminal no longer wraps, and a tall frame no longer scrolls or
+    flickers. In 1.15.0, 779 of 960 measured frames across all panes and sizes did not fit.
+- **Display width counts real columns.** It is now a table-driven wcwidth (Markus Kuhn's
+  ranges, updated for emoji). East Asian wide and fullwidth characters and emoji count 2
+  columns; combining marks, ZWJ and variation selectors count 0. Task names, labels,
+  titles and stderr tails in those scripts no longer overflow or break table alignment.
+- **Below 20x5 a frame says "terminal too small (needs 20x5)".** A frame is never drawn
+  wider than the terminal; 1.15.0 drew at least 24 columns.
+- **RECENT keeps failures in view.** It shows every record the PROBLEMS and ACTIVITY
+  journals hold that the terminal has room for; it used to show at most the larger
+  journal's size. When room is short, at least min(problems held, half the room) lines
+  are problems, newest first. Successes no longer push retained failures out of view.
+- **Pane titles fit on every pane.** A long title is cut, with a marker, before the pane's
+  name. The dashboard's title bar is now measured in columns; it used to count bytes and
+  could cut inside a character.
+- **Text wraps to the width.** The dead-letter view's explanation and every pane's key
+  legend wrap to the width (the dead-letter lines were 84 and 86 columns at 80). Setting
+  details wrap too.
+- **The help overlay fits the terminal and scrolls** with k / j (the arrows), showing "lines
+  a-b of n" in its title. Any other key still returns. It used to print 36 rows whatever
+  the terminal's height.
+- **Narrow terminals.** On the dashboard, the gauge and totals rows break onto more rows.
+  The TASKS table drops columns in a documented order: peak MB, avg ms, label 16 to 12,
+  ok%, drop, ok, dead, label to 8, key, fail. The tasks pane narrows its name column, then
+  drops exec, then pri; the settings key column narrows.
+- **Short terminals.** The dashboard sheds in a documented order, so a frame never exceeds
+  the rows:
+  1. RECENT lines past 3.
+  2. TASKS rows past 3.
+  3. RECENT down to 1 line.
+  4. The remaining TASKS rows.
+  5. RECENT.
+  6. TASKS (a line says what is hidden).
+  7. The blank lines.
+  8. The kpi line.
+  9. The rule under the title.
+
+  The settings and detail panes drop their details block before the list goes below 3 rows.
+
+### Tests
+
+- **`tests/test_tui_fit.c` (new)** checks 9,840 frames: every pane on a grid of 1–260
+  columns by 1–80 rows, with colour and unicode on and off. The data is heavy: wide, emoji,
+  combining-mark and long names; held dead letters; a long status; the delete prompt.
+  - Each frame is measured against an independent reference wcwidth: widths, rows, whole
+    escape sequences, valid UTF-8, the legend present, and "too small" below the minimum.
+  - It also checks the RECENT rule on a tall and a short terminal, and that `frame_diff`
+    output stays on screen.
+  - It includes unit cases for the fit pass, a 20,000-case fuzz, and layout checks:
+    wrapping, titles, help scrolling, and the TASKS column order.
+  - It fails without the final pass (2,902 checks), without wide-character widths (2,992),
+    and without the "too small" frame (4,740).
+- **`tests/test_tui_unit.c`:** two tests are updated, each with a comment saying why.
+  `test_journals` now expects every held record on a tall terminal and problems kept on a
+  short one; it had pinned the RECENT bug. `test_frame_grows` builds its big frame from many
+  long settings, because the 40,000-character title it used is now fitted.
+
 ## [1.15.0] - 2026-12-03
 
 Statistics history on disk, as a new opt-in add-on. GPTPS kept every statistic in memory

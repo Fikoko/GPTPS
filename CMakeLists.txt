@@ -1367,6 +1367,14 @@ if(GPTPS_HAL_SOURCE MATCHES "hal_sim\\.c$")
 endif()
 add_test(NAME tui_unit COMMAND test_tui_unit)
 set_tests_properties(tui_unit PROPERTIES TIMEOUT 60)
+# 1.15.1: every pane's frame fits the terminal - widths (a reference wcwidth of its own),
+# rows, whole escapes, the legend kept, "too small" below the minimum - on a grid of sizes
+# with heavy wide / emoji / long data; the final fit pass itself, fuzzed. Pure: no terminal.
+add_executable(test_tui_fit tests/test_tui_fit.c)
+target_include_directories(test_tui_fit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_tui_fit PRIVATE gptps)
+add_test(NAME tui_fit COMMAND test_tui_fit)
+set_tests_properties(tui_fit PROPERTIES TIMEOUT 120)
 # gptps_tui_source (1.12): the dashboard showing a host's numbers, read only at a frame
 add_executable(test_tui_source tests/test_tui_source.c)
 target_include_directories(test_tui_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)

@@ -216,7 +216,12 @@ typedef struct {
      * PROBLEMS journal (FAILED, RETRIED, DEAD_LETTERED, DROPPED, each with why) from the
      * PROBLEMS tier up, and the ACTIVITY journal (QUEUED, STARTED, FINISHED; 24 B a record)
      * from NORMAL up. The pane merges them by time - so a 1.10 frame's FINISHED lines are
-     * still there - and shows problems only when ACTIVITY is off. Each record has a sequence
+     * still there - and shows problems only when ACTIVITY is off. A frame shows every record
+     * the two hold that the terminal has room for (1.15.1; before, at most the larger
+     * journal's size); when the room is short of them, at least min(problems held, half the
+     * room, rounded up) lines are problems - the newest - and the newest activity fills the
+     * rest, so successes never push a retained failure out of view (scrolled back with 'k',
+     * the merged log as it is). Each record has a sequence
      * number, so a frame knows exactly how many were overwritten before any frame showed
      * them: "N not shown" on the RECENT line (what left either journal since the last
      * frame - overwritten, or dropped by a resize, a 0 or a tier below the journal's),
@@ -455,7 +460,22 @@ gptps_status gptps_tui_add_task_ex(gptps_tui *t, const char *task_name, const ch
                                    const gptps_submit_options *opts);
 
 /* Render one frame into `buf` (NUL-terminated, truncated to cap - with a "[frame
- * truncated]" line, counted). Returns the length written (excluding NUL). Pure read of
+ * truncated]" line, counted). Returns the length written (excluding NUL). Every frame -
+ * this one, gptps_tui_snapshot's, the live loop's - fits cols x rows (1.15.1): no line is
+ * wider than cols display columns (East Asian wide characters and emoji count two,
+ * combining marks none; escapes none), and it has fewer lines than rows (its last newline
+ * is a row too); a line cut to the width ends with a marker (an ellipsis; '~' without unicode),
+ * and lines cut for the height leave "... N more lines (a taller terminal shows them)"
+ * where they were, the key legend kept at the bottom. Below 20 columns or 5 rows a frame
+ * says "terminal too small (needs 20x5)" (in fewer words when that is wider). The panes
+ * lay out for the size first, so the cut is rare: titles are cut (marked) before the pane's
+ * name; legends and explanations wrap; the help overlay scrolls; narrower than 78 columns
+ * the TASKS table drops columns in this order - peak MB, avg ms, the label 16 -> 12
+ * columns, ok%, drop, ok, dead, the label -> 8, key, fail (run stays) - and the gauge and
+ * totals rows break onto more; shorter than it needs, the dashboard sheds RECENT's lines
+ * past 3, TASKS rows past 3 ("+N more"), RECENT's lines to 1, TASKS rows to none, then
+ * RECENT, then TASKS (a line says what is hidden), then the blank lines before the toast
+ * and the legend, the kpi line, the rule. Pure read of
  * live state - no terminal needed. The dashboard pane copies what it shows out under the
  * dashboard's lock - only the TASKS rows and RECENT lines that fit the terminal's height
  * (cols / rows: 80x24 headless) - and formats it with the lock released, so the engine's
@@ -471,7 +491,9 @@ size_t gptps_tui_render(gptps_tui *t, char *buf, size_t cap);
  * requests quit (returns -1); 'k'/'j' scroll the log (returns 2); 'm' steps the
  * KPI tier up (FULL wraps to MINIMAL; never into OFF), 'u' restores the requested tier after a
  * degrade (see ADAPT at gptps_tui_health) and 'p' toggles pause (returns 3, "reconfigured"); 's' opens the
- * settings editor and '?' toggles the help overlay (returns 4, "UI"); else 0. In the
+ * settings editor and '?' toggles the help overlay (returns 4, "UI"); in the help
+ * overlay 'k'/'j' (the arrows) scroll it when the terminal is too short for all of it
+ * (returns 2) and any other key returns to the dashboard; else 0. In the
  * tasks, settings and detail panes 'R' (or 'r') reads the engine again now (returns 4;
  * see PANES at gptps_tui_run) - in the dead-letter view 'r' still re-submits all. */
 int gptps_tui_press(gptps_tui *t, int key);
