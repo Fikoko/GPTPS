@@ -419,20 +419,6 @@ static void test_frame_fit_unit(void)
     frame_fit(b, sizeof b, strlen(b), 80, 4, 0, 0);
     CHECK(strcmp(b, "a\n... 4 more lines (a taller terminal shows them)\nlast\n") == 0);
     if (strcmp(b, "a\n... 4 more lines (a taller terminal shows them)\nlast\n") != 0) show("got", b);
-    if (strcmp(b, "a\n... 4 more lines (a taller terminal shows them)\nlast\n") != 0) {
-        /* which step differs: the widths, the fit, the marker's own text */
-        char mk2[160], t2[96];
-        int v;
-        printf("  diag: u8_width('.')=%d u8_width(' ')=%d u8_fit(\"abc def\",80)=%lu u8_cols(\"abc\")=%d\n",
-               u8_width('.'), u8_width(' '), (unsigned long)u8_fit("abc def", 80), u8_cols("abc"));
-        snprintf(t2, sizeof t2, "%s %lu more lines", "...", 4ul);
-        show("snprintf", t2);
-        for (v = 0; v < 3; ++v) {
-            size_t ml = rows_marker(mk2, sizeof mk2, 4ul, 80, 0, 0, v);
-            printf("  diag: variant %d ml=%lu", v, (unsigned long)ml);
-            show("", mk2);
-        }
-    }
     /* a buffer with no room for the marker's words: shorter words, then more lines go */
     strcpy(b, "a\nb\nc\nd\ne\nf\ng\nh\n\n\n\n\n\n\n\nkeys: x\n");
     n = strlen(b);

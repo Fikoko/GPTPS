@@ -1818,17 +1818,32 @@ static int line_is_keys(const char *s, size_t n)
     return n - i >= 5 && memcmp(s + i, "keys:", 5) == 0;
 }
 
-/* The rows' marker for `more` lines cut, fitted to W, into out; its bytes. */
+/* The rows' marker for `more` lines cut, fitted to W, into out; its bytes. Built with
+ * plain copies, no printf: on CI's Windows -O2 leg (MSYS2 gcc 15, mingw's snprintf) the
+ * snprintf'd text came back cut after its first character once frame_fit was inlined
+ * with constant arguments - a string-length folding the copies below cannot meet. */
 static size_t rows_marker(char *out, size_t cap, unsigned long more, int W, int uni, int color, int variant)
 {
+    static const char *const WORDS[3] = { " more lines (a taller terminal shows them)", " more lines", "" };
     const char *dots = uni ? "\xe2\x80\xa6" : "...";
-    char txt[96];
-    size_t n;
-    if (variant == 0) snprintf(txt, sizeof txt, "%s %lu more lines (a taller terminal shows them)", dots, more);
-    else if (variant == 1) snprintf(txt, sizeof txt, "%s %lu more lines", dots, more);
-    else snprintf(txt, sizeof txt, "%s+%lu", dots, more);
-    n = u8_fit(txt, W);
-    return (size_t)snprintf(out, cap, "%s%.*s%s\n", color ? "\x1b[2m" : "", (int)n, txt, color ? "\x1b[0m" : "");
+    char txt[96], num[24];
+    size_t tl = 0, nl = 0, n, o = 0, k;
+    const char *on = color ? "\x1b[2m" : "", *off = color ? "\x1b[0m" : "";
+    if (variant < 0 || variant > 2) variant = 2;
+    do { num[nl++] = (char)('0' + more % 10u); more /= 10u; } while (more && nl < sizeof num);
+    memcpy(txt + tl, dots, strlen(dots)); tl += strlen(dots);
+    txt[tl++] = variant == 2 ? '+' : ' ';
+    for (k = nl; k > 0; --k) txt[tl++] = num[k - 1];  /* the digits, most significant first */
+    memcpy(txt + tl, WORDS[variant], strlen(WORDS[variant])); tl += strlen(WORDS[variant]);
+    txt[tl] = 0;
+    n = u8_fit(txt, W);                              /* the bytes that fit W columns */
+    if (!cap) return 0;
+    k = strlen(on);  if (o + k < cap) { memcpy(out + o, on, k);  o += k; }
+    if (o + n < cap) { memcpy(out + o, txt, n); o += n; }
+    k = strlen(off); if (o + k < cap) { memcpy(out + o, off, k); o += k; }
+    if (o + 1 < cap) out[o++] = '\n';
+    out[o] = 0;
+    return o;
 }
 
 /* frame_fit: see above. buf holds len bytes (NUL at len), cap its room. Returns the new
