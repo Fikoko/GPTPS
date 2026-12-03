@@ -335,6 +335,24 @@ jobs:
              -DCMAKE_C_FLAGS="-std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-parameter"
       - name: Build (-Werror)
         run: cmake --build build-werror
+      # TEMPORARY (1.15.1 diagnosis): which gcc optimization cuts tui_fit's rows marker
+      # to one character on this toolchain. Rebuilds that one test per flag; removed again
+      # once the cause is known.
+      - name: TEMP bisect tui_fit -O2 marker
+        continue-on-error: true
+        run: |
+          gcc --version | head -1
+          lib=$(find build-werror -name 'libgptps.a' | head -1); echo "lib=$lib"
+          for f in "" -fno-inline -fno-inline-functions -fno-inline-small-functions -fno-ipa-cp -fno-ipa-sra \
+                   -fno-tree-vrp -fno-strict-aliasing -fno-tree-pre -fno-tree-vectorize -fno-tree-ccp \
+                   -fno-tree-dse -fno-tree-dominator-opts -fno-optimize-strlen -fno-tree-loop-distribute-patterns \
+                   -fno-builtin -O1 -Os; do
+            if gcc -std=c99 -O2 $f -Iinclude -Iaddons tests/test_tui_fit.c "$lib" -o tfit.exe 2>err.txt; then
+              r=$(./tfit.exe 2>/dev/null | grep -c "^FAIL"); echo "flag [${f:-none}]: FAIL lines=$r"
+            else echo "flag [${f:-none}]: build failed: $(head -3 err.txt)"; fi
+          done
+          gcc -std=c99 -O2 -S -fverbose-asm -Iinclude -Iaddons tests/test_tui_fit.c -o tfit.s && \
+            awk '/^rows_marker:/,/\.seh_endproc/' tfit.s | head -150 || true
       - name: Test (-Werror)
         run: ctest --test-dir build-werror --output-on-failure --no-tests=error
       # Exercise the installed CMake exports on Windows, not just in-tree targets.
