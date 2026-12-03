@@ -58,11 +58,16 @@ unchanged (ABI 2.11).
   9. The rule under the title.
 
   The settings and detail panes drop their details block before the list goes below 3 rows.
-- **The rows marker is full width with MSYS2 gcc 16.** At -O2/-O3, gcc 16.2 (x86_64,
-  UCRT) cloned the marker's builder and passed the constant 1 in place of the terminal's
-  width, so the marker shrank to "…". The builder is now kept out of GCC's
-  interprocedural passes (`noipa`, GCC 8 and later). This costs nothing measurable: it
-  runs once per cut frame. Other compilers are unaffected.
+- **Workaround for a GCC 16 miscompile of the dashboard.** gcc 16.2 (MSYS2, x86_64
+  UCRT) miscompiled specialised copies of the fit helpers.
+  - At -O3 the "N more lines" marker shrank to "…": a clone used the constant 1 in place
+    of the terminal's width.
+  - At -O3 -fno-inline more frames broke, including the "too small" frame and the key
+    legend.
+  - The cause is IPA known-bits propagation: `-fno-ipa-bit-cp` alone fixes every case. `gptps_tui.c` now turns it off for its own code on GCC 16 and later,
+    using `push_options` / `pop_options`, so a file that includes it keeps its own
+    options.
+  - Other compilers and GCC versions are unaffected.
 
 ### Tests
 
