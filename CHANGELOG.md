@@ -86,6 +86,11 @@ unchanged (ABI 2.11).
   `test_journals` now expects every held record on a tall terminal and problems kept on a
   short one; it had pinned the RECENT bug. `test_frame_grows` builds its big frame from many
   long settings, because the 40,000-character title it used is now fitted.
+- **`durable_crash`** prints one progress line per round: the seconds so far and the
+  slowest child. Its ctest limit is now 300 s (was 120). A sanitized run takes 60–80 s,
+  and once on CI one ran past 120 s without a word. Each child already stops at 20 s on
+  SIGALRM, so a hang is still reported as a failure; the limit only has to outlast a slow
+  runner.
 
 ## [1.15.0] - 2026-12-03
 

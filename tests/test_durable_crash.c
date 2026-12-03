@@ -1349,21 +1349,35 @@ static void describe(uint32_t seed, int round, int mode, uint32_t at)
                  S->dir_einval ? ", every fsync of the directory failing with EINVAL" : "");
 }
 
+/* Milliseconds on a clock that only goes forward: how long each child took, so that the
+ * progress lines (see main) show where a slow sweep spends its time. */
+static long g_slowest_ms;
+static long mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
 /* One child: run the workload, crash it as planned, and judge what it left. */
 static void run_one(uint32_t seed, int round, int group, int mode, uint32_t at, int dir_einval)
 {
     pid_t pid;
     int wst = 0, k, planned;
+    long t_start;
     write_initial(round);
     memset(S, 0, offsetof(shared, nfile) + sizeof S->nfile);
     S->mode = mode; S->at = at; S->seed = seed; S->round = round; S->group = group;
     S->dir_einval = dir_einval;
     fflush(stdout);
+    t_start = mono_ms();
     pid = fork();
     CHECK(pid >= 0);
     if (pid < 0) return;
     if (pid == 0) child_main();         /* never returns */
     while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) { }
+    t_start = mono_ms() - t_start;
+    if (t_start > g_slowest_ms) g_slowest_ms = t_start;
     g_runs[at ? mode : M_N] += 1;
     g_broke_runs += S->broke ? 1u : 0u;
     g_dir2_runs += (S->hit2 && S->hit2_io == IO_DIRSYNC) ? 1u : 0u;
@@ -1661,6 +1675,13 @@ int main(int argc, char **argv)
                 /* A directory that cannot be synced is not an error: the workload, with
                  * every fsync of the directory failing with EINVAL, goes as written. */
                 run_one(seed, round, group, M_AFTER, 0, 1);
+                /* progress, flushed before the next fork: a CI timeout then shows how far
+                 * the sweep got and whether one run or all of them were slow (each child
+                 * is stopped by SIGALRM after 20 s, so a hang is a verdict, not a stall) */
+                printf("  seed %u, %s, %s: %ld s so far, slowest run %ld ms\n", seed,
+                       round_name[round], group ? "three threads" : "one thread",
+                       (long)(time(NULL) - t0), g_slowest_ms);
+                g_slowest_ms = 0;
             }
         }
     }

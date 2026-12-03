@@ -892,7 +892,9 @@ target_link_options(test_durable_crash PRIVATE
     "LINKER:--wrap=fopen,--wrap=fread,--wrap=fwrite,--wrap=fflush,--wrap=fclose"
     "LINKER:--wrap=fsync,--wrap=ftruncate,--wrap=rename,--wrap=remove")
 add_test(NAME durable_crash COMMAND test_durable_crash)
-set_tests_properties(durable_crash PROPERTIES TIMEOUT 120)
+# A sanitized run takes 60-80 s; each child is stopped after 20 s by SIGALRM, so a hang
+# is reported as a verdict - this limit only has to outlast a slow runner.
+set_tests_properties(durable_crash PROPERTIES TIMEOUT 300)
 endif()
 # Complexity gate, like admission_perf: draining a recovered backlog stays LINEAR in
 # its size (the observer's lookup used to walk every record, per event).
