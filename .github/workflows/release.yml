@@ -236,5 +236,7 @@ jobs:
             dist/gptps_wasm_exec.h
             dist/gptps_stats.c
             dist/gptps_stats.h
+            dist/gptps_statslog.c
+            dist/gptps_statslog.h
             dist/gptps_xport.c
             dist/gptps_xport.h

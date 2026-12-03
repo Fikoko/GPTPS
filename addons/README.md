@@ -41,6 +41,7 @@ calling everything an add-on.
 | `retry` | module | observer + constraint | all | `gptps::retry` | `gptps-retry` |
 | `sched` | module | scheduler (EDF, aging; fair share adds an observer) + constraint (shed late) | all | `gptps::sched` | `gptps-sched` |
 | `stats` | module | observer | all | `gptps::stats` | `gptps-stats` |
+| `statslog` | module | none — host calls + settings (reads a `stats` object) | all | `gptps::statslog` | `gptps-statslog` |
 | `tui` | module | observer + settings | all | `gptps::tui` | `gptps-tui` |
 | `wasm_exec` | module | task | all | `gptps::wasm_exec` | `gptps-wasm_exec` |
 | `xport` | *composition* | observer (on each worker's own engine) — owns an engine per worker | **POSIX** | `gptps::xport` | `gptps-xport` |
@@ -655,6 +656,69 @@ gptps_stats_task(st, "resize", &c);                 // one task type
   registry: there is no `gptps_unregister_setting`, so a registered read callback
   would outlive `gptps_stats_close`. If a host wants them in the TUI, that is the
   accessor argument the non-goals table asks for.
+
+## statslog — statistics history on disk
+
+`gptps_statslog.c` / `gptps_statslog.h` (1.15; needs `stats`). GPTPS keeps every
+statistic in memory. This add-on is the optional way to keep their **history**: each
+`gptps_statslog_write()` takes one `gptps_stats_snapshot` and appends it as one JSON line
+to a file, with optional rotation and retention. It is mechanism only — the host picks
+every value, and nothing runs unless the host opens it. It observes no event, owns no
+thread and keeps no global state: all its work happens inside the calls the host makes,
+so the engine pays nothing.
+
+```c
+gptps_stats *st = gptps_stats_install(e);              // BEFORE you submit anything
+gptps_statslog_config c = { sizeof c };
+c.dir = "/var/lib/myapp/stats";                         // must exist; never created
+c.rotate = "1d";                                        // a file a day, from midnight UTC
+c.keep = "30d";                                         // delete files that ended > 30 days ago
+gptps_statslog *lg = gptps_statslog_open(e, st, &c);   // NULL + a WARN naming the bad field
+... from the host's own timer:  gptps_statslog_write(lg);
+gptps_shutdown(e);
+gptps_statslog_write(lg);                               // optional: the final totals
+gptps_statslog_close(lg);                               // AFTER shutdown, BEFORE the stats object
+gptps_stats_close(st);
+```
+
+- **Files**: `<prefix>-YYYYMMDDTHHMMSSZ.jsonl` (then `.1.jsonl`, `.2.jsonl`... when
+  `rotate_bytes` splits a period), the stamp always a UTC instant: the period's start, or
+  with no `rotate` the second the file began. A restart appends to the file it would be
+  writing; a line a crash cut short gets its newline first.
+- **The line** (format `v: 1`): `ts` (UTC, ms), `unix_ms`, `uptime_ms`, `line` (a gap is a
+  lost line), `totals`, the stats object's own health (`stats`: untracked handles, folded
+  types, ...), `tasks` — one row per task type by name, all from one snapshot, so they
+  add up — `tasks_missing` (0 unless memory ran out; never cut silently) and the add-on's
+  own failure counts (`log`). Every key is listed in the header.
+- **Durations** (`rotate`, `keep`): strictly `N` + `s` / `m` (minutes) / `h` / `d` / `w`, or
+  `month` / `Nmonth`; no 0, no sign, no fraction, no space, at most 100 years. Anything else
+  is refused with a message naming the value — at open and through the settings — never
+  clamped.
+- **Alignment**: periods are multiples of the duration from Monday 1970-01-05 00:00, so
+  `6h` starts at 00/06/12/18, `1d` at midnight, `1w` on Mondays, `month` on the 1st; in
+  UTC, or local time with `GPTPS_STATSLOG_LOCALTIME` (a period is then local wall-clock
+  time: a 23 h or 25 h day at a daylight-saving change).
+- **Retention**: by age (`keep`: a file whose period ended — the next newer file began —
+  more than that long ago, by the stamps in the names, never mtime) and by count
+  (`keep_files`: the newest N); either limit deletes. It deletes **only** entries of `dir`
+  whose names parse exactly as this prefix's names (a strict parse, not a glob), never the
+  current file, and never anything that is not a regular file (that is counted and WARNed
+  instead). The directory is listed only when a file starts, a limit changes, or the next
+  file is due to age out.
+- **Settings**: `statslog.rotate`, `.rotate_bytes`, `.keep`, `.keep_files`, `.localtime`
+  change live (at the next write, read back exactly as set); `statslog.dir` and `.prefix`
+  — what retention may delete — are fixed while the log is open (a config file may set
+  them at open). Keys in [docs/CONFIG.md](../docs/CONFIG.md#statslog).
+- **Never silent**: every failure — a file that will not open, a short write, a rotation
+  that cannot start the next file, a directory that cannot be listed, a delete that
+  fails — is counted (`gptps_statslog_health`: lines, lines lost, files started / resumed
+  / deleted, each failure kind, the last error, the current file) and WARNed at most once a
+  minute per condition, and that write returns an error status. Write, health and the
+  settings are thread-safe (the add-on's own mutexes; a health call never waits for disk).
+
+Tested by `test_statslog` (fake clock and local zone, decoy files, failure injection,
+threads) on POSIX and Windows; [`examples/stats_log.c`](../examples/stats_log.c) is a
+ctest.
 
 ## tui — real-time terminal dashboard
 

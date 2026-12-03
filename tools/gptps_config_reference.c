@@ -23,6 +23,7 @@
 #include "gptps.h"
 #include "gptps_tui.h"
 #include "gptps_gpu_quota.h"
+#include "gptps_statslog.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +70,7 @@ static const struct { const char *key, *shown; } DEFAULT_NOTE[] = {
     { "limits.max_concurrent_tasks", "`0` (auto: one worker per logical CPU)" },
     { "resources.<name>",            "the budget the resource is defined with" },
     { "gpu_quota.total_units",       "the units `gptps_gpu_quota_install` is given" },
+    { "statslog.dir",                "the `dir` `gptps_statslog_open` is given (required)" },
 };
 
 /* What each table is for, ahead of its keys. */
@@ -260,6 +262,9 @@ static void generate(out_t *o)
     gptps_task_def d;
     gptps_tui *tui;
     gptps_gpu_quota *gq;
+    gptps_stats *st;
+    gptps_statslog *sl;
+    gptps_statslog_config slc;
     row_t *rows;
     size_t n, i, core, k;
 
@@ -275,7 +280,11 @@ static void generate(out_t *o)
     core = gptps_settings_count(e);
     tui = gptps_tui_install(e, NULL);
     gq = gptps_gpu_quota_install(e, 0, 0);
-    if (!tui || !gq) { fprintf(stderr, "cannot install the add-ons\n"); exit(2); }
+    st = gptps_stats_install(e);
+    memset(&slc, 0, sizeof slc);
+    slc.struct_size = sizeof slc; slc.dir = ".";      /* opening writes nothing */
+    sl = st ? gptps_statslog_open(e, st, &slc) : NULL;
+    if (!tui || !gq || !sl) { fprintf(stderr, "cannot install the add-ons\n"); exit(2); }
 
     n = gptps_settings_count(e);
     rows = (row_t *)calloc(n ? n : 1, sizeof *rows);
@@ -397,6 +406,8 @@ static void generate(out_t *o)
     gptps_shutdown(e);
     gptps_gpu_quota_close(gq);
     gptps_tui_close(tui);
+    gptps_statslog_close(sl);
+    gptps_stats_close(st);
 }
 
 static char *read_all(const char *path, size_t *len)

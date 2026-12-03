@@ -13,7 +13,7 @@
 # two engines in one process. The dlopen tier is the supported way to get a binary
 # boundary, and it works precisely BECAUSE a plug-in links no core symbols at all.
 
-set(GPTPS_ADDON_ALL adapt await balance durable_queue gpu_quota orch pool remote retry sched stats tui wasm_exec xport)
+set(GPTPS_ADDON_ALL adapt await balance durable_queue gpu_quota orch pool remote retry sched stats statslog tui wasm_exec xport)
 
 # GPTPS_ADDONS is the human knob; the per-add-on GPTPS_ADDON_<NAME> booleans are what
 # a distro packager scripts against. The list only sets their DEFAULTS.
@@ -53,7 +53,7 @@ endif()
 
 set(_built "")
 function(gptps_addon name)
-    cmake_parse_arguments(A "POSIX_ONLY" "SOURCE;HEADER;DESC" "" ${ARGN})
+    cmake_parse_arguments(A "POSIX_ONLY" "SOURCE;HEADER;DESC;REQUIRES" "" ${ARGN})
     string(TOUPPER "${name}" UC)
     list(FIND _want "${name}" _idx)
     if(_idx EQUAL -1)
@@ -99,6 +99,13 @@ function(gptps_addon name)
 
     set(GPTPS_ADDON_NAME ${name})
     set(GPTPS_ADDON_DESC "${A_DESC}")
+    # The add-on this one is built on, ahead of the core: a static link needs
+    # -lgptps_<this> -lgptps_<it> -lgptps, in that order.
+    if(A_REQUIRES)
+        set(GPTPS_ADDON_REQUIRES "gptps-${A_REQUIRES} ")
+    else()
+        set(GPTPS_ADDON_REQUIRES "")
+    endif()
     configure_file(${PROJECT_SOURCE_DIR}/cmake/gptps-addon.pc.in
                    ${PROJECT_BINARY_DIR}/gptps-${name}.pc @ONLY)
     install(FILES ${PROJECT_BINARY_DIR}/gptps-${name}.pc
@@ -113,7 +120,7 @@ gptps_addon(durable_queue SOURCE gptps_durable_queue.c HEADER gptps_durable_queu
 gptps_addon(gpu_quota     SOURCE gptps_gpu_quota.c     HEADER gptps_gpu_quota.h     DESC "named-resource admission quota")
 gptps_addon(orch          SOURCE gptps_orch.c          HEADER gptps_orch.h          DESC "run-after / fan-in orchestration")
 gptps_addon(pool          SOURCE gptps_pool.c          HEADER gptps_pool.h          DESC "N-shard engine router (scale-up)")
-gptps_addon(balance       SOURCE gptps_balance.c       HEADER gptps_balance.h       DESC "late-binding load balancer above pool")
+gptps_addon(balance       SOURCE gptps_balance.c       HEADER gptps_balance.h       DESC "late-binding load balancer above pool" REQUIRES pool)
 if(TARGET gptps_balance)
     if(NOT TARGET gptps_pool)
         message(FATAL_ERROR "gptps: add-on 'balance' needs 'pool' (it routes above a gptps_pool); add pool to GPTPS_ADDONS")
@@ -130,6 +137,15 @@ gptps_addon(remote        SOURCE gptps_remote.c        HEADER gptps_remote.h    
 gptps_addon(retry         SOURCE gptps_retry.c         HEADER gptps_retry.h         DESC "retry rules by exit code: never, or after a wait")
 gptps_addon(sched         SOURCE gptps_sched.c         HEADER gptps_sched.h         DESC "EDF, aging and fair-share orderings; shed late work")
 gptps_addon(stats         SOURCE gptps_stats.c         HEADER gptps_stats.h         DESC "counters, gauges and latency on the observer seam")
+# statslog appends gptps_stats snapshots to files: it reads a gptps_stats object, so it
+# links that add-on (and needs it built).
+gptps_addon(statslog      SOURCE gptps_statslog.c      HEADER gptps_statslog.h      DESC "statistics history on disk: stats snapshots as JSON lines, rotated and retained" REQUIRES stats)
+if(TARGET gptps_statslog)
+    if(NOT TARGET gptps_stats)
+        message(FATAL_ERROR "gptps: add-on 'statslog' needs 'stats' (it writes gptps_stats snapshots); add stats to GPTPS_ADDONS")
+    endif()
+    target_link_libraries(gptps_statslog PUBLIC gptps_stats)
+endif()
 gptps_addon(tui           SOURCE gptps_tui.c           HEADER gptps_tui.h           DESC "real-time terminal dashboard")
 gptps_addon(wasm_exec     SOURCE gptps_wasm_exec.c     HEADER gptps_wasm_exec.h     DESC "module-as-task, pluggable runtime")
 gptps_addon(xport         SOURCE gptps_xport.c         HEADER gptps_xport.h         DESC "worker processes, each with its own engine (scale-out; POSIX)" POSIX_ONLY)

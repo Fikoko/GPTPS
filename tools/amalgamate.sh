@@ -51,6 +51,7 @@ pool|gptps_pool.c|gptps_pool.h|N-shard engine router (scale-up)
 retry|gptps_retry.c|gptps_retry.h|retry rules by exit code: never, or after a wait
 sched|gptps_sched.c|gptps_sched.h|EDF, aging and fair-share orderings; shed late work
 stats|gptps_stats.c|gptps_stats.h|counters, gauges and latency on the observer seam
+statslog|gptps_statslog.c|gptps_statslog.h|statistics history on disk: stats snapshots as JSON lines (needs stats)
 tui|gptps_tui.c|gptps_tui.h|real-time terminal dashboard
 wasm_exec|gptps_wasm_exec.c|gptps_wasm_exec.h|module-as-task, pluggable runtime
 xport|gptps_xport.c|gptps_xport.h|worker processes, each with its own engine (scale-out; POSIX)"
@@ -86,7 +87,11 @@ case "$WANT" in
           # compile. Said out loud, not silently, like every other selector here.
           case " $SEL " in *" balance "*) case " $SEL " in *" pool "*) ;; *)
               echo "amalgamate.sh: 'balance' needs 'pool'; adding pool to the selection." >&2
-              SEL="$SEL pool" ;; esac ;; esac ;;
+              SEL="$SEL pool" ;; esac ;; esac
+          # statslog writes gptps_stats snapshots (its header includes gptps_stats.h).
+          case " $SEL " in *" statslog "*) case " $SEL " in *" stats "*) ;; *)
+              echo "amalgamate.sh: 'statslog' needs 'stats'; adding stats to the selection." >&2
+              SEL="$SEL stats" ;; esac ;; esac ;;
 esac
 
 # The generated files are the DISTRIBUTED form of GPTPS - for many consumers the

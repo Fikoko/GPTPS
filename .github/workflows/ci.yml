@@ -364,7 +364,7 @@ jobs:
             cc -std=c99 -pedantic -Wall -Wextra -Werror -I amalg-all -c "$f" -o amalg-all/check.o
             n=$((n+1))
           done
-          [ "$n" -ge 14 ] || { echo "ERROR: only $n amalgamated files"; exit 1; }
+          [ "$n" -ge 15 ] || { echo "ERROR: only $n amalgamated files"; exit 1; }
           echo "OK: all $n amalgamated files compile under mingw -pedantic -Werror"
           # Each source file on its own too: the POSIX backends (hal_posix.c,
           # exec_oop_posix.c) are empty here unless they keep their #else typedef, and in

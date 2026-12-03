@@ -954,6 +954,7 @@ gptps/
 │   ├── gptps_pool.c     scale-UP: N engine shards + a router;  gptps_xport.c  scale-OUT: worker processes, an engine in each
 │   ├── gptps_balance.c  late-binding load balancer above pool (join-shortest-queue; any task size)
 │   ├── gptps_stats.c    counters / gauges / latency on the observer seam (per engine, per task, mergeable)
+│   ├── gptps_statslog.c statistics history on disk: stats snapshots as JSON lines, rotated + retained
 │   ├── gptps_sched.c    EDF / aging / weighted fair share orderings + shed-late;  gptps_adapt.c  mem_bytes from measured peaks
 │   ├── gptps_retry.c    retry rules by exit code: never, or after a wait
 │   ├── gptps_await.c    blocking wait(handle);  gptps_orch.c  run-after / fan-in dependencies
@@ -965,7 +966,7 @@ gptps/
 ├── templates/plugin/    ← a complete, copyable binary plug-in (built out-of-tree by CI)
 ├── examples/            ← runnable examples (demo, config_file, task_control, success_gate, item_ledger,
 │                          external_program, dashboard, embedded, wasm_program, bench_pool, bench_balance,
-│                          edge_ai/)
+│                          stats_log, edge_ai/)
 ├── gptps.example.toml   ← annotated sample config file
 ├── docs/
 │   ├── ARCHITECTURE.md  how it works inside
@@ -1002,7 +1003,8 @@ and WASM-executor add-ons, **ready-made admission disciplines** (`gptps_sched`: 
 weighted fair share, shed-late) over a per-item **due time**, **CPU and I/O caps** for process
 jobs, **declarations from evidence** (`gptps_adapt`), **retry rules by exit code** (`gptps_retry`),
 **observer-seam stats** (`gptps_stats`: totals, gauges,
-latency, per task, mergeable across shards), **measurements** of what each process job
+latency, per task, mergeable across shards) and their **history on disk** (`gptps_statslog`:
+a JSON line per snapshot, rotated and retained by duration), **measurements** of what each process job
 actually used (peak memory, CPU, I/O, cap hit; sampled while it runs if asked; carried
 back from `gptps_xport` workers), the examples + benchmark, CMake + CI + single-file
 amalgamation.
@@ -1012,8 +1014,8 @@ Each add-on is its own installable library (`gptps::pool`, …) with a header, a
 and an amalgamation pair, so you can take a subset without cloning.
 
 At a glance: **63** public functions · **ABI 2.11** (append-only; 2.0 was the first
-and, by design, the last breaking change) · **14** add-on modules + 1 example binary
-plug-in · **124** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
+and, by design, the last breaking change) · **15** add-on modules + 1 example binary
+plug-in · **126** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
 matrix), every one required to pass - and a release tag publishes nothing until all of
 them have passed at that tag (`release.yml` runs `ci.yml` as its gate).
 

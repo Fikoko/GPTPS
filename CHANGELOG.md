@@ -5,6 +5,67 @@ All notable changes to GPTPS are recorded here. Format follows
 semantic versioning; the ABI version (`GPTPS_ABI_VERSION_*`) moves independently of
 the release version and is documented in `include/gptps.h`.
 
+## [Unreleased]
+
+Statistics history on disk, as a new opt-in add-on. GPTPS kept every statistic in memory
+only, so they were gone when the process exited. `gptps_statslog` appends periodic
+`gptps_stats` snapshots to files, starting a new file on a schedule and deleting old
+ones, and the engine pays nothing for it. The core is unchanged (ABI 2.11).
+
+### Added
+
+- **`gptps_statslog`, statistics history on disk** (new add-on: `addons/gptps_statslog.{c,h}`,
+  CMake `gptps::statslog`, pkg-config `gptps-statslog`, amalgamation pair; requires `stats`).
+  Each `gptps_statslog_write()` takes one `gptps_stats_snapshot` and appends it as one JSON
+  line (format v1). The line holds:
+  - `ts` (UTC, to the millisecond), `unix_ms`, `uptime_ms` and a line counter;
+  - the totals, and the stats object's health;
+  - every task type's row, by name, and `tasks_missing`;
+  - the add-on's own failure counts.
+- **It does nothing until opened.** It observes no event, runs no thread and keeps no global
+  state: all its work happens inside calls the host makes, so the engine pays nothing.
+- **Rotation by a free duration.** Accepted forms are `30s`, `15m`, `6h`, `1d`, `36h`, `1w`,
+  `month`, `3month` and the like. Periods line up on the clock, counted from Monday
+  1970-01-05 00:00: `6h` starts files at 00, 06, 12 and 18, `1w` on Mondays, and `month` on
+  the 1st. They follow UTC by default, or local time with `GPTPS_STATSLOG_LOCALTIME`.
+  Rotation can also be by size (`rotate_bytes`).
+- **File names are `<prefix>-YYYYMMDDTHHMMSSZ[.n].jsonl`,** with UTC stamps. A restart within
+  a period appends to that period's file.
+- **Retention by age and by count.** `keep` deletes a file whose period ended more than that
+  long ago, judged by the stamps in the names. `keep_files` keeps the newest N. Retention
+  deletes only names in `dir` that parse exactly as this prefix's, never the current file,
+  and never anything that is not a regular file.
+- **Invalid values are refused** with a message naming the value and the accepted forms,
+  both at open and through the settings. Nothing is clamped. Every failure is counted
+  (`gptps_statslog_health`) and WARNed at most once a minute per condition.
+- **Settings.** `statslog.rotate`, `.rotate_bytes`, `.keep`, `.keep_files` and `.localtime`
+  are live. `statslog.dir` and `.prefix` are fixed while the log is open. All are
+  documented in `docs/CONFIG.md`.
+- **`examples/stats_log.c`:** daily files kept 30 days, run as a ctest.
+
+### Fixed
+
+- **pkg-config for add-ons built on another add-on.** `gptps-balance.pc` now requires
+  `gptps-pool`, and `gptps-statslog.pc` requires `gptps-stats`, so
+  `pkg-config --libs --static` alone links them in the right order.
+
+### Tests
+
+- **`statslog`** covers:
+  - the duration grammar: every accepted and refused form, at open and through the settings;
+  - each line, checked against its snapshot;
+  - rotation at exact boundaries for s, m, h, d, w, `36h`, `90m` and months (Jan 31, leap
+    Feb 29, Dec to Jan), and by size;
+  - a restart within a period;
+  - retention by age, by count and both, with decoy files that must survive;
+  - local time across both DST changes;
+  - failures (a missing directory, a squatted next file, a short write, the clock), each
+    counted and WARNed once a minute;
+  - more task rows than the first buffer holds;
+  - concurrent writers, health reads and settings changes (TSan).
+
+  It runs on POSIX, Windows, i386 and the simulation HAL.
+
 ## [1.14.0] - 2026-11-23
 
 The morning re-drive of a night window, from the pilot's report on Fikoko/GPTPS#12: a

@@ -70,6 +70,8 @@ The meanings are those the tables below give, from the same descriptions.
 | `tui.recent` | off, its memory freed | - |
 | `tui.activity` | off, its memory freed | - |
 | `tui.budget_kb` | no budget | - |
+| `statslog.rotate_bytes` | no size limit | - |
+| `statslog.keep_files` | no count limit | - |
 
 ## Top level
 
@@ -205,3 +207,15 @@ key nothing claimed.
 | Key | Type | Default | Applies | What it does |
 |---|---|---|---|---|
 | `total_units` | whole number, 0 or more | the units `gptps_gpu_quota_install` is given | at once | total GPU units budget |
+
+### [statslog]
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `rotate` | a "string" | `""` | at once | start a new statistics-history file each period: a duration (30s, 15m, 6h, 1d, 36h, 1w - m is minutes) or month / Nmonth, aligned to the clock (gptps_statslog.h, ALIGNMENT); "" = one file, never rotated by time |
+| `rotate_bytes` | whole number, 0 or more | `0` | at once | start a new statistics-history file when the next line would take the current one past this many bytes; 0 = no size limit |
+| `keep` | a "string" | `""` | at once | delete statistics-history files whose period ended more than this long ago: a duration or month / Nmonth; "" = no age limit |
+| `keep_files` | whole number, 0 to 1000000 | `0` | at once | keep at most this many statistics-history files, the newest; 0 = no count limit |
+| `localtime` | true or false | `false` | at once | align statistics-history periods to local time instead of UTC (file names stay UTC) |
+| `dir` | a "string" | the `dir` `gptps_statslog_open` is given (required) | next start | the existing directory statistics-history files go in (fixed while the log is open) |
+| `prefix` | a "string" | `"gptps-stats"` | next start | the statistics-history file names' prefix, which retention deletes by (fixed while the log is open) |

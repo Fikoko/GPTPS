@@ -11,6 +11,6 @@ Version: @PROJECT_VERSION@
 # enough: it emits -lgptps_pool BEFORE -lgptps, which is the order a static link
 # needs. With Requires.private the core would land first and the add-on's
 # references into it would go unresolved.
-Requires: gptps
+Requires: @GPTPS_ADDON_REQUIRES@gptps
 Libs: -L${libdir} -lgptps_@GPTPS_ADDON_NAME@
 Cflags: -I${includedir}/gptps

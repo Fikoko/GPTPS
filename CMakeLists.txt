@@ -998,6 +998,20 @@ add_test(NAME stats_unit COMMAND test_stats_unit)
 set_tests_properties(stats_unit PROPERTIES TIMEOUT 60)
 endif()
 
+# gptps_statslog (1.15): statistics history on disk - the add-on compiled in, with its
+# clocks, local time, allocator and fwrite driven by the test; files under the build dir.
+if(TARGET gptps_statslog)
+add_executable(test_statslog tests/test_statslog.c)
+target_include_directories(test_statslog PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_statslog PRIVATE gptps_stats)
+target_compile_definitions(test_statslog PRIVATE STATSLOG_TMP="${CMAKE_CURRENT_BINARY_DIR}")
+if(NOT WIN32)
+    target_link_libraries(test_statslog PRIVATE Threads::Threads)
+endif()
+add_test(NAME statslog COMMAND test_statslog)
+set_tests_properties(statslog PROPERTIES TIMEOUT 120)
+endif()
+
 if(TARGET gptps_stats AND TARGET gptps_pool)
 add_executable(test_stats tests/test_stats.c)         # observer-seam counters; merged across pool shards
 target_include_directories(test_stats PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
@@ -1408,11 +1422,11 @@ endif()
 # docs/CONFIG.md is generated from the settings registry (tools/gptps_config_reference.c);
 # this fails while the two disagree. It reads the shipped add-ons' keys too, so it
 # needs them built.
-if(TARGET gptps_tui AND TARGET gptps_gpu_quota)
+if(TARGET gptps_tui AND TARGET gptps_gpu_quota AND TARGET gptps_statslog)
 add_executable(gptps_config_reference tools/gptps_config_reference.c)
 target_include_directories(gptps_config_reference
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
-target_link_libraries(gptps_config_reference PRIVATE gptps_tui gptps_gpu_quota)
+target_link_libraries(gptps_config_reference PRIVATE gptps_tui gptps_gpu_quota gptps_statslog)
 add_test(NAME config_reference
          COMMAND gptps_config_reference --check ${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG.md)
 set_tests_properties(config_reference PROPERTIES TIMEOUT 30)
@@ -1549,6 +1563,18 @@ target_include_directories(example_dashboard_stats
 target_link_libraries(example_dashboard_stats PRIVATE gptps_tui gptps_stats)
 add_test(NAME example_dashboard_stats COMMAND example_dashboard_stats)
 set_tests_properties(example_dashboard_stats PROPERTIES TIMEOUT 20)
+endif()
+
+# statistics history on disk (1.15): gptps_stats snapshots appended by gptps_statslog,
+# rotated daily and kept 30 days. Headless: it writes into a directory of its own under
+# the build tree, checks what it wrote and removes it.
+if(TARGET gptps_statslog)
+add_executable(example_stats_log examples/stats_log.c)
+target_include_directories(example_stats_log
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_stats_log PRIVATE gptps_statslog)
+add_test(NAME example_stats_log COMMAND example_stats_log ${CMAKE_CURRENT_BINARY_DIR}/example_stats_log.d)
+set_tests_properties(example_stats_log PROPERTIES TIMEOUT 20)
 endif()
 
 if(UNIX)
