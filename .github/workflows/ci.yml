@@ -338,21 +338,30 @@ jobs:
       # TEMPORARY (1.15.1 diagnosis): which gcc optimization cuts tui_fit's rows marker
       # to one character on this toolchain. Rebuilds that one test per flag; removed again
       # once the cause is known.
-      - name: TEMP bisect tui_fit -O2 marker
+      - name: TEMP bisect tui_fit Release marker
         continue-on-error: true
+        shell: msys2 {0}
         run: |
+          set +e +o pipefail
           gcc --version | head -1
-          lib=$(find build-werror -name 'libgptps.a' | head -1); echo "lib=$lib"
+          cd build-werror
+          cc=$(ninja -t commands test_tui_fit | grep -- '-c .*test_tui_fit\.c' | tail -1)
+          ln=$(ninja -t commands test_tui_fit | tail -1)
+          echo "compile: $cc"; echo "link: $ln"
           for f in "" -fno-inline -fno-inline-functions -fno-inline-small-functions -fno-ipa-cp -fno-ipa-sra \
-                   -fno-tree-vrp -fno-strict-aliasing -fno-tree-pre -fno-tree-vectorize -fno-tree-ccp \
-                   -fno-tree-dse -fno-tree-dominator-opts -fno-optimize-strlen -fno-tree-loop-distribute-patterns \
-                   -fno-builtin -O1 -Os; do
-            if gcc -std=c99 -O2 $f -Iinclude -Iaddons tests/test_tui_fit.c "$lib" -o tfit.exe 2>err.txt; then
-              r=$(./tfit.exe 2>/dev/null | grep -c "^FAIL"); echo "flag [${f:-none}]: FAIL lines=$r"
+                   -fno-ipa-modref -fno-ipa-pure-const -fno-tree-vrp -fno-strict-aliasing -fno-tree-pre \
+                   -fno-tree-vectorize -fno-tree-slp-vectorize -fno-tree-ccp -fno-tree-dse -fno-tree-dominator-opts \
+                   -fno-optimize-strlen -fno-tree-loop-distribute-patterns -fno-builtin -fno-peel-loops \
+                   -fno-unswitch-loops -fno-split-loops -fno-tree-sra -fno-tree-fre -fno-ipa-icf -O2 -O1; do
+            if eval "${cc/ -DNDEBUG/ -DNDEBUG $f}" 2>err.txt && eval "$ln" 2>>err.txt; then
+              r=$(./test_tui_fit.exe 2>/dev/null | grep -c "^FAIL"); echo "flag [${f:-none}]: FAIL lines=$r"
             else echo "flag [${f:-none}]: build failed: $(head -3 err.txt)"; fi
           done
-          gcc -std=c99 -O2 -S -fverbose-asm -Iinclude -Iaddons tests/test_tui_fit.c -o tfit.s && \
-            awk '/^rows_marker:/,/\.seh_endproc/' tfit.s | head -150 || true
+          src=$(echo "$cc" | sed 's/.* -c //'); fl=$(echo "$cc" | sed 's/^[^ ]* //; s/ -MD.*//')
+          gcc $fl -S -o ../tfit.s "$src"; echo "asm rc=$?"
+          cd ..; awk '/^rows_marker[.a-z0-9]*:/,/\.seh_endproc/' tfit.s | head -200
+          awk '/^u8_fit_n[.a-z0-9]*:/,/\.seh_endproc/' tfit.s | head -120
+          grep -n "^rows_marker\|^u8_fit_n\|^frame_fit\|^u8_width\|^u8_in" tfit.s
       - name: Test (-Werror)
         run: ctest --test-dir build-werror --output-on-failure --no-tests=error
       # Exercise the installed CMake exports on Windows, not just in-tree targets.
