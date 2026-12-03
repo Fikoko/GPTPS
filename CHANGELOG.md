@@ -5,7 +5,7 @@ All notable changes to GPTPS are recorded here. Format follows
 semantic versioning; the ABI version (`GPTPS_ABI_VERSION_*`) moves independently of
 the release version and is documented in `include/gptps.h`.
 
-## [Unreleased]
+## [1.15.0] - 2026-12-03
 
 Statistics history on disk, as a new opt-in add-on. GPTPS kept every statistic in memory
 only, so they were gone when the process exited. `gptps_statslog` appends periodic
