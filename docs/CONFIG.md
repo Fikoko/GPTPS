@@ -73,6 +73,8 @@ The meanings are those the tables below give, from the same descriptions.
 | `tui.budget_kb` | no budget | - |
 | `statslog.rotate_bytes` | no size limit | - |
 | `statslog.keep_files` | no count limit | - |
+| `ratelimit.rate` | unlimited | - |
+| `ratelimit.burst` | 1 | - |
 
 ## Top level
 
@@ -223,3 +225,10 @@ key nothing claimed.
 | `localtime` | true or false | `false` | at once | align statistics-history periods to local time instead of UTC (file names stay UTC) |
 | `dir` | a "string" | the `dir` `gptps_statslog_open` is given (required) | next start | the existing directory statistics-history files go in (fixed while the log is open) |
 | `prefix` | a "string" | `"gptps-stats"` | next start | the statistics-history file names' prefix, which retention deletes by (fixed while the log is open) |
+
+### [ratelimit]
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `rate` | a "string" | `"0"` | at once | default rate limit (gptps_ratelimit): count/period, as 10/s, 5/250ms or 1/h; 0 = unlimited |
+| `burst` | whole number, 0 to 1000000 | `1` | at once | default burst (gptps_ratelimit): starts allowed at once; 0 = 1 |

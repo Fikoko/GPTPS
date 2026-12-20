@@ -1050,6 +1050,19 @@ add_test(NAME retry_forget COMMAND test_retry_forget)
 set_tests_properties(retry_forget PROPERTIES TIMEOUT 60)
 endif()
 
+if(TARGET gptps_ratelimit)
+add_executable(test_ratelimit tests/test_ratelimit.c)   # token buckets in an engine: MANUAL, THREADED, settings
+target_include_directories(test_ratelimit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_ratelimit PRIVATE gptps_ratelimit)
+add_test(NAME ratelimit COMMAND test_ratelimit)
+set_tests_properties(ratelimit PROPERTIES TIMEOUT 60)
+add_executable(test_ratelimit_unit tests/test_ratelimit_unit.c)   # its arithmetic on a hand-set clock (includes the source)
+target_include_directories(test_ratelimit_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_ratelimit_unit PRIVATE gptps)
+add_test(NAME ratelimit_unit COMMAND test_ratelimit_unit)
+set_tests_properties(ratelimit_unit PROPERTIES TIMEOUT 60)
+endif()
+
 if(TARGET gptps_sched)
 add_executable(test_sched_perf tests/test_sched_perf.c)     # complexity gate: linear drain with a scheduler installed
 target_include_directories(test_sched_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
@@ -1608,11 +1621,11 @@ endif()
 # docs/CONFIG.md is generated from the settings registry (tools/gptps_config_reference.c);
 # this fails while the two disagree. It reads the shipped add-ons' keys too, so it
 # needs them built.
-if(TARGET gptps_tui AND TARGET gptps_gpu_quota AND TARGET gptps_statslog)
+if(TARGET gptps_tui AND TARGET gptps_gpu_quota AND TARGET gptps_statslog AND TARGET gptps_ratelimit)
 add_executable(gptps_config_reference tools/gptps_config_reference.c)
 target_include_directories(gptps_config_reference
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
-target_link_libraries(gptps_config_reference PRIVATE gptps_tui gptps_gpu_quota gptps_statslog)
+target_link_libraries(gptps_config_reference PRIVATE gptps_tui gptps_gpu_quota gptps_statslog gptps_ratelimit)
 add_test(NAME config_reference
          COMMAND gptps_config_reference --check ${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG.md)
 set_tests_properties(config_reference PROPERTIES TIMEOUT 30)

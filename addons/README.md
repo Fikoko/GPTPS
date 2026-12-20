@@ -37,6 +37,7 @@ calling everything an add-on.
 | `gpu_quota_plugin` | **plug-in** | *(named resources + settings)* | all | *(MODULE, `.so`)* | — |
 | `orch` | module | observer | all | `gptps::orch` | `gptps-orch` |
 | `pool` | *composition* | none — public API only | all | `gptps::pool` | `gptps-pool` |
+| `ratelimit` | module | constraint + observer + settings | all | `gptps::ratelimit` | `gptps-ratelimit` |
 | `remote` | module | none — wire codec | all | `gptps::remote` | `gptps-remote` |
 | `retry` | module | observer + constraint | all | `gptps::retry` | `gptps-retry` |
 | `sched` | module | scheduler (EDF, aging; fair share adds an observer) + constraint (shed late) | all | `gptps::sched` | `gptps-sched` |
@@ -439,6 +440,52 @@ works.
 
 Measured on a 32-core box: aggregate tiny-task throughput ~15k/s at 1 shard to ~290k/s
 at 8 (see `examples/bench_pool.c`).
+
+## ratelimit — token-bucket rate limits at admission
+
+`gptps_ratelimit.c` / `gptps_ratelimit.h`. "At most N starts per period, bursts of up
+to B" — per task type (the default), per item tag (`GPTPS_SUBMIT_TAG`, ABI 2.12: per
+tenant, per API key), for the whole engine, or per a key the host's function computes
+(which may also exempt an item):
+
+```c
+gptps_ratelimit *rl;
+gptps_ratelimit_install(e, NULL, &rl);            /* setup time; limits nothing yet */
+gptps_ratelimit_set(rl, "fetch", 10, 1000, 5);    /* "fetch": 10 a second, bursts of 5 */
+gptps_ratelimit_set(rl, NULL, 1, 60000, 1);       /* every other type: one a minute */
+/* ... */
+gptps_shutdown(e);
+gptps_ratelimit_close(rl);                        /* after shutdown */
+```
+
+Each start of a run takes a token — a first attempt, a retry, a service restart, a run
+after a snooze. An item with no token is answered `GPTPS_DEFER` with `retry_after_ms`
+set to exactly when the next token is due: it waits in the delayed queue holding no
+slot, memory or budget, and nothing polls. The bucket is GCRA in integer units of
+1/count ms, so a rule is a whole count over a whole period and never drifts: over any
+window of t ms there are at most burst + floor(t · count / period) starts.
+
+A token is held for its item until the item's `STARTED`, so a constraint consulted
+after this one that defers or denies the item, a cancel, or a preempt before it runs,
+never wastes one: an item back at admission reuses its token, and one that ends
+without starting gives it back. Rules change live through the settings
+`ratelimit.rate` / `ratelimit.burst` (the default rule) and
+`tasks.<name>.ratelimit.rate` / `.burst` (registered by the first `gptps_ratelimit_set`
+for that type), written `10/s`, `5/250ms`, `100/2m`, `1/h`, `3/d`, or `0` for unlimited.
+
+Bounded: every table is allocated at install (`max_keys` buckets, `max_rules`,
+`max_charges` held tokens; 1024 / 64 / 1024 by default), nothing after. A full bucket is
+recycled first, which loses nothing; when none is, a new key waits until the soonest
+fills (fail closed), or with `GPTPS_RATELIMIT_FAIL_OPEN` runs unlimited — counted
+either way in `gptps_ratelimit_get_stats`. Cost: an admission is one hash lookup (O(L)
+for a task name of L bytes); d items waiting on one key cost O(d) answers per token,
+because each token wakes them all and the engine's priority order picks the one that
+takes it. `GPTPS_RATELIMIT_BOOK` makes that O(1) by booking the next token for each
+deferred item, at the price of serving the items of one key first-deferred
+first-served. Works in MANUAL and THREADED mode; thread-safe (one leaf mutex). No core
+change. Tested by `test_ratelimit` (an engine: MANUAL, THREADED, settings, another
+constraint, the O(d) vs O(1) shape) and `test_ratelimit_unit` (the arithmetic on a
+hand-set clock).
 
 ## remote — the cross-host wire protocol (codec; transport pending)
 

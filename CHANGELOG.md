@@ -199,6 +199,23 @@ the release version and is documented in `include/gptps.h`.
   handle it did not hold used to take a table entry as a live event - and the TUI does
   the same; `gptps_durable_queue` skips SAMPLE and PROGRESS without its lock.
   `tests/test_stats_unit.c` holds stats to it.
+- **New add-on `gptps_ratelimit`: token-bucket rate limits at admission.** "At most N
+  starts per period, bursts of up to B", per task type (the default), per item tag
+  (`GPTPS_SUBMIT_TAG`), for the whole engine, or per a key a host function computes. An
+  item with no token is answered `GPTPS_DEFER` until exactly when the next one is due,
+  so it waits holding no slot or budget, and nothing polls. The bucket is GCRA in integer
+  units of 1/count ms: a rule never drifts and is never exceeded. A token is held for its
+  item until `STARTED`, so another constraint that defers or denies the item after this
+  one, or a cancel before it runs, never wastes one. Rules are settings and change live:
+  `ratelimit.rate` / `ratelimit.burst` for the default, `tasks.<name>.ratelimit.rate` /
+  `.burst` per type, written `10/s`, `5/250ms`, `1/h`. Bounded: every table is allocated
+  at install; past `max_keys` a new key waits for the soonest bucket to fill (fail
+  closed) or, with `GPTPS_RATELIMIT_FAIL_OPEN`, runs unlimited. `GPTPS_RATELIMIT_BOOK`
+  makes d waiters on one key cost O(1) per token instead of O(d), serving them
+  first-deferred first-served. MANUAL and THREADED; no core change. Tested by
+  **`tests/test_ratelimit.c`** and **`tests/test_ratelimit_unit.c`**; docs/CONFIG.md
+  lists its keys, and the Readme's and docs/ARCHITECTURE.md's "rate limit" mentions of
+  the constraint seam point to it.
 
 ### Changed
 
