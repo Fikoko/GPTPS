@@ -476,6 +476,7 @@ static void test_bounded(void)
 #define RN 400
 static gptps_handle g_h[RN];
 static int g_ok_completes;     /* gptps_complete calls that returned GPTPS_OK */
+static int g_okc[HMAX];        /* ... per handle */
 static int g_ok_cancels;       /* gptps_cancel calls that returned GPTPS_OK */
 static int g_stop;
 
@@ -490,7 +491,7 @@ static void *completer(void *arg)
         if (!LD(g_tok_ready[h])) continue;
         if ((i % 6) == 0) sleep_ms(1);   /* half the canceller's targets: let it win some */
         st = gptps_complete(g_eng, tok(h), (i % 5) ? GPTPS_OK : GPTPS_E_TASK, "ok", 2);
-        if (st == GPTPS_OK) INC(g_ok_completes);
+        if (st == GPTPS_OK) { INC(g_ok_completes); ST(g_okc[h], 1); }
         else if (st != GPTPS_E_NOTFOUND) { printf("complete: %d\n", (int)st); ST(fails, fails + 1); }
     }
     return NULL;
@@ -517,6 +518,7 @@ static void test_threaded_races(void)
     unsigned w = 0;
     reset();
     ST(g_ok_completes, 0); ST(g_ok_cancels, 0); ST(g_stop, 0);
+    memset(g_okc, 0, sizeof g_okc);
     e = open_eng(GPTPS_RUN_THREADED, 4, 1u << 30, 5000);
     CHECK(e != NULL); if (!e) return;
     reg(e, "p", pend_body, 0, 0);
@@ -548,15 +550,26 @@ static void test_threaded_races(void)
         if (LD(g_term[h]) != 1) ++multi;
     }
     CHECK(multi == 0 && terms == RN);
-    /* each OK completion ended its item: FINISHED for an OK, a FAILED for E_TASK */
+    /* Each OK completion ended its item - FINISHED for an OK, a FAILED for E_TASK - and
+     * nothing else did. Except one way: a completion that came while the body still
+     * ran is only recorded (GPTPS_OK), and a stop raised before the body returned
+     * overrules it, as a stop overrules a body's own return ("one that was asked to
+     * stop meanwhile ends as the stop says"): that item ends cancelled or timed out. */
     {
-        int ended_by_complete = 0;
+        int ended_by_complete = 0, overruled = 0, bad = 0;
         for (i = 0; i < RN; ++i) {
             gptps_handle h = g_h[i];
-            if (LD(g_finished[h])) ++ended_by_complete;
-            else if (LD(g_status[h]) == GPTPS_E_TASK) ++ended_by_complete;
+            int st = LD(g_status[h]);
+            int by = LD(g_finished[h]) || st == GPTPS_E_TASK;
+            ended_by_complete += by;
+            if (by && !LD(g_okc[h])) ++bad;                    /* ended by no completion */
+            if (!by && LD(g_okc[h])) {
+                if (st == GPTPS_E_CANCELLED || st == GPTPS_E_TIMEOUT) ++overruled;
+                else ++bad;
+            }
         }
-        CHECK(ended_by_complete == LD(g_ok_completes));
+        CHECK(bad == 0);
+        CHECK(ended_by_complete + overruled == LD(g_ok_completes));
     }
     CHECK(finished > 0);
     printf("races: %d completed, %d cancelled, %d finished of %d\n",
