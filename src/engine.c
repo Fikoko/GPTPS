@@ -6077,6 +6077,24 @@ gptps_status gptps_task_flags(gptps *e, const char *task_name, uint64_t *out_fla
     return GPTPS_OK;
 }
 
+/* gptps_task_exists and gptps_task_flags in one registry walk and one lock: a router
+ * that checks both per submit (addons/gptps_balance) took the engine lock twice, on an
+ * engine whose dispatcher it was not even submitting to. */
+gptps_status gptps_task_lookup(gptps *e, const char *task_name, uint64_t *out_flags)
+{
+    gptps_reg *r; uint64_t f = 0; int yes;
+    if (!e || !task_name) return GPTPS_E_INVAL;
+    GPTPS_REFUSE_AFTER_FORK(e, GPTPS_E_SHUTDOWN);
+    gptps_mutex_lock(e->m);
+    r = registry_find(e, task_name);          /* skips draining types, and one still registering elsewhere */
+    yes = (r && r->enabled) ? 1 : 0;
+    if (yes) f = GPTPS_STRUCT_HAS(gptps_task_def, &r->def, flags) ? r->def.flags : 0u;
+    gptps_mutex_unlock(e->m);
+    if (!yes) return GPTPS_E_NOTFOUND;
+    if (out_flags) *out_flags = f;
+    return GPTPS_OK;
+}
+
 int gptps_task_exists(gptps *e, const char *task_name)
 {
     gptps_reg *r; int yes;
@@ -6997,7 +7015,9 @@ static const gptps_api_routines G_API = {
     gptps_complete,
     gptps_cancel_ex,
     /* --- ABI 2.12, after them: a body's progress (GPTPS_EV_PROGRESS) */
-    gptps_progress
+    gptps_progress,
+    /* --- ABI 2.12, after it: exists + flags under one lock */
+    gptps_task_lookup
 };
 
 /* Undo whatever a FAILED addon setup() managed to register before it gave up.

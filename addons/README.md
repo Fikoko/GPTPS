@@ -122,6 +122,11 @@ the claim is backed by something you can link.
 - **Not for use inside a task body or callback** — blocking a worker on another item's
   completion invites deadlock.
 - **Ordering:** `gptps_await_close()` after `gptps_shutdown()`.
+- **Cost:** a terminal event finds its waiter through a bucket of its handle and wakes
+  that one thread (each waiter has its own condvar, on its own stack); quiesce callers
+  are looked at only once the count reaches the lowest target. Many threads waiting on
+  many items no longer wake each other: it was one broadcast per event, O(W^2) wake-ups
+  for W waiters.
 
 ```c
 gptps_await *aw = gptps_await_install(engine);      /* BEFORE submitting */
@@ -185,7 +190,11 @@ gptps_balance_submit_ex(b, "resize", buf, len, /*priority*/ 5, &h);
 - **`gptps_balance_queued()`** / **`gptps_balance_shard_load(i)`** are the gauges;
   install `stats` on the shards for everything else.
 - **Cost:** one lock and one hash lookup per event; a copy of the payload while the
-  item waits here (the engine copies again at dispatch).
+  item waits here (the engine copies again at dispatch). A submit checks the type on
+  shard 0 with one `gptps_task_lookup` (one engine lock, not two); a cancel in the router
+  takes the item out of its heap in O(log n) and frees its payload at once; the router's
+  heap and hash tables shrink as they empty, so memory follows the current backlog, not
+  its peak.
 - **THREADED shards only**: dispatch is driven from their dispatcher threads.
 - **Measured — and where it does NOT help.** `examples/bench_balance.c` runs the same
   heavy-tailed workload (1 in 32 items 100× longer) through round-robin `pool` and

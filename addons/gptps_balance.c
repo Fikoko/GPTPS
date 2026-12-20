@@ -29,7 +29,7 @@
 #include <string.h>
 #include <stdio.h>
 
-enum { IT_QUEUED = 1, IT_DISPATCHED = 2, IT_CANCELLED = 3 };
+enum { IT_QUEUED = 1, IT_DISPATCHED = 2 };
 
 typedef struct bitem {
     gptps_balance_handle bh;
@@ -40,6 +40,8 @@ typedef struct bitem {
     uint64_t     kdue;        /* router order: the due time under BY_DEADLINE (UINT64_MAX for
                                * none), else 0 for every item, so it never decides */
     uint64_t     seq;
+    size_t       hi;          /* its index in the router heap while IT_QUEUED, so a cancel
+                               * takes it out in O(log n) rather than leaving it there */
     int          has_o;       /* gptps_balance_submit_opts: options for the shard */
     gptps_submit_options o;   /* ... as given, except a due time, held in `due` */
     uint64_t     due;         /* GPTPS_SUBMIT_DEADLINE: absolute, gptps_now_ms clock */
@@ -52,7 +54,11 @@ typedef struct bitem {
     gptps_status  fail;       /* status for a deferred terminal event */
 } bitem;
 
-/* ---- u64 -> item hash (open addressing, backward-shift delete) ---- */
+/* ---- u64 -> item hash (open addressing, backward-shift delete) ----
+ * Grows past three quarters full and SHRINKS below one eighth (to half its size, so
+ * a quarter full: no resize can follow straight after another), down to 64 slots. It
+ * used to only grow, so one burst of queued or in-flight work kept its peak-sized
+ * tables for the balancer's life; space is now O(current), amortized O(1) per op. */
 typedef struct { uint64_t key; bitem *val; } hslot;
 typedef struct { hslot *tab; size_t cap, n; } hmap;
 
@@ -67,9 +73,10 @@ static bitem *hm_get(hmap *m, uint64_t k)
         if (m->tab[i].key == 0) return NULL;
     }
 }
-static int hm_grow(hmap *m)
+#define HM_MIN 64u
+static int hm_resize(hmap *m, size_t nc)
 {
-    size_t nc = m->cap ? m->cap * 2 : 64, i;
+    size_t i;
     hslot *nt = (hslot *)calloc(nc, sizeof *nt);
     if (!nt) return -1;
     for (i = 0; i < m->cap; ++i) if (m->tab[i].key) {
@@ -78,6 +85,7 @@ static int hm_grow(hmap *m)
     }
     free(m->tab); m->tab = nt; m->cap = nc; return 0;
 }
+static int hm_grow(hmap *m) { return hm_resize(m, m->cap ? m->cap * 2 : HM_MIN); }
 static int hm_put(hmap *m, uint64_t k, bitem *v)
 {
     size_t i;
@@ -100,46 +108,80 @@ static void hm_del(hmap *m, uint64_t k)
         if ((i <= j) ? (h <= i || h > j) : (h <= i && h > j)) { m->tab[i] = m->tab[j]; i = j; }
     }
     m->tab[i].key = 0; m->tab[i].val = NULL; m->n -= 1;
+    /* A failed shrink keeps the bigger table: it is still correct, only larger. */
+    if (cap > HM_MIN && m->n * 8 < cap) (void)hm_resize(m, cap / 2);
 }
 
-/* ---- the router queue: binary heap by (kdue asc, prio desc, seq asc) ---- */
+/* ---- the router queue: binary heap by (kdue asc, prio desc, seq asc) ----
+ * Indexed: each item knows its slot (hi), so a cancel removes it in O(log n). A
+ * cancelled item used to stay in the heap, payload and all, until a dispatch popped it
+ * - and dispatch stops as soon as no live item is queued, or while every shard is full,
+ * so a heap of cancelled items kept every one of them (and their payloads) until the
+ * next live submit found room. The array shrinks by half below a quarter full, as the
+ * hash maps do, down to 64 slots. */
 typedef struct { bitem **a; size_t n, cap; } heap;
+#define HEAP_MIN 64u
 static int before(const bitem *x, const bitem *y)
 {
     if (x->kdue != y->kdue) return x->kdue < y->kdue;   /* all 0 unless BY_DEADLINE */
     return x->prio != y->prio ? x->prio > y->prio : x->seq < y->seq;
 }
+static void heap_set(heap *h, size_t i, bitem *it) { h->a[i] = it; it->hi = i; }
+static void heap_up(heap *h, size_t i, bitem *it)
+{
+    while (i > 0) {
+        size_t p = (i - 1) / 2;
+        if (!before(it, h->a[p])) break;
+        heap_set(h, i, h->a[p]); i = p;
+    }
+    heap_set(h, i, it);
+}
+static void heap_down(heap *h, size_t i, bitem *it)
+{
+    for (;;) {
+        size_t l = 2 * i + 1, r = l + 1, c;
+        if (l >= h->n) break;
+        c = (r < h->n && before(h->a[r], h->a[l])) ? r : l;
+        if (!before(h->a[c], it)) break;
+        heap_set(h, i, h->a[c]); i = c;
+    }
+    heap_set(h, i, it);
+}
+static void heap_shrink(heap *h)
+{
+    if (h->cap > HEAP_MIN && h->n * 4 < h->cap) {
+        bitem **na = (bitem **)realloc(h->a, (h->cap / 2) * sizeof *na);
+        if (na) { h->a = na; h->cap /= 2; }        /* failed: keep the bigger array */
+    }
+}
 static int heap_push(heap *h, bitem *it)
 {
-    size_t i;
     if (h->n == h->cap) {
-        size_t nc = h->cap ? h->cap * 2 : 64;
+        size_t nc = h->cap ? h->cap * 2 : HEAP_MIN;
         bitem **na = (bitem **)realloc(h->a, nc * sizeof *na);
         if (!na) return -1;
         h->a = na; h->cap = nc;
     }
-    i = h->n++;
-    while (i > 0) {
-        size_t p = (i - 1) / 2;
-        if (!before(it, h->a[p])) break;
-        h->a[i] = h->a[p]; i = p;
-    }
-    h->a[i] = it;
+    heap_up(h, h->n++, it);
     return 0;
+}
+/* Take `it` out, wherever it is: the last item fills its slot and moves up or down. */
+static void heap_remove(heap *h, bitem *it)
+{
+    size_t i = it->hi;
+    bitem *last = h->a[--h->n];
+    if (last != it) {
+        if (i > 0 && before(last, h->a[(i - 1) / 2])) heap_up(h, i, last);
+        else                                          heap_down(h, i, last);
+    }
+    heap_shrink(h);
 }
 static bitem *heap_pop(heap *h)
 {
-    bitem *top, *last; size_t i = 0;
+    bitem *top;
     if (!h->n) return NULL;
-    top = h->a[0]; last = h->a[--h->n];
-    while (h->n) {
-        size_t l = 2 * i + 1, r = l + 1, c;
-        if (l >= h->n) break;
-        c = (r < h->n && before(h->a[r], h->a[l])) ? r : l;
-        if (!before(h->a[c], last)) break;
-        h->a[i] = h->a[c]; i = c;
-    }
-    if (h->n) h->a[i] = last;
+    top = h->a[0];
+    heap_remove(h, top);
     return top;
 }
 
@@ -158,7 +200,7 @@ struct gptps_balance {
     bshard        *sh;
     size_t         nsh;
     heap           q;
-    size_t         queued;      /* live items in q (cancelled ones excluded) */
+    size_t         queued;      /* items in q (a cancel takes its item out: q.n == queued) */
     hmap           by_bh;
     uint64_t       next_bh, next_seq;
     gptps_event_cb cb; void *cb_ud;
@@ -221,7 +263,6 @@ static bitem *dispatch_locked(gptps_balance *b)
 
         it = heap_pop(&b->q);
         if (!it) break;
-        if (it->state == IT_CANCELLED) { item_free(it); continue; }   /* lazily deleted */
         b->queued -= 1;
 
         it->state = IT_DISPATCHED; it->shard = best;
@@ -385,16 +426,22 @@ gptps_status gptps_balance_set_event_cb(gptps_balance *b, gptps_event_cb cb, voi
  * terminal event. That is precisely why the defect had to be refused at the boundary
  * instead of detected downstream - by the time it shows, the evidence is gone.
  *
- * By name, through gptps_task_flags: O(task types) per submit, like the
- * gptps_task_exists check it follows. Walking gptps_task_get_info instead - as this
- * first did - compared against a `name` that is borrowed only until the registry
- * next changes, so an unregister on another thread could free it mid-strcmp
- * (tests/test_balance.c case 5), and each call also scanned every item the engine
- * held to fill its counters. Needs ABI 2.2. */
-static int task_is_service(gptps *e, const char *name)
+ * By name, through gptps_task_lookup (2.12): whether the type takes submits and its
+ * flags, under ONE lock of shard 0's engine. It was gptps_task_exists and then
+ * gptps_task_flags, two lookups and two acquisitions of that lock per balanced submit,
+ * contending with shard 0's dispatcher even for work bound for another shard - and
+ * gptps_task_flags alone would not do, because it answers for a disabled type too.
+ * Walking gptps_task_get_info instead - as this first did - compared against a `name`
+ * that is borrowed only until the registry next changes, so an unregister on another
+ * thread could free it mid-strcmp (tests/test_balance.c case 5), and each call also
+ * scanned every item the engine held to fill its counters.
+ * GPTPS_OK, GPTPS_E_NOTFOUND (not registered, draining or disabled) or GPTPS_E_INVAL
+ * (a service). */
+static gptps_status task_admissible(gptps *e, const char *name)
 {
     uint64_t flags = 0;
-    return gptps_task_flags(e, name, &flags) == GPTPS_OK && (flags & GPTPS_TASK_SERVICE) != 0;
+    if (gptps_task_lookup(e, name, &flags) != GPTPS_OK) return GPTPS_E_NOTFOUND;
+    return (flags & GPTPS_TASK_SERVICE) ? GPTPS_E_INVAL : GPTPS_OK;
 }
 
 gptps_status gptps_balance_submit_ex(gptps_balance *b, const char *task,
@@ -418,12 +465,12 @@ gptps_status gptps_balance_submit_opts(gptps_balance *b, const char *task,
     gptps_balance_handle bh;
     uint64_t tag;
     int32_t priority = 0;
+    gptps_status st;
     if (out) *out = 0;
     if (!b || !task || !*task) return GPTPS_E_INVAL;
     if (opts && opts->struct_size < BAL_OPTS_MIN_SIZE) return GPTPS_E_INVAL;
     if (len && !payload) return GPTPS_E_INVAL;
-    if (!gptps_task_exists(b->sh[0].e, task)) return GPTPS_E_NOTFOUND;
-    if (task_is_service(b->sh[0].e, task)) return GPTPS_E_INVAL;
+    if ((st = task_admissible(b->sh[0].e, task)) != GPTPS_OK) return st;
 
     it = (bitem *)calloc(1, sizeof *it);
     if (!it) return GPTPS_E_NOMEM;
@@ -500,19 +547,15 @@ gptps_status gptps_balance_cancel(gptps_balance *b, gptps_balance_handle h)
     it = hm_get(&b->by_bh, h);
     if (!it) { apx_mutex_unlock(&b->mu); return GPTPS_E_NOTFOUND; }
     if (it->state == IT_QUEUED) {
-        /* Stays in the heap (lazily skipped and freed on pop); leaves the handle
-         * table now so a second cancel is NOTFOUND, and gets its one terminal event.
-         * Any dispatch_locked may pop and free it the moment b->mu drops, so the name
-         * is handed to this thread first: nothing reads a cancelled item's `task`, and
-         * item_free's free(NULL) is a no-op. */
-        char *name = it->task;
-        uint64_t tag = it->tag;
-        it->state = IT_CANCELLED; it->task = NULL;
+        /* Out of the heap and the handle table at once, so a second cancel is NOTFOUND
+         * and nothing else can reach it: it is this thread's to emit its one terminal
+         * event from and to free, payload included, with the lock released. */
+        heap_remove(&b->q, it);
         b->queued -= 1;
         hm_del(&b->by_bh, h);
         apx_mutex_unlock(&b->mu);
-        emit_as(b, h, name, GPTPS_EV_FAILED, GPTPS_E_CANCELLED, tag);
-        free(name);
+        emit_own(b, it, GPTPS_EV_FAILED, GPTPS_E_CANCELLED);
+        item_free(it);
         return GPTPS_OK;
     }
     e = b->sh[it->shard].e; eh = it->eh;
@@ -544,7 +587,6 @@ void gptps_balance_close(gptps_balance *b)
      * still queued here never reached a shard and owes its terminal event. */
     apx_mutex_lock(&b->mu);
     while ((it = heap_pop(&b->q)) != NULL) {
-        if (it->state == IT_CANCELLED) { item_free(it); continue; }
         it->next = NULL; it->fail = GPTPS_E_SHUTDOWN;
         apx_mutex_unlock(&b->mu);
         emit_own(b, it, GPTPS_EV_DROPPED, GPTPS_E_SHUTDOWN);

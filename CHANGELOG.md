@@ -353,6 +353,12 @@ the release version and is documented in `include/gptps.h`.
   `gptps_ring_create`) - the freestanding demo builds it in with no heap. Tested by
   `test_ring`, `test_ring_stress` (two producers and a consumer, under TSan in CI) and
   `examples/ring_isr.c`.
+- **`gptps_task_lookup(e, name, &flags)` (ABI 2.12).** `gptps_task_exists` and
+  `gptps_task_flags` in one call: `GPTPS_OK` exactly when the type takes submits
+  (registered, enabled, not draining), with its `GPTPS_TASK_*` flags; otherwise
+  `GPTPS_E_NOTFOUND`, as `gptps_submit` would answer. One registry lookup under one
+  engine lock, where checking both took the lock twice. Appended to the host table as
+  `task_lookup`, with a poison stub in `tools/gptps_conformance`.
 
 ### Changed
 
@@ -482,6 +488,33 @@ the release version and is documented in `include/gptps.h`.
   sizes (`tests/test_tui_budget.c` unchanged). `tools/amalgamate.sh` inlines any
   `addons/addon_*.h` an add-on includes, so each shipped add-on is still one `.c` and
   one `.h`.
+- **perf(addons): a full `gptps_sched_fair` tenant table costs O(1) per item, and
+  `max_tenants` is the cap exactly.** The table had exactly `max_tenants` rounded up to a
+  power of two slots and filled them all, so once full, each item of a tenant past the cap
+  scanned the whole table, inside the scheduler hook with the engine lock held:
+  Theta(T) per item, T up to 2^20. It now has at least twice `max_tenants` slots and is
+  never more than half full, so a lookup or a miss is an expected O(1) probes
+  (`tests/test_sched_tenant_perf.c`: 1024x the tenants, about 2x the time, from cache
+  misses). The cap is counted, so it is `max_tenants` exactly: 100 used to take 128
+  tenants before overflowing. A power of two, such as the default 64, behaves as before.
+  The table costs about 48 bytes per tenant (was 24).
+- **perf(addons): `gptps_balance` frees a cancelled item at once and gives memory back.**
+  A cancel in the router marked the item and left it in the heap, payload and all, until
+  a dispatch popped it; dispatch stops while every shard is full, and as soon as no live
+  item is queued, so cancelled work could hold its payload copies until the next live
+  submit found room, or until close. The heap is now indexed and a cancel removes the
+  item in O(log n) and frees it. The heap and both hash tables shrink by half below a
+  quarter (an eighth for the tables) full, so memory follows the backlog, not its peak.
+  A submit checks its type on shard 0 with one `gptps_task_lookup`, one engine lock
+  where `gptps_task_exists` plus `gptps_task_flags` took two.
+  `tests/test_balance_unit.c` checks the heap after every removal.
+- **perf(addons): `gptps_await` wakes only the thread an event answers.** Every terminal
+  event walked one list of all blocked waiters and broadcast one shared condvar, so W
+  threads each awaiting its own item woke each other about W^2/2 times. Each waiter now
+  has its own condvar, on its stack, found through a bucket of its handle, and only it is
+  signalled; `gptps_await_quiesce` callers have their own too and are looked at only when
+  the count reaches the lowest target. Still no allocation per wait.
+  `tests/test_await_unit.c` counts the needless wake-ups: 0 for 32 waiters (was ~440).
 
 ### Fixed
 
@@ -524,6 +557,14 @@ the release version and is documented in `include/gptps.h`.
   `GPTPS_E_CANCELLED` ends the handle, so no retry and no later terminal event follows
   it; a matching rule stored a decision there that only eviction ever removed, filling
   the 4096-entry table during a cancel storm. It now forgets the handle instead.
+- **`gptps_sched_fair` charges every item to its tenant, even out of memory.** When its
+  item table could not grow, an item was scored without charging its tenant, on the
+  promise that "a later pass tags it properly". The scheduler is installed
+  `GPTPS_SCHED_STABLE`, so the core scores an item once and no later pass comes: every
+  such item ran free, all on one start tag, and its tenant jumped the others. The tenant
+  is now always charged, and the table takes items up to three quarters full before it
+  stops remembering them (which only lets virtual time lag).
+  `tests/test_sched_fair_unit.c` injects the allocation failure.
 
 ## [1.15.1] - 2026-12-03
 

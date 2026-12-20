@@ -1103,6 +1103,16 @@ target_include_directories(test_sched_addon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(test_sched_addon PRIVATE gptps_sched)
 add_test(NAME sched_addon COMMAND test_sched_addon)
 set_tests_properties(sched_addon PROPERTIES TIMEOUT 30)
+add_executable(test_sched_fair_unit tests/test_sched_fair_unit.c)   # fair share out of memory / at max_tenants (includes the source)
+target_include_directories(test_sched_fair_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_sched_fair_unit PRIVATE gptps)
+add_test(NAME sched_fair_unit COMMAND test_sched_fair_unit)
+set_tests_properties(sched_fair_unit PROPERTIES TIMEOUT 30)
+add_executable(test_sched_tenant_perf tests/test_sched_tenant_perf.c)   # complexity gate: a full tenant table is O(1) per lookup
+target_include_directories(test_sched_tenant_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_sched_tenant_perf PRIVATE gptps)
+add_test(NAME sched_tenant_perf COMMAND test_sched_tenant_perf)
+set_tests_properties(sched_tenant_perf PROPERTIES TIMEOUT 120)
 endif()
 
 if(TARGET gptps_await)
@@ -1111,6 +1121,13 @@ target_include_directories(test_await PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(test_await PRIVATE gptps_await)
 add_test(NAME await COMMAND test_await)
 set_tests_properties(await PROPERTIES TIMEOUT 30)
+if(UNIX)   # pthreads in the test itself
+add_executable(test_await_unit tests/test_await_unit.c)   # one wake-up per answer, not one per waiter (includes the source)
+target_include_directories(test_await_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_await_unit PRIVATE gptps Threads::Threads)
+add_test(NAME await_unit COMMAND test_await_unit)
+set_tests_properties(await_unit PROPERTIES TIMEOUT 60)
+endif()
 endif()
 if(TARGET gptps_ledger)
 add_executable(test_ledger tests/test_ledger.c)     # bounded handle -> state table on the observer seam
@@ -1248,6 +1265,11 @@ target_include_directories(test_balance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(test_balance PRIVATE gptps_balance gptps_stats)
 add_test(NAME balance COMMAND test_balance)
 set_tests_properties(balance PROPERTIES TIMEOUT 60)
+add_executable(test_balance_unit tests/test_balance_unit.c)   # the router heap: cancel removes, tables shrink (includes the source)
+target_include_directories(test_balance_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_balance_unit PRIVATE gptps_pool)
+add_test(NAME balance_unit COMMAND test_balance_unit)
+set_tests_properties(balance_unit PROPERTIES TIMEOUT 60)
 endif()
 
 if(TARGET gptps_durable_queue)

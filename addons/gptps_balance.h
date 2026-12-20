@@ -98,7 +98,9 @@ gptps_balance *gptps_balance_open(gptps_pool *p, const gptps_balance_config *cfg
 /* Lifecycle events for balanced work, handles rewritten (see header). Optional. */
 gptps_status gptps_balance_set_event_cb(gptps_balance *b, gptps_event_cb cb, void *user_data);
 
-/* Queue work. GPTPS_E_NOTFOUND if the task is not registered on the pool. */
+/* Queue work. GPTPS_E_NOTFOUND if the task is not registered on the pool, or is
+ * disabled there (gptps_set_task_enabled); GPTPS_E_INVAL for a GPTPS_TASK_SERVICE.
+ * Both are judged on shard 0, with one gptps_task_lookup. */
 gptps_status gptps_balance_submit(gptps_balance *b, const char *task,
                                   const void *payload, size_t len, gptps_balance_handle *out);
 
@@ -125,8 +127,10 @@ gptps_status gptps_balance_submit_opts(gptps_balance *b, const char *task,
                                        const gptps_submit_options *opts,
                                        gptps_balance_handle *out);
 
-/* Cancel. Still queued here => removed, one terminal FAILED/E_CANCELLED event.
- * Already dispatched => forwarded to the shard (gptps_cancel). */
+/* Cancel. Still queued here => removed, one terminal FAILED/E_CANCELLED event: taken
+ * out of the router's queue in O(log n), and its payload copy freed then, not when a
+ * dispatch would have reached it. Already dispatched => forwarded to the shard
+ * (gptps_cancel). */
 gptps_status gptps_balance_cancel(gptps_balance *b, gptps_balance_handle h);
 
 /* Items waiting in the router (not yet handed to any shard). */

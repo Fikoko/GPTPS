@@ -124,7 +124,8 @@ extern "C" {
  * GPTPS_EV_PROGRESS kind (progress.done / progress.total) and `progress` appended to
  * the host table; and the measure.inproc_cpu setting, with which an in-process
  * attempt's FINISHED / FAILED carry cpu.user_ms / cpu.sys_ms from the new OPTIONAL HAL
- * function gptps_hal_thread_cpu. Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
+ * function gptps_hal_thread_cpu; and gptps_task_lookup (exists + flags under one lock)
+ * with `task_lookup` appended to the host table. Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
 #define GPTPS_ABI_VERSION_MAJOR 2u
 #define GPTPS_ABI_VERSION_MINOR 12u
 #define GPTPS_ABI_MAGIC         0x47505450u /* "GPTP" */
@@ -1100,6 +1101,15 @@ GPTPS_API int          gptps_task_exists(gptps *e, const char *task_name);
  * such type is registered (a type draining toward removal included, and one another
  * thread is still registering), GPTPS_E_INVAL for a NULL argument. */
 GPTPS_API gptps_status gptps_task_flags(gptps *e, const char *task_name, uint64_t *out_flags);
+/* ABI 2.12: gptps_task_exists and gptps_task_flags in one call - one registry lookup
+ * under one engine lock, where the two took it twice. GPTPS_OK exactly when
+ * gptps_task_exists would answer 1 (registered, enabled, not draining, not still being
+ * registered), with the type's GPTPS_TASK_* flags in *out_flags (NULL: not wanted);
+ * otherwise GPTPS_E_NOTFOUND, as gptps_submit would answer, and *out_flags untouched.
+ * GPTPS_E_INVAL for a NULL engine or name, GPTPS_E_SHUTDOWN in a forked child. For a
+ * router that must refuse unknown, paused and service types at its own submit
+ * (addons/gptps_balance). */
+GPTPS_API gptps_status gptps_task_lookup(gptps *e, const char *task_name, uint64_t *out_flags);
 
 /* Pause / resume a task type without removing it: a disabled type keeps its config
  * and stats but rejects new gptps_submit (GPTPS_E_NOTFOUND), reversibly. */
@@ -2449,8 +2459,11 @@ typedef struct {
                                      const void *result, size_t len);
     gptps_status         (*cancel_ex)(gptps *e, gptps_handle h, unsigned flags);
     /* --- ABI 2.12, after them: gptps_progress, a plug-in body's progress report
-     * (GPTPS_EV_PROGRESS). Check struct_size first: it is the last member. */
+     * (GPTPS_EV_PROGRESS). Check struct_size first. */
     gptps_status         (*progress)(gptps_ctx *ctx, uint64_t done, uint64_t total);
+    /* --- ABI 2.12, after it: gptps_task_lookup - task_exists and task_flags under one
+     * lock. Check struct_size first: it is the last member. */
+    gptps_status         (*task_lookup)(gptps *e, const char *task_name, uint64_t *out_flags);
 
     /* DELIBERATELY ABSENT, so the omissions read as decisions rather than oversights:
      *   open / open_ex / shutdown / step / next_wake_ms - engine LIFECYCLE is the host's. A module
