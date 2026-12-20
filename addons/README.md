@@ -478,36 +478,62 @@ peer. On a listening socket that is remote code *selection* by whoever can conne
 There is no authentication and no encryption here by design — run it inside a trusted
 boundary (loopback, WireGuard, a TLS terminator, an SSH tunnel), never on an open port.
 
-## retry — retry rules by exit code
+## retry — retry rules, backoff and jitter
 
-`gptps_retry.c` / `gptps_retry.h`. The core retries every failure the same way;
-which failures are worth retrying is policy. A program's exit code usually says:
-a vendor's convention might be 1 retry, 2 bad input (never), 3 licence server (retry,
-much later). This add-on maps exit codes to that, per task type or for every type:
+`gptps_retry.c` / `gptps_retry.h`. The core retries every failure the same way, after
+a constant `retry_backoff_seconds`; which failures are worth retrying, and how long to
+wait, is policy. A program's exit code usually says: a vendor's convention might be 1
+retry, 2 bad input (never), 3 licence server (retry, much later). An in-process body
+says it with its status. This add-on maps either to a decision, per task type or for
+every type:
 
 ```c
 gptps_retry *r;
+gptps_retry_rule x;
 gptps_retry_install(e, &r);                          /* setup time */
 gptps_retry_on_exit(r, NULL, 2, GPTPS_RETRY_NEVER);  /* any task: 2 is final */
 gptps_retry_on_exit(r, "mrp", 3, 3600000);           /* "mrp": 3 waits an hour */
+gptps_retry_on_status(r, NULL, GPTPS_E_INVAL, GPTPS_RETRY_NEVER);  /* any exec kind */
+
+memset(&x, 0, sizeof x);                             /* "fetch": 100 ms, 200, 400 ... */
+x.struct_size = sizeof x; x.task_name = "fetch";     /*   up to 30 s, full jitter     */
+x.match = GPTPS_RETRY_MATCH_ANY; x.wait_ms = 100; x.multiplier_pct = 200;
+x.max_wait_ms = 30000; x.jitter = GPTPS_RETRY_JITTER_FULL;
+gptps_retry_set(r, &x);
+gptps_retry_seed(r, seed);                           /* reproducible waits */
 /* ... */
 gptps_shutdown(e);
 gptps_retry_close(r);                                /* after shutdown */
 ```
 
-It reads `exit.code` on each `PROGRAM` attempt's `FAILED` (observer seam) and decides
-the item's next attempt at admission (constraint seam): `GPTPS_RETRY_NEVER` refuses it,
-dead-lettering the item at once with `GPTPS_E_DENIED` (the dead letter keeps its
-stderr tail); a wait holds it that much longer; `0` is an explicit "as the policy
-says", so one task can opt out of an all-tasks rule. It never adds a retry the policy
-does not allow, so "retry much later" needs `max_retries` of at least 1. Failures with
-no exit code (timeouts, cancels, in-process tasks) are untouched. A program that never
-started has `start.error` instead (ABI 2.8), with a rule of its own:
-`gptps_retry_on_start_error(r, NULL, GPTPS_RETRY_NEVER)` - a setup mistake does not fix
-itself. It keeps at most 4096 pending decisions; past that it drops the oldest (that
-item retries as its policy says), counts it in `gptps_retry_forgotten`, and logs one
-WARN. No core change. Tested on POSIX and Windows by `test_retry_addon`, and its bound
-by `test_retry_forget`.
+It reads each attempt's `FAILED` (observer seam) - its status, its attempt number, and
+for a `PROGRAM` its `exit.code` or `start.error` - and decides the item's next attempt
+at admission (constraint seam): `GPTPS_RETRY_NEVER` refuses it, dead-lettering the item
+with `GPTPS_E_DENIED` (the dead letter keeps its stderr tail); a wait holds it that much
+longer, as a constraint `DEFER`; `0` is an explicit "as the policy says", so one task
+can opt out of an all-tasks rule.
+
+- **Backoff.** A `gptps_retry_rule` waits `wait_ms * (multiplier_pct/100)^(k - from)`
+  after failed attempt `k`, capped at `max_wait_ms`, then `GPTPS_RETRY_JITTER_FULL`
+  (uniform in `[0, w]`) or `_EQUAL` (`w/2` plus uniform in `[0, w/2]`). The draws come
+  from the add-on's own splitmix64: `gptps_retry_seed` makes them reproducible, and a
+  seed from a clock spreads a fleet. The wait is drawn once, at the `FAILED`.
+- **With the core's backoff.** The total wait is the policy's `retry_backoff_seconds`
+  plus this add-on's: set the policy's to 0 for the rule to be the whole wait (and for a
+  `NEVER` to dead-letter on the next dispatcher pass rather than after the backoff).
+- **Which rule.** A task's own rule wins over an all-tasks one; then an exit code or
+  start error over a status over `GPTPS_RETRY_MATCH_ANY`; then the highest
+  `from_attempt` not above the failed attempt - "two quick retries, then never" is two
+  rules. A `FAILED` / `GPTPS_E_CANCELLED` ends the handle and is never decided.
+- **Bounds.** It never adds a retry the policy does not allow, so "retry much later"
+  needs `max_retries` of at least 1. It keeps at most 4096 pending decisions, in a hash
+  table by handle (O(1) expected per `FAILED`, admission and terminal event); past that
+  it drops the oldest (that item retries as its policy says), counts it in
+  `gptps_retry_forgotten`, and logs one WARN.
+
+No core change. Tested on POSIX and Windows by `test_retry_addon` (exit codes, start
+errors), `test_retry_backoff` (status, attempt, backoff, jitter, the table against a
+reference), its bound by `test_retry_forget`, and its cost by `test_retry_perf`.
 
 ## sched — EDF, aging and fair-share orderings; shed late work
 

@@ -199,6 +199,22 @@ the release version and is documented in `include/gptps.h`.
   handle it did not hold used to take a table entry as a live event - and the TUI does
   the same; `gptps_durable_queue` skips SAMPLE and PROGRESS without its lock.
   `tests/test_stats_unit.c` holds stats to it.
+- **`gptps_retry`: rules by status for any exec kind, by attempt, with exponential
+  backoff and jitter.** `gptps_retry_on_status(r, task, status, wait_ms)` acts on the
+  `FAILED` event's status, so an in-process or OOP body marks a failure final by
+  returning a status with a `GPTPS_RETRY_NEVER` rule (dead-lettered with
+  `GPTPS_E_DENIED`, retries unspent). `gptps_retry_set(r, &rule)` takes a
+  `gptps_retry_rule` (`struct_size` first): match any failure, a status, an exit code or a
+  start error; apply from an attempt on (`from_attempt`, so "two quick retries, then
+  never" is two rules); grow the wait as `wait_ms * (multiplier_pct/100)^(attempt -
+  from)` up to `max_wait_ms`; spread it with `GPTPS_RETRY_JITTER_FULL` or `_EQUAL` from a
+  seedable splitmix64 (`gptps_retry_seed`), so the same seed and failures give the same
+  waits. The wait is returned to the engine as a constraint `DEFER`, on top of the
+  policy's `retry_backoff_seconds` - set that to 0 for the rule's wait to be the whole
+  wait. A task's own rule still wins over an all-tasks one; then exit code / start error
+  over status over any; then the highest `from_attempt`. `gptps_retry_on_exit` and
+  `gptps_retry_on_start_error` are unchanged (they are rules of this form).
+  `tests/test_retry_backoff.c`.
 
 ### Changed
 
@@ -296,6 +312,14 @@ the release version and is documented in `include/gptps.h`.
   with no PR runs from the Actions tab (`workflow_dispatch`). A newer push to a PR cancels
   the run it makes obsolete; `main`, tags (and so the release gate), the weekly run and
   manual runs are never cancelled.
+- **`gptps_retry` finds a pending decision in O(1) expected.** The decisions waiting for
+  their item's retry were a list scanned from the newest (up to 4096 entries) on every
+  `FAILED`, every admission of every item while any was pending, and every terminal
+  event. They are now a hash table by handle (open addressing, at most half full,
+  backward-shift deletion, so no tombstones) with the age order threaded beside it for
+  "forget the oldest". Same bound, same eviction order, same counters.
+  `tests/test_retry_perf.c` gates the shape: lookups and replacements with 4096 pending
+  cost what they cost with 256 (a list shows ~16x).
 
 ### Fixed
 
@@ -334,6 +358,10 @@ the release version and is documented in `include/gptps.h`.
   the millisecond's parity. Its items start in the same millisecond and a retry follows at
   once, so every attempt in a run passed or every one failed. Each attempt now flips its
   own coin.
+- **`gptps_retry` keeps no decision for a cancelled attempt.** A `FAILED` /
+  `GPTPS_E_CANCELLED` ends the handle, so no retry and no later terminal event follows
+  it; a matching rule stored a decision there that only eviction ever removed, filling
+  the 4096-entry table during a cancel storm. It now forgets the handle instead.
 
 ## [1.15.1] - 2026-12-03
 

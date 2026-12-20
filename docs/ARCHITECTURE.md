@@ -505,8 +505,8 @@ settings → live dashboard), `gptps_orch.c` (observer + submit → run-after/fa
 dependencies), `gptps_await.c` (observer seam → block until a handle is terminal),
 `gptps_stats.c` (observer seam → counters, gauges and latency, bound to no wire
 format), `gptps_statslog.c` (no seam: host calls + settings → `gptps_stats` snapshots
-appended to files as JSON lines, rotated and retained), `gptps_retry.c` (observer + constraint seams → retry rules by exit code:
-never, or after a wait), `gptps_remote.c` (the cross-host wire codec `gptps_xport` is specified
+appended to files as JSON lines, rotated and retained), `gptps_retry.c` (observer + constraint seams → retry rules by exit code,
+status or attempt: never, or after a wait that may grow exponentially with jitter), `gptps_remote.c` (the cross-host wire codec `gptps_xport` is specified
 against), and the three composition libraries `gptps_pool.c` (N engines in one
 process, scale-up), `gptps_balance.c` (one queue in front of a pool, routed late to
 the least-loaded shard) and `gptps_xport.c` (N worker processes, scale-out).

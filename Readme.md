@@ -861,10 +861,14 @@ ended on its own. What happens to running jobs if the host itself dies is in
 
 **Which failures to retry.** The core retries every failure the same way; which ones
 are worth retrying is policy, and a program's exit code usually says.
-[`gptps_retry`](addons/README.md#retry--retry-rules-by-exit-code) maps exit codes - and
+[`gptps_retry`](addons/README.md#retry--retry-rules-backoff-and-jitter) maps exit codes - and
 `start.error`, for a program that never started - to "never" (dead-letter at once) or
 "retry, after this long", per task type or for all of them: a vendor's convention of 1
-retry, 2 bad input, 3 licence server busy is three calls.
+retry, 2 bad input, 3 licence server busy is three calls. It maps the status of any
+exec kind the same way, so an in-process body's `GPTPS_E_INVAL` can be final, and a rule
+can key on the attempt number and grow its wait exponentially, capped, with full or
+equal jitter from a seedable PRNG (set the policy's `retry_backoff_seconds` to 0 so its
+wait is the whole wait).
 
 **What a job actually used.** Admission counts what a task *declares*; the
 out-of-process executors also report what each attempt *used*, because they collect its
@@ -1069,7 +1073,7 @@ gptps/
 │   ├── gptps_stats.c    counters / gauges / latency on the observer seam (per engine, per task, mergeable)
 │   ├── gptps_statslog.c statistics history on disk: stats snapshots as JSON lines, rotated + retained
 │   ├── gptps_sched.c    EDF / aging / weighted fair share orderings + shed-late;  gptps_adapt.c  mem_bytes from measured peaks
-│   ├── gptps_retry.c    retry rules by exit code: never, or after a wait
+│   ├── gptps_retry.c    retry rules by exit code / status / attempt: never, or after a (growing, jittered) wait
 │   ├── gptps_await.c    blocking wait(handle);  gptps_orch.c  run-after / fan-in dependencies
 │   ├── gptps_durable_queue.c  crash-durable journal;  gptps_gpu_quota.c  named-resource quota
 │   ├── gptps_wasm_exec.c  module-as-task;  gptps_tui.c  live terminal dashboard

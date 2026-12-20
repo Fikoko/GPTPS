@@ -1048,6 +1048,16 @@ target_include_directories(test_retry_forget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(test_retry_forget PRIVATE gptps)
 add_test(NAME retry_forget COMMAND test_retry_forget)
 set_tests_properties(retry_forget PROPERTIES TIMEOUT 60)
+add_executable(test_retry_backoff tests/test_retry_backoff.c)   # status/attempt rules, backoff, jitter, hash (includes the source)
+target_include_directories(test_retry_backoff PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_retry_backoff PRIVATE gptps)
+add_test(NAME retry_backoff COMMAND test_retry_backoff)
+set_tests_properties(retry_backoff PROPERTIES TIMEOUT 60)
+add_executable(test_retry_perf tests/test_retry_perf.c)   # complexity gate: verdict lookup O(1) in pending verdicts
+target_include_directories(test_retry_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_retry_perf PRIVATE gptps)
+add_test(NAME retry_perf COMMAND test_retry_perf)
+set_tests_properties(retry_perf PROPERTIES TIMEOUT 120)
 endif()
 
 if(TARGET gptps_sched)
