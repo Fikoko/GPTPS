@@ -935,6 +935,18 @@ or `cond_wait`. [docs/HAL.md](docs/HAL.md) is the contract a backend keeps, and
 `ctest -R hal_conformance` checks it. Worked end-to-end in
 [`examples/embedded.c`](examples/embedded.c).
 
+**Work from an interrupt.** `gptps_submit` takes the engine's mutex and may allocate, so
+an interrupt handler must not call it. The `gptps_ring` add-on is the intake for one: a
+pre-sized ring of fixed-size records (task index, up to 48 inline payload bytes,
+priority, tag) that a handler or a real-time thread pushes into **wait-free** - no lock,
+no allocation, no engine call, and a full ring drops the record and counts it rather
+than wait. The main loop drains it into `gptps_submit_ex` before each `gptps_step` (a
+THREADED host from one thread of its own). It needs only the HAL's 32-bit acquire load
+and release store, so it has one single-producer lane per interrupt source instead of a
+compare-and-swap, and it builds into the freestanding demo. See
+[addons/README.md](addons/README.md#ring--wait-free-intake-from-interrupts-and-real-time-threads)
+and [`examples/ring_isr.c`](examples/ring_isr.c).
+
 **Bounded mode** goes one step further: set `cfg.max_items` (and the payload and
 result maxima), and the first submit allocates everything the engine will ever need.
 After that the work path neither allocates nor frees, every operation's cost is
@@ -1075,6 +1087,7 @@ gptps/
 │   ├── gptps_wasm_exec.c  module-as-task;  gptps_tui.c  live terminal dashboard
 │   ├── gptps_remote.c   cross-host wire CODEC (built + tested; deliberately not distributed)
 │   ├── gptps_gpu_quota_plugin.c  the same quota policy as a dlopen BINARY plug-in
+│   ├── gptps_ring.c     wait-free intake: interrupt / real-time producers into lock-free lanes
 │   └── CMakeLists.txt   one library + header + .pc per add-on
 ├── templates/plugin/    ← a complete, copyable binary plug-in (built out-of-tree by CI)
 ├── examples/            ← runnable examples (demo, config_file, task_control, success_gate, item_ledger,
