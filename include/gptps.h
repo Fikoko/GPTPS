@@ -119,7 +119,8 @@ extern "C" {
  * GPTPS_WAIT_SNOOZED, `pending` appended to gptps_engine_totals, and `snooze`,
  * `ctx_snoozes`, `complete_later`, `complete` and `cancel_ex` to the host table;
  * and, also 2.12, hooks for embedded and tickless hosts: gptps_next_wake_ms
- * (GPTPS_WAKE_NONE). Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
+ * (GPTPS_WAKE_NONE), and the thread hooks worker_start / worker_stop / worker_user
+ * appended to gptps_config (GPTPS_WORKER_DISPATCHER). Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
 #define GPTPS_ABI_VERSION_MAJOR 2u
 #define GPTPS_ABI_VERSION_MINOR 12u
 #define GPTPS_ABI_MAGIC         0x47505450u /* "GPTP" */
@@ -887,7 +888,31 @@ typedef struct {
                                         * gptps_shutdown lets running work finish before
                                         * it cancels it. 0 = 30000.
                                         * GPTPS_LIMIT_NONE = wait forever */
+    /* ABI 2.12: THREAD HOOKS, for a host that has to set up the threads that run its
+     * work - scheduling priority or policy, CPU affinity, a thread name, a thread-local
+     * allocator or runtime, an RTOS task's stack watermark - without writing a HAL.
+     * worker_start(index, worker_user) runs on each engine thread as it starts, before
+     * the thread does anything else; worker_stop(index, worker_user) runs on it as its
+     * last act, as the engine shuts down. `index` is 0 .. n-1 for the n workers that
+     * run task bodies (limits.max_concurrent_tasks, as resolved at open) and
+     * GPTPS_WORKER_DISPATCHER for the dispatcher thread, which runs no bodies but does
+     * run constraint and scheduler hooks and the RETRIED / DEAD_LETTERED / DROPPED
+     * callbacks. Either may be NULL. THREADED mode only: a MANUAL engine starts no
+     * threads, so neither is called - its work runs on the thread the host already
+     * set up. Read only when struct_size covers worker_user.
+     *   The hooks run with no engine lock held, on threads that start while
+     * gptps_open_ex is still running and may run at the same time as each other, so
+     * they must be thread-safe and must not call into the engine, which may not have
+     * been returned to the host yet - or, for a stop hook, may be half torn down. They
+     * must return: a start hook that blocks holds its thread back from all work, and
+     * a stop hook that blocks holds gptps_shutdown, which joins the thread. */
+    void         (*worker_start)(uint32_t index, void *user);
+    void         (*worker_stop)(uint32_t index, void *user);
+    void          *worker_user;
 } gptps_config;
+
+/* gptps_config.worker_start / worker_stop's `index` for the dispatcher thread (ABI 2.12). */
+#define GPTPS_WORKER_DISPATCHER 0xFFFFFFFFu
 
 GPTPS_API gptps_status gptps_open(const char *config_path, gptps **out_engine);
 GPTPS_API gptps_status gptps_open_ex(const gptps_config *cfg, gptps **out_engine);

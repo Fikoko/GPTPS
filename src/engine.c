@@ -439,6 +439,11 @@ struct gptps {
     gptps_thread **workers;
     unsigned       nworkers;
     struct gptps_worker *worker_args;   /* one per worker: the engine, and the worker's index */
+    /* gptps_config.worker_start / worker_stop / worker_user (ABI 2.12): run on each
+     * engine thread as it starts and as it ends. Set once at open, read-only after. */
+    void         (*worker_start)(uint32_t index, void *user);
+    void         (*worker_stop)(uint32_t index, void *user);
+    void          *worker_user;
 
     /* BOUNDED MODE (docs/BOUNDED.md). max_items == 0: the classic engine. Otherwise
      * the first submit (bounded_seal) allocates the working set below, and nothing on
@@ -2135,6 +2140,11 @@ static void *worker_main(void *arg)
     gptps_worker *w = (gptps_worker *)arg;
     gptps *e = w->e;
     engine_note_own_thread(e);
+    /* The host's hook, before this thread runs anything (gptps_config.worker_start):
+     * its priority, affinity, name or thread-local state then holds for every body it
+     * runs. After the note above, so a hook that reaches gptps_shutdown is refused
+     * rather than joining its own thread. No lock held: it may take its own. */
+    if (e->worker_start) e->worker_start((uint32_t)w->idx, e->worker_user);
     gptps_mutex_lock(e->m);
     for (;;) {
         gptps_item *it;
@@ -2179,6 +2189,7 @@ static void *worker_main(void *arg)
         disp_wake(e);
     }
     gptps_mutex_unlock(e->m);
+    if (e->worker_stop) e->worker_stop((uint32_t)w->idx, e->worker_user);   /* its last act */
     return NULL;
 }
 
@@ -3070,6 +3081,7 @@ static void *dispatcher_main(void *arg)
     uint64_t next_wake;
 
     engine_note_own_thread(e);
+    if (e->worker_start) e->worker_start(GPTPS_WORKER_DISPATCHER, e->worker_user);   /* see worker_main */
     gptps_mutex_lock(e->m);
     for (;;) {
         int more = 0;
@@ -3121,6 +3133,7 @@ static void *dispatcher_main(void *arg)
         }
     }
     gptps_mutex_unlock(e->m);
+    if (e->worker_stop) e->worker_stop(GPTPS_WORKER_DISPATCHER, e->worker_user);
     return NULL;
 }
 
@@ -3833,6 +3846,14 @@ static gptps_status open_engine(const gptps_config *cfg, gptps **out_engine)
         e->max_dead_letters = open_limit(cfg->max_dead_letters, e->max_dead_letters);
     if (cfg && GPTPS_STRUCT_HAS(gptps_config, cfg, shutdown_grace_ms))
         e->shutdown_grace_ms = open_limit(cfg->shutdown_grace_ms, e->shutdown_grace_ms);
+
+    /* ABI 2.12: the thread hooks. Read only when the caller's struct has them: an
+     * older caller's struct ends before, and its bytes past the end are not ours. */
+    if (cfg && GPTPS_STRUCT_HAS(gptps_config, cfg, worker_user)) {
+        e->worker_start = cfg->worker_start;
+        e->worker_stop  = cfg->worker_stop;
+        e->worker_user  = cfg->worker_user;
+    }
 
     e->manual = (cfg && cfg->mode == GPTPS_RUN_MANUAL);
     if (e->manual) {

@@ -1411,6 +1411,13 @@ target_link_libraries(test_next_wake PRIVATE gptps)
 add_test(NAME next_wake COMMAND test_next_wake)
 set_tests_properties(next_wake PROPERTIES TIMEOUT 60)
 
+# --- ABI 2.12: gptps_config.worker_start / worker_stop on the engine's own threads ---
+add_executable(test_worker_hooks tests/test_worker_hooks.c)
+target_include_directories(test_worker_hooks PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_worker_hooks PRIVATE gptps)
+add_test(NAME worker_hooks COMMAND test_worker_hooks)
+set_tests_properties(worker_hooks PROPERTIES TIMEOUT 60)
+
 # --- ABI 2.12: snooze, external completion, preemption back to intake --------
 add_executable(test_snooze tests/test_snooze.c)
 target_include_directories(test_snooze PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

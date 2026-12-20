@@ -210,6 +210,7 @@ calls `dlopen`, so it needs `-ldl`). Pick which add-ons get built with
 | `gptps_set_scheduler_ex(e, fn, ud, owner, flags)` · `gptps_scheduler_owner(e)` | take the ordering seam **only if free**, and see who holds it |
 | `gptps_step(e, &ran)` | MANUAL mode: pump the engine on the calling thread (no worker threads) |
 | `gptps_next_wake_ms(e, &ms)` | MANUAL mode: how long a tickless host may sleep before the next step has work (`GPTPS_WAKE_NONE`: nothing scheduled) |
+| `cfg.worker_start` / `worker_stop` / `worker_user` | THREADED mode: run on each engine thread as it starts and ends (worker index, or `GPTPS_WORKER_DISPATCHER`) - set priority, affinity, a name or thread-local state without writing a HAL |
 | `gptps_set_allocator(&a)` | redirect all core allocation to a custom `malloc`/`realloc`/`free` |
 | `gptps_shutdown(e)` | drain in-flight + queued work (bounded by `limits.shutdown_grace_ms`), then free |
 | `gptps_shutdown_ex(e, &opt)` | the same, handing every dead letter left (those it made included) to `opt.dead_letter` first |

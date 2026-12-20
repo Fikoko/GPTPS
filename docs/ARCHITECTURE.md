@@ -76,7 +76,11 @@ Source layout:
 
 GPTPS has two **execution modes**, selected at open via `gptps_config.mode`:
 
-- **`GPTPS_RUN_THREADED`** (default) — the dispatcher + worker pool below.
+- **`GPTPS_RUN_THREADED`** (default) — the dispatcher + worker pool below. The
+  host sets those threads up through `gptps_config.worker_start` / `worker_stop`
+  (ABI 2.12), which each thread calls first and last, with no lock held: priority,
+  affinity, names and thread-local state belong to the host, and this is cheaper for
+  it than a HAL of its own, which `gptps_thread_start` would otherwise mean.
 - **`GPTPS_RUN_MANUAL`** — **no threads.** The caller drives the engine via
   `gptps_step()`, which runs the same scheduling pass and then executes the
   admitted tasks inline on the calling thread. This is the portable path for

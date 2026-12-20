@@ -158,6 +158,16 @@ the release version and is documented in `include/gptps.h`.
   **`tests/test_next_wake.c`** covers idle, start times, snoozes, pending deadlines and
   budget-blocked intake.
 
+- **Thread hooks: `gptps_config.worker_start` / `worker_stop` / `worker_user` (ABI 2.12,
+  appended).** In THREADED mode each engine thread calls `worker_start(index, user)` as
+  it starts, before it runs anything, and `worker_stop(index, user)` as its last act at
+  shutdown - so a host can set scheduling priority, CPU affinity, a thread name or
+  thread-local state for the threads that run its bodies without writing a HAL. Workers
+  are indexed `0 .. n-1`; the dispatcher is `GPTPS_WORKER_DISPATCHER`. MANUAL mode starts
+  no threads and calls neither. A struct too short for them has none.
+  **`tests/test_worker_hooks.c`** checks one start and one stop per thread, on that
+  thread, before `gptps_shutdown` returns, and every body on a started worker.
+
 ### Changed
 
 - **perf(engine): the delayed queue is kept in due order.** Retries in backoff, REQUEUE

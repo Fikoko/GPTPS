@@ -534,10 +534,23 @@ int main(void)
             CHECK(fsn(NULL, 5) == GPTPS_E_INVAL && fcs(NULL) == 0);
         }
         /* 2.12, hooks for embedded and tickless hosts: gptps_next_wake_ms, and
-         * GPTPS_WAKE_NONE as the largest uint64_t (a host compares against it). */
+         * GPTPS_WAKE_NONE as the largest uint64_t (a host compares against it);
+         * gptps_config appends worker_start, worker_stop and worker_user after
+         * shutdown_grace_ms, worker_user its last member, and each grows sizeof past the
+         * 2.4 struct on every ABI (a pointer after two uint32_t never lands in padding). */
         {
+            typedef char cfg_hooks[(offsetof(gptps_config, worker_start) >=
+                                    offsetof(gptps_config, shutdown_grace_ms) + sizeof(uint32_t) &&
+                                    offsetof(gptps_config, worker_stop) ==
+                                    offsetof(gptps_config, worker_start) + sizeof(void (*)(void)) &&
+                                    offsetof(gptps_config, worker_user) ==
+                                    offsetof(gptps_config, worker_stop) + sizeof(void (*)(void)) &&
+                                    offsetof(gptps_config, worker_user) + sizeof(void *) ==
+                                    sizeof(gptps_config)) ? 1 : -1];
             gptps_status (*fnw)(gptps *, uint64_t *) = gptps_next_wake_ms;
             uint64_t w = 0;
+            (void)sizeof(cfg_hooks);
+            CHECK(GPTPS_WORKER_DISPATCHER == 0xFFFFFFFFu);
             CHECK(fnw != NULL && GPTPS_WAKE_NONE == UINT64_MAX);
             CHECK(fnw(NULL, &w) == GPTPS_E_INVAL && w == GPTPS_WAKE_NONE);
         }
