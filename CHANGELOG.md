@@ -22,6 +22,11 @@ the release version and is documented in `include/gptps.h`.
   did. A signal the host ignores stays ignored. The loop also stops, so a host whose handler
   does not exit gets `gptps_tui_run` back. Before, Ctrl-C left the shell with no echo and
   no cursor.
+- **Ctrl-Z suspends the dashboard cleanly.** SIGTSTP (when the host left it at its default)
+  gives the terminal back, then stops the process. `fg` takes the terminal again and
+  repaints the whole frame. Before, the shell came back raw, without echo or a cursor, and
+  drawn over the dashboard. Suspending stops every thread, so in-process tasks pause while
+  their deadlines keep running.
 - **The dashboard spans a wide terminal.** A frame is now fitted to up to 1000 columns
   (1.15.1: 200). On a wider terminal the title bar and the rule under it stopped short of
   the right edge. Memory is unchanged: the rule still caches its first 200 columns and

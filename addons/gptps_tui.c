@@ -5251,15 +5251,37 @@ static size_t term_write(FILE *out, const char *b, size_t n)
  * screen). A signal the host ignores stays ignored. The loop also stops (sig_hit), so a host
  * whose handler does not exit gets gptps_tui_run back. One live loop at a time holds these
  * (statics: the handler can reach nothing else); a second, concurrent loop installs none.
- * What the handler does is async-signal-safe: write, tcsetattr, sigaction, raise. */
-static volatile sig_atomic_t tui_sig_hit, tui_sig_entered;
+ * What the handler does is async-signal-safe: write, tcsetattr, sigaction, raise.
+ * Ctrl-Z (SIGTSTP, POSIX only, when its disposition is the default): the handler only sets
+ * tui_sig_stop and wakes the loop; the loop gives the terminal back, stops the process
+ * (the engine's workers too: every thread stops), and at `fg` takes the terminal again and
+ * repaints the whole frame (tui_suspend). 1.15.1 stopped with the terminal raw, the cursor
+ * hidden, and the shell drawn over the dashboard. */
+static volatile sig_atomic_t tui_sig_hit, tui_sig_entered, tui_sig_stop;
 static int tui_sig_on;
 #if !defined(_WIN32)
 static const int TUI_SIGS[4] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT };
 static struct sigaction tui_sig_old[4];
 static volatile sig_atomic_t tui_sig_set[4];
-static int tui_sig_out = -1, tui_sig_wake = -1, tui_sig_tty;
+static int tui_sig_out = -1, tui_sig_wake = -1, tui_sig_tty, tui_tstp_set;
 static struct termios tui_sig_tio;
+static struct sigaction tui_tstp_old;
+static void tui_tstp_handler(int sig)
+{
+    int e = errno;
+    (void)sig;
+    tui_sig_stop = 1;                 /* the loop suspends (tui_suspend): not here, where little is safe */
+    if (tui_sig_wake >= 0 && write(tui_sig_wake, "z", 1) < 0) { }
+    errno = e;
+}
+static void tstp_install(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = tui_tstp_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTSTP, &sa, NULL);
+}
 static void tui_sig_handler(int sig)
 {
     static const char back[] = "\x18\x1b[0m\x1b[?25h\x1b[?1049l";   /* CAN: ends a sequence cut mid-frame */
@@ -5296,6 +5318,36 @@ static void sig_arm(gptps_tui *t)
         if (!(tui_sig_old[k].sa_flags & SA_SIGINFO) && tui_sig_old[k].sa_handler == SIG_IGN) continue;
         if (sigaction(TUI_SIGS[k], &sa, NULL) == 0) tui_sig_set[k] = 1;
     }
+    /* Ctrl-Z only where it would stop the process anyway: a host's own handler, or a
+     * shell without job control (which ignores it), keeps what it has */
+    tui_tstp_set = 0; tui_sig_stop = 0;
+    if (sigaction(SIGTSTP, NULL, &tui_tstp_old) == 0 && !(tui_tstp_old.sa_flags & SA_SIGINFO) &&
+        tui_tstp_old.sa_handler == SIG_DFL) { tstp_install(); tui_tstp_set = 1; }
+}
+static void term_enable(gptps_tui *t);
+static void term_restore(gptps_tui *t);
+static size_t term_write(FILE *out, const char *b, size_t n);
+/* Ctrl-Z, in the loop: the terminal given back, the process stopped (SIGTSTP at its
+ * default), and at `fg` the terminal taken again; the caller repaints the whole frame. */
+static void tui_suspend(gptps_tui *t)
+{
+    static const char back[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
+    struct sigaction dfl;
+    tui_sig_stop = 0;
+    if (!tui_tstp_set) return;
+    if (tui_sig_entered) term_write(t->cfg.out, back, sizeof back - 1);
+    tui_sig_entered = 0;
+    term_restore(t);
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGTSTP, &dfl, NULL);
+    raise(SIGTSTP);                   /* stops here, every thread with it, until `fg` (SIGCONT) */
+    tstp_install();
+    tui_sig_stop = 0;                 /* a second Ctrl-Z while it stopped is this one */
+    term_enable(t);                   /* the shell may have changed the modes: saved anew */
+    tui_sig_tty = t->raw_active;
+    if (tui_sig_tty) tui_sig_tio = t->saved_termios;
 }
 static void sig_disarm(gptps_tui *t)
 {
@@ -5304,6 +5356,7 @@ static void sig_disarm(gptps_tui *t)
     if (!tui_sig_on) return;
     for (k = 0; k < 4; ++k)
         if (tui_sig_set[k]) { tui_sig_set[k] = 0; sigaction(TUI_SIGS[k], &tui_sig_old[k], NULL); }
+    if (tui_tstp_set) { tui_tstp_set = 0; sigaction(SIGTSTP, &tui_tstp_old, NULL); }
     tui_sig_wake = -1; tui_sig_on = 0;
 }
 #else
@@ -5336,6 +5389,7 @@ static void sig_arm(gptps_tui *t)
     tui_sig_cp = t->saved_cp;
     if (!SetConsoleCtrlHandler(tui_sig_ctrl, TRUE)) tui_sig_on = 0;
 }
+static void tui_suspend(gptps_tui *t) { (void)t; tui_sig_stop = 0; }   /* no job control */
 static void sig_disarm(gptps_tui *t)
 {
     (void)t;
@@ -5515,6 +5569,10 @@ void gptps_tui_run(gptps_tui *t)
         mu_lock(&t->mu); q = t->quit; md = t->mode; rms = t->cfg.refresh_ms; gen = t->gen; dirty = t->dirty;
         lost = t->h_trunc + t->h_nomem; mu_unlock(&t->mu);
         if (q || tui_sig_hit) break;     /* tui_sig_hit: a signal, the terminal already given back */
+        if (tui_sig_stop) {              /* Ctrl-Z: stopped, then back: the whole frame again */
+            tui_suspend(t);
+            first = 1; resized |= 1;
+        }
         now = TUI_NOW_MS();
         if (sc_get(&t->wake_req)) { sc_set(&t->wake_req, 0); resized |= 2; }   /* gptps_tui_wake: look again */
         paint = first || kp || resized;

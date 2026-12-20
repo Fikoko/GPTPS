@@ -992,7 +992,18 @@ void gptps_tui_snapshot(gptps_tui *t);
  * with its task, status and why it failed (exit code or start error, and its stderr's
  * last line), and re-submitted ('r' all, 'e' the selected one) or discarded ('x' the
  * selected one, 'D' all). A re-submit the engine refuses keeps the item held, with the
- * reason. gptps_tui_close discards what is still held, with a WARN. */
+ * reason. gptps_tui_close discards what is still held, with a WARN.
+ *
+ * THE TERMINAL. The loop draws on the terminal's alternate screen and gives the main
+ * screen back at quit. While it runs, SIGINT / SIGTERM / SIGHUP / SIGQUIT (Windows:
+ * Ctrl-C, Ctrl-Break, the console closed) first give the terminal back (screen, cursor,
+ * input mode), then go to the handler the host had, or to the default, which ends the
+ * process; a signal the host ignores stays ignored. The loop stops too, so a host whose
+ * handler does not exit gets this call back. Ctrl-Z (SIGTSTP, POSIX, when the host left
+ * it at its default) gives the terminal back and stops the process - every thread, the
+ * engine's workers included: in-process tasks pause, and their deadlines keep running -
+ * and `fg` takes the terminal again and repaints. The handlers are installed for the
+ * call's duration only, by one live loop at a time. */
 void gptps_tui_run(gptps_tui *t);
 
 /* Restore the terminal and free. Call AFTER gptps_shutdown(e). */
