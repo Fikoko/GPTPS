@@ -5331,6 +5331,12 @@ static int paint_due(int first, int kp, int mode, int dirty, uint64_t vis, uint6
  * observer signals it only on a dirty 0 -> 1 transition while the loop waits in ON_DEMAND,
  * and only after it has dropped the lock - at most one signal a frame interval, none when
  * no loop waits. Setters, quit and gptps_tui_wake signal it too. */
+/* The first frame's prefix: the alternate screen (1049: the shell's screen and its
+ * scrollback are kept aside and come back at quit), the cursor hidden, the screen cleared.
+ * On the main screen (1.15.1 and before) the frames went into the terminal's scrollback:
+ * the mouse wheel scrolled the terminal, not the dashboard, a window resize rewrapped and
+ * shifted the frame (VTE / GNOME Terminal), and the last frame stayed in the shell. */
+#define TUI_ENTER "\x1b[?1049h\x1b[?25l\x1b[2J"
 void gptps_tui_run(gptps_tui *t)
 {
     tui_fbuf fb, pv;                    /* the frame being made, and the one the screen shows */
@@ -5418,7 +5424,7 @@ void gptps_tui_run(gptps_tui *t)
         }
         if (paint) {
             int full, asked;
-            size_t n, nl, olen = 0, wrote = 0, hdr = first ? 12 : 0;
+            size_t n, nl, olen = 0, wrote = 0, hdr = first ? sizeof TUI_ENTER : 0;
             tui_fmeta meta;
             if (term_size(t)) resized |= 1;     /* the layout follows the window */
             n = tui_frame(t, &fb, 1, &meta);
@@ -5436,11 +5442,12 @@ void gptps_tui_run(gptps_tui *t)
             if (!asked && strcmp(fb.b, pv.b) == 0) {
                 olen = 0;                       /* the same frame, even one taller than the screen */
             } else if (ocap >= hdr + frame_out_cap(n, nl)) {
-                if (first) memcpy(ob, "\x1b[?25l\x1b[2J", 10);   /* hide the cursor, clear once */
-                olen = frame_diff(fb.b, first ? NULL : pv.b, full, ob + (first ? 10 : 0)) + (first ? 10 : 0);
+                if (first) memcpy(ob, TUI_ENTER, sizeof TUI_ENTER - 1);   /* alternate screen, cursor hidden, cleared once */
+                olen = frame_diff(fb.b, first ? NULL : pv.b, full, ob + (first ? sizeof TUI_ENTER - 1 : 0))
+                     + (first ? sizeof TUI_ENTER - 1 : 0);
                 if (olen) wrote = term_write(t->cfg.out, ob, olen);
             } else {                            /* no room to build it: the frame as it is, in pieces */
-                fputs(first ? "\x1b[?25l\x1b[2J\x1b[H" : "\x1b[H", t->cfg.out);
+                fputs(first ? TUI_ENTER "\x1b[H" : "\x1b[H", t->cfg.out);
                 fputs(fb.b, t->cfg.out); fputs("\x1b[J", t->cfg.out); fflush(t->cfg.out);
                 wrote = n;
             }
@@ -5491,7 +5498,7 @@ void gptps_tui_run(gptps_tui *t)
         }
     }
     {
-        static const char show[] = "\x1b[?25h";        /* show the cursor */
+        static const char show[] = "\x1b[?25h\x1b[?1049l";   /* show the cursor, back to the main screen */
         term_write(t->cfg.out, show, sizeof show - 1);
     }
     term_restore(t);

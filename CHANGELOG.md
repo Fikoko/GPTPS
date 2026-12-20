@@ -5,6 +5,21 @@ All notable changes to GPTPS are recorded here. Format follows
 semantic versioning; the ABI version (`GPTPS_ABI_VERSION_*`) moves independently of
 the release version and is documented in `include/gptps.h`.
 
+## [Unreleased]
+
+### Fixed
+
+- **The live dashboard draws on the terminal's alternate screen.** `gptps_tui_run` enters
+  it with the first frame and leaves it at quit, so the shell's screen and scrollback come
+  back as they were. Before, the frames went to the main screen and into the scrollback.
+  The mouse wheel scrolled the terminal instead of the dashboard. A window resize in
+  VTE-based terminals such as GNOME Terminal rewrapped and shifted the frame. The last
+  frame also stayed in the shell after quit.
+- **`examples/dashboard.c`: "flaky" now fails about half of its attempts.** It decided on
+  the millisecond's parity. Its items start in the same millisecond and a retry follows at
+  once, so every attempt in a run passed or every one failed. Each attempt now flips its
+  own coin.
+
 ## [1.15.1] - 2026-12-03
 
 The dashboard fits the terminal: every frame of every pane, at any size and with any
