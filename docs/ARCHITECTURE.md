@@ -690,6 +690,17 @@ ordered with it and with the run's end for every observer. The rate limit lives 
 the ctx too - the last report's time, per attempt - so it takes no lock and touches no
 shared state; the item does not grow.
 
+`measure.inproc_cpu` reads the HAL's `gptps_hal_thread_cpu` on each side of `run()`
+in `execute()` - not around the whole attempt, so the STARTED emit and the bookkeeping
+after the body are the engine's, not the body's - and puts `cpu.user_ms` /
+`cpu.sys_ms` into the attempt's meter, the stack array process jobs fill. From there
+they follow the process path unchanged: the FINISHED / FAILED event, and the
+dead-letter copy (which, like a process job's, bounded mode does not allocate). A
+thread clock, not a process one: the in-process body shares its process with the host
+and with every other body, so only its thread's counters can be its own. The HAL
+function is optional because a platform with only a total (POSIX's
+`CLOCK_THREAD_CPUTIME_ID`) cannot honour "measured or absent" for user vs. system.
+
 ---
 
 ## 12. Verification discipline

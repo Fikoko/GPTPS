@@ -1425,6 +1425,13 @@ target_link_libraries(test_progress PRIVATE gptps)
 add_test(NAME progress COMMAND test_progress)
 set_tests_properties(progress PROPERTIES TIMEOUT 60)
 
+# --- ABI 2.12: measure.inproc_cpu, an in-process body's thread CPU time ---------
+add_executable(test_inproc_cpu tests/test_inproc_cpu.c)
+target_include_directories(test_inproc_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_inproc_cpu PRIVATE gptps)
+add_test(NAME inproc_cpu COMMAND test_inproc_cpu)
+set_tests_properties(inproc_cpu PROPERTIES TIMEOUT 60)
+
 # --- ABI 2.12: snooze, external completion, preemption back to intake --------
 add_executable(test_snooze tests/test_snooze.c)
 target_include_directories(test_snooze PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

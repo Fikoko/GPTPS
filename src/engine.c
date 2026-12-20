@@ -481,6 +481,11 @@ struct gptps {
      * a GPTPS_EV_SAMPLE; 0 = never. Read by the executing thread with no lock held,
      * so it is accessed through the HAL's acquire/release pair. */
     uint32_t       sample_ms;
+    /* measure.inproc_cpu (ABI 2.12): 1 = time each in-process body's thread CPU
+     * (gptps_hal_thread_cpu). Off by default: it costs two system calls an attempt,
+     * which for a microsecond body is most of its cost, and MEASUREMENTS.md's rule 7 is
+     * that what costs is opt-in. Read by the executing thread, like sample_ms. */
+    uint32_t       inproc_cpu;
     /* gptps_next_wake_ms (ABI 2.12). next_wake is what the last pass computed: the
      * earliest delayed due time, running or pending deadline, or shutdown grace end, on
      * the monotonic clock; 0 = nothing timed. wake_poked is set by every disp_wake -
@@ -1833,7 +1838,9 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
     bool inproc = (it->def->exec == GPTPS_EXEC_INPROC);
     bool raised = false;           /* the cancel flag, read ONCE after the attempt */
     uint32_t why = 0;              /* ...and what raised it (CANCEL_STOP / CANCEL_DEADLINE) */
-    exec_sampler sp;               /* a process job's measurements (docs/MEASUREMENTS.md) */
+    exec_sampler sp;               /* the attempt's measurements (docs/MEASUREMENTS.md) */
+    const char *cpu_how = NULL;    /* measure.inproc_cpu: the method of the reading before run() */
+    uint64_t cu0 = 0, cs0 = 0, cu1 = 0, cs1 = 0;   /* ...and the thread's user / system us */
     gptps_exec_caps caps;          /* what a process job may use; the executor says what held */
 
     p.handle = it->handle; ev_set_name(p.name, item_name(it)); p.attempt = it->attempt; p.mem = it->cost.mem_bytes;
@@ -1870,7 +1877,19 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
             ctx.result_cap = e->max_result;
             ctx.result_buf = e->result_arena ? e->result_arena + (size_t)slot * e->result_stride : NULL;
         }
+        /* The body's own CPU time, when the host asked for it: the thread's counters
+         * read on each side of run() and nothing else, so the engine's work for the
+         * attempt (the STARTED emit above, the end below) is not charged to it.
+         * Measured or absent: a HAL that cannot split user from system time says so
+         * with NULL, and then nothing is reported. */
+        cpu_how = gptps_hal_load_acquire_u32(&e->inproc_cpu) ? gptps_hal_thread_cpu(&cu0, &cs0) : NULL;
         st = it->def->run(&ctx, it->def->user_data);
+        if (cpu_how && gptps_hal_thread_cpu(&cu1, &cs1) != NULL && cu1 >= cu0 && cs1 >= cs0) {
+            gptps_meter_put(&sp.meter, GPTPS_M_CPU_USER_MS, (cu1 - cu0) / 1000u,
+                            GPTPS_UNIT_MS, GPTPS_MEASURE_TOTAL, cpu_how);
+            gptps_meter_put(&sp.meter, GPTPS_M_CPU_SYS_MS, (cs1 - cs0) / 1000u,
+                            GPTPS_UNIT_MS, GPTPS_MEASURE_TOTAL, cpu_how);
+        }
         /* MANUAL mode has no watchdog: the body ran inline on the gptps_step thread,
          * so no one could raise the flag at its deadline. Do what the watchdog would
          * have done for a body still running past it, so a late return is a
@@ -1997,7 +2016,7 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
         else        { p.result = oop_res; p.result_len = oop_len; }
     }
     if (st != GPTPS_OK && st != GPTPS_SNOOZE && sp.meter.err_len) { p.err = sp.meter.err; p.err_len = sp.meter.err_len; }
-    emit_with(e, cb, ud, &p, sp.meter.m, sp.meter.n);   /* an in-process attempt has none */
+    emit_with(e, cb, ud, &p, sp.meter.m, sp.meter.n);   /* in-process: CPU time, if asked for */
     /* The item keeps the last failed attempt's tail, for its dead letter - that
      * attempt's own, NULL when it wrote none: an earlier attempt's tail must not end
      * up beside this one's status and measurements. Only this worker touches a
@@ -2015,7 +2034,10 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
     if (st != GPTPS_OK && st != GPTPS_SNOOZE) {
         gptps_free(it->last_m);
         it->last_m = NULL; it->last_n = 0;
-        if (sp.meter.n) {
+        /* Not on a bounded engine: its work path allocates nothing, and until
+         * measure.inproc_cpu nothing it runs had measurements to keep. Its dead letters
+         * go without them; the FAILED event still carries them. */
+        if (sp.meter.n && !e->max_items) {
             it->last_m = (gptps_measure *)gptps_malloc(sp.meter.n * sizeof *it->last_m);
             if (it->last_m) { memcpy(it->last_m, sp.meter.m, sp.meter.n * sizeof *it->last_m); it->last_n = sp.meter.n; }
         }
@@ -3252,6 +3274,8 @@ static size_t       sc_rd_intake(void *t, char *b, size_t c) { gptps *e = (gptps
 static gptps_status sc_wr_intake(void *t, const char *v) { gptps *e = (gptps *)t; gptps_mutex_lock(e->m); e->limits.max_intake_depth = (uint32_t)strtoul(v, NULL, 10); disp_wake(e); gptps_mutex_unlock(e->m); return GPTPS_OK; }
 static size_t       sc_rd_grace(void *t, char *b, size_t c) { gptps *e = (gptps *)t; size_t n; gptps_mutex_lock(e->m); n = rd_u32(b, c, e->shutdown_grace_ms); gptps_mutex_unlock(e->m); return n; }
 static gptps_status sc_wr_grace(void *t, const char *v) { gptps *e = (gptps *)t; gptps_mutex_lock(e->m); e->shutdown_grace_ms = (uint32_t)strtoul(v, NULL, 10); gptps_mutex_unlock(e->m); return GPTPS_OK; }
+static size_t       sc_rd_icpu(void *t, char *b, size_t c) { gptps *e = (gptps *)t; return (size_t)snprintf(b, c, "%s", gptps_hal_load_acquire_u32(&e->inproc_cpu) ? "true" : "false"); }
+static gptps_status sc_wr_icpu(void *t, const char *v) { gptps *e = (gptps *)t; gptps_hal_store_release_u32(&e->inproc_cpu, strcmp(v, "true") == 0 ? 1u : 0u); return GPTPS_OK; }
 static size_t       sc_rd_sample(void *t, char *b, size_t c) { gptps *e = (gptps *)t; return rd_u32(b, c, gptps_hal_load_acquire_u32(&e->sample_ms)); }
 static gptps_status sc_wr_sample(void *t, const char *v) { gptps *e = (gptps *)t; gptps_hal_store_release_u32(&e->sample_ms, (uint32_t)strtoul(v, NULL, 10)); return GPTPS_OK; }
 static size_t       sc_rd_dlcap(void *t, char *b, size_t c) { gptps *e = (gptps *)t; size_t n; gptps_mutex_lock(e->m); n = rd_u32(b, c, e->max_dead_letters); gptps_mutex_unlock(e->m); return n; }
@@ -3854,6 +3878,11 @@ static gptps_status open_engine(const gptps_config *cfg, gptps **out_engine)
                              "how often a running process job reports its current memory, as a GPTPS_EV_SAMPLE event, "
                              "in ms (under 10 counts as 10; applies to jobs started after a change; docs/MEASUREMENTS.md). "
                              "0 = never: no SAMPLE events", sc_rd_sample, sc_wr_sample);
+    lost += reg_core_setting(e, "measure.inproc_cpu", GPTPS_SETTING_BOOL, 1, 0, 0, 0,
+                             "report each in-process attempt's CPU time - cpu.user_ms and cpu.sys_ms of the "
+                             "thread that ran its body - on its FINISHED or FAILED (costs two system calls an "
+                             "attempt; applies to attempts that start after a change; docs/MEASUREMENTS.md)",
+                             sc_rd_icpu, sc_wr_icpu);
     lost += reg_core_setting(e, "scheduler.reserve_after_skips", GPTPS_SETTING_UINT, 1, 1, 0, 4294967295.0,
                              "times smaller work may pass a waiting top-priority task that does not fit, before the scheduler holds room for it. 0 = strict priority order", sc_rd_resv, sc_wr_resv);
     lost += reg_core_setting(e, "bounded.max_items", GPTPS_SETTING_UINT, 0, 1, 0, 4294967295.0,

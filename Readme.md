@@ -876,7 +876,9 @@ GPTPS reports these and never acts on them; acting on them is policy, and
 [`gptps_adapt`](addons/README.md#adapt--memory-declarations-from-measured-peaks) is that
 policy for memory — it suggests (or, if you ask, applies) a task's `mem_bytes` from its
 measured peaks. Set `measure.sample_ms` to sample a running
-job's memory as well. [`gptps_stats`](addons/gptps_stats.h) aggregates measurements per task,
+job's memory as well, and `measure.inproc_cpu` (ABI 2.12, off by default) to have
+in-process attempts report the CPU time of the thread that ran their body
+(`cpu.user_ms` / `cpu.sys_ms`, where the platform can split it). [`gptps_stats`](addons/gptps_stats.h) aggregates measurements per task,
 the dashboard shows the peak, and [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md) is the
 design record: the rules, the vocabulary, and what each platform measures and how.
 

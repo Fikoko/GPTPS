@@ -181,6 +181,19 @@ the release version and is documented in `include/gptps.h`.
   ctx. Plug-ins reach it through the new last host-table slot `progress`.
   **`tests/test_progress.c`** covers order, rate limit, a flood, per-attempt limits,
   no observers and THREADED delivery.
+- **In-process CPU time: `measure.inproc_cpu` (ABI 2.12).** Off by default. On, an
+  in-process attempt's `FINISHED` / `FAILED` carry `cpu.user_ms` and `cpu.sys_ms`: the
+  CPU time of the thread that ran the body, read just before and just after `run()`, so
+  the engine's own work is not charged to it - the same names and units process jobs
+  report, with the methods `rusage.thread` (Linux, FreeBSD), `mach.thread` (macOS) and
+  `win.thread_times` (Windows). A dead letter keeps them, as a process job's does
+  (bounded mode, which allocates nothing after open, excepted). Measured or absent: a
+  platform that cannot split a thread's time into user and system time reports none.
+  HAL ports add one OPTIONAL function, `gptps_hal_thread_cpu` (`return NULL;` is a
+  complete implementation, as `freestanding/hal_stub.c` has it); the HAL conformance
+  test checks it, or skips it for `NULL`. **`tests/test_inproc_cpu.c`** covers the
+  setting, off, on in MANUAL and THREADED mode, an idle body, a failure and its dead
+  letter.
 - **The add-ons ignore event kinds they keep nothing of.** `gptps_stats` drops any kind
   that is not part of an item's life (or SAMPLE) before its lock - an unknown kind for a
   handle it did not hold used to take a table entry as a live event - and the TUI does

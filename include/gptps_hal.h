@@ -127,6 +127,20 @@ uint64_t gptps_hal_thread_id(void);
 uint32_t gptps_hal_load_acquire_u32(const uint32_t *p);
 void     gptps_hal_store_release_u32(uint32_t *p, uint32_t v);
 
+/* --- the calling thread's CPU time - OPTIONAL (ABI 2.12) ------------------ *
+ * CPU time the CALLING thread has used since it started, in microseconds: *user_us
+ * in its own code, *sys_us in the kernel on its behalf. Returns how it was measured,
+ * as a string literal that names the method in docs/MEASUREMENTS.md' terms
+ * ("rusage.thread", "mach.thread", "win.thread_times"), or NULL - and leaves both
+ * untouched - when the platform cannot tell this thread's time apart, or cannot
+ * split it into user and system time: rule 2 there, measured or absent, so a total
+ * must not pose as user time. The core reads it around an in-process body, and only
+ * when the host asks (measure.inproc_cpu), to report cpu.user_ms / cpu.sys_ms for
+ * that attempt; a granularity coarser than a microsecond (Win32 counts in clock ticks)
+ * is fine. A port that predates it adds it: returning NULL is a complete
+ * implementation, and the in-process attempts on it then carry no CPU time. NULL for
+ * a NULL argument. */
+const char *gptps_hal_thread_cpu(uint64_t *user_us, uint64_t *sys_us);
 /* --- fork safety (POSIX; a no-op elsewhere) ------------------------------ *
  * A host that fork()s while worker threads are live gets a child where only the
  * calling thread exists but the engine mutex may still be LOCKED by a thread that

@@ -39,7 +39,9 @@
 #  include <sched.h>   /* sched_getaffinity / CPU_COUNT (container CPU bound) */
 #elif defined(__APPLE__)
 #  include <sys/sysctl.h>
+#  include <mach/mach.h>   /* thread_info: gptps_hal_thread_cpu */
 #endif
+#include <sys/resource.h>  /* getrusage(RUSAGE_THREAD): gptps_hal_thread_cpu */
 
 #if !defined(__GNUC__) && (__STDC_VERSION__ >= 201112L) && !defined(__STDC_NO_ATOMICS__)
 #  include <stdatomic.h>
@@ -547,6 +549,38 @@ uint64_t gptps_hal_thread_id(void)
     uint64_t id = 0;
     memcpy(&id, &self, (sizeof self < sizeof id) ? sizeof self : sizeof id);
     return id;
+}
+
+/* The calling thread's own CPU time, split as the contract asks. Linux and FreeBSD
+ * account it per thread in getrusage(RUSAGE_THREAD), a non-POSIX extension
+ * (_GNU_SOURCE above on Linux); macOS keeps it in the Mach thread's basic info.
+ * CLOCK_THREAD_CPUTIME_ID, the POSIX way, gives only the sum, and a sum reported as
+ * user time would be a value that is not what its name says - so elsewhere, none. */
+const char *gptps_hal_thread_cpu(uint64_t *user_us, uint64_t *sys_us)
+{
+#if defined(RUSAGE_THREAD)
+    struct rusage ru;
+    if (!user_us || !sys_us || getrusage(RUSAGE_THREAD, &ru) != 0) return NULL;
+    *user_us = (uint64_t)ru.ru_utime.tv_sec * 1000000u + (uint64_t)ru.ru_utime.tv_usec;
+    *sys_us  = (uint64_t)ru.ru_stime.tv_sec * 1000000u + (uint64_t)ru.ru_stime.tv_usec;
+    return "rusage.thread";
+#elif defined(__APPLE__)
+    thread_basic_info_data_t bi;
+    mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    mach_port_t self;
+    kern_return_t kr;
+    if (!user_us || !sys_us) return NULL;
+    self = mach_thread_self();        /* a send right of our own: given back below */
+    kr = thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&bi, &n);
+    mach_port_deallocate(mach_task_self(), self);
+    if (kr != KERN_SUCCESS) return NULL;
+    *user_us = (uint64_t)bi.user_time.seconds * 1000000u + (uint64_t)bi.user_time.microseconds;
+    *sys_us  = (uint64_t)bi.system_time.seconds * 1000000u + (uint64_t)bi.system_time.microseconds;
+    return "mach.thread";
+#else
+    (void)user_us; (void)sys_us;
+    return NULL;
+#endif
 }
 
 /* --- fork safety ---------------------------------------------------------

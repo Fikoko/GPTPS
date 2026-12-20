@@ -180,6 +180,7 @@ Counters. They read through the settings API; `gptps_settings_save` never writes
 | Key | Type | Default | Applies | What it does |
 |---|---|---|---|---|
 | `sample_ms` | whole number, 0 to 3600000 | `0` | at once | how often a running process job reports its current memory, as a GPTPS_EV_SAMPLE event, in ms (under 10 counts as 10; applies to jobs started after a change; docs/MEASUREMENTS.md). 0 = never: no SAMPLE events |
+| `inproc_cpu` | true or false | `false` | at once | report each in-process attempt's CPU time - cpu.user_ms and cpu.sys_ms of the thread that ran its body - on its FINISHED or FAILED (costs two system calls an attempt; applies to attempts that start after a change; docs/MEASUREMENTS.md) |
 
 ## Add-ons
 

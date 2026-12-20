@@ -122,7 +122,9 @@ extern "C" {
  * (GPTPS_WAKE_NONE), and the thread hooks worker_start / worker_stop / worker_user
  * appended to gptps_config (GPTPS_WORKER_DISPATCHER), and gptps_progress with the
  * GPTPS_EV_PROGRESS kind (progress.done / progress.total) and `progress` appended to
- * the host table. Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
+ * the host table; and the measure.inproc_cpu setting, with which an in-process
+ * attempt's FINISHED / FAILED carry cpu.user_ms / cpu.sys_ms from the new OPTIONAL HAL
+ * function gptps_hal_thread_cpu. Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
 #define GPTPS_ABI_VERSION_MAJOR 2u
 #define GPTPS_ABI_VERSION_MINOR 12u
 #define GPTPS_ABI_MAGIC         0x47505450u /* "GPTP" */
@@ -1631,8 +1633,11 @@ typedef enum {
  * MEASUREMENTS (ABI 2.5): what an attempt actually used. docs/MEASUREMENTS.md is
  * the design record; in short:
  *   - Reported on FINISHED / FAILED of an attempt that ran as a separate process
- *     (GPTPS_EXEC_PROGRAM, GPTPS_EXEC_OOP), and on SAMPLE events. Never for an
- *     in-process task, which shares the host's memory and threads. (A PROGRESS event
+ *     (GPTPS_EXEC_PROGRAM, GPTPS_EXEC_OOP), and on SAMPLE events. An in-process
+ *     task shares the host's memory, so its memory and I/O are never measured; its
+ *     body's thread CPU time (cpu.user_ms / cpu.sys_ms, methods "rusage.thread",
+ *     "mach.thread", "win.thread_times") only when the host sets measure.inproc_cpu
+ *     (ABI 2.12), and only where the HAL can tell. (A PROGRESS event
  *     uses the same array for what a body REPORTED - progress.done / .total, method
  *     "task.reported" - which is the body's word, not a measurement.)
  *   - Report, never act: no measurement changes admission, a declaration or a retry.
@@ -1734,7 +1739,7 @@ typedef struct {
      * of a 2.4 event on every ABI and a struct_size check can tell the two apart. */
     uint32_t         reserved;
     /* ABI 2.5: what the attempt used (see MEASUREMENTS above), on FINISHED / FAILED of
-     * a process job and on SAMPLE; NULL / 0 everywhere else, and when nothing could be
+     * a process job (and of an in-process one, with measure.inproc_cpu) and on SAMPLE; NULL / 0 everywhere else, and when nothing could be
      * measured. At most one entry per name. Valid only for the duration of the
      * callback - copy what you keep. Read them only if struct_size covers them, or
      * use gptps_event_measure(), which checks. */

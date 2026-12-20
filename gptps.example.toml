@@ -66,8 +66,12 @@ reserve_after_skips = 8
 # process (GPTPS_EXEC_PROGRAM or GPTPS_EXEC_OOP) reports what it used - peak memory,
 # CPU time, I/O - on its FINISHED or FAILED event, always. sample_ms adds GPTPS_EV_SAMPLE
 # events with a running job's current memory, every so many ms. 0 => no samples.
+# inproc_cpu = true adds the CPU time (cpu.user_ms / cpu.sys_ms) of each in-process
+# body's thread to its FINISHED or FAILED; off by default, as it costs two system calls
+# an attempt.
 [measure]
 sample_ms = 0
+inproc_cpu = false
 
 # Named resources: anything a task holds while it runs, other than memory - GPUs,
 # licences, database connections. Each key defines one, with the budget admission

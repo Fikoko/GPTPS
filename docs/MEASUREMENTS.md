@@ -36,15 +36,18 @@ now and every one added later, by the core, an add-on or a plug-in.
    in KiB, macOS's in bytes, Windows' CPU times in 100 ns).
 5. **Nothing allocated to report.** Measurements are built on the stack of the thread
    that runs the job and handed to observers for the duration of the callback. They
-   exist only for jobs that start a process, which bounded mode does not run, so bounded
-   and embedded builds pay nothing.
+   exist only for jobs that start a process, which bounded mode does not run, and for
+   in-process attempts when the host asked for their CPU time (`measure.inproc_cpu`),
+   so bounded and embedded builds pay nothing unless they ask.
 6. **An open vocabulary.** Measurements are named like settings keys: dotted, lower
    case. The core owns the unprefixed families (`mem.`, `cpu.`, `io.`); an add-on or
    plug-in names its own under its namespace (`gpu_quota.mem_peak`). Anything that does
    not know a name passes it through untouched and otherwise ignores it.
 7. **What costs is opt-in.** Measuring at exit costs a system call GPTPS makes anyway, so
    it is always on. Sampling a running job costs a read every interval, so it is off
-   until the host sets `measure.sample_ms`.
+   until the host sets `measure.sample_ms`. Timing an in-process body costs two system
+   calls an attempt that GPTPS would not otherwise make, so it is off until the host
+   sets `measure.inproc_cpu`.
 
 ## The shape
 
@@ -86,8 +89,11 @@ size_t               n_measures;
   `task.reported`. They are the body's word, not a measurement GPTPS took, which is
   what that method says; they ride the same array so an observer reads them the same
   way (see [Progress](#progress)).
-- Nowhere else. In-process tasks share the host's memory and threads, so they are never
-  measured (rule 2). `DEAD_LETTERED`, `DROPPED` and `RETRIED` report on the item, not
+- On `FINISHED` and `FAILED` of an in-process attempt, only when the host set
+  `measure.inproc_cpu` (ABI 2.12): `cpu.user_ms` and `cpu.sys_ms` of the thread that
+  ran the body, across the body alone (see [In-process CPU time](#in-process-cpu-time)).
+- Nowhere else. In-process tasks share the host's memory, so their memory and I/O are
+  never measured (rule 2): no number GPTPS could read would be the task's own. `DEAD_LETTERED`, `DROPPED` and `RETRIED` report on the item, not
   an attempt, and carry none; the measurements of an item's last attempt are on its
   last `FAILED`.
 
@@ -156,6 +162,9 @@ some method could measure it.
 | `process.committed` | Windows, without a job object | the program's own process | `mem.peak` (`PeakPagefileUsage`), `mem.current` (`PrivateUsage`): committed |
 | `process` | Windows, without a job object | the program's own process | `cpu.*` (`GetProcessTimes`) |
 | `process.all` | Windows, without a job object | the program's own process | `io.*` (`GetProcessIoCounters`) |
+| `rusage.thread` | Linux, FreeBSD | the thread that ran an in-process body, across the body | `cpu.*` (`getrusage(RUSAGE_THREAD)`), with `measure.inproc_cpu` |
+| `mach.thread` | macOS | as above | `cpu.*` (`thread_info(THREAD_BASIC_INFO)`), with `measure.inproc_cpu` |
+| `win.thread_times` | Windows | as above | `cpu.*` (`GetThreadTimes`, which advances by clock ticks), with `measure.inproc_cpu` |
 
 Where the cgroup files are missing - an older kernel without `memory.peak`, a parent
 without the io controller delegated - the executor falls back to the next method in the
@@ -230,6 +239,34 @@ its `FINISHED` or `FAILED`, so they arrive in order with them; an observer that 
 delays the job's executor, as with every other event. Observers that do not know
 `GPTPS_EV_SAMPLE` must ignore it: an engine never emits it unless the host turned
 sampling on.
+
+## In-process CPU time
+
+Set `measure.inproc_cpu` (config file `[measure] inproc_cpu = true`, or
+`gptps_settings_set`) to have each in-process attempt's `FINISHED` or `FAILED` carry
+`cpu.user_ms` and `cpu.sys_ms`: the CPU time of the thread that ran the body, read
+through the HAL's `gptps_hal_thread_cpu` just before `run()` and just after it, so the
+engine's own work for the attempt is not charged to the body. Off by default (rule 7).
+The values are milliseconds, truncated, so a body shorter than a millisecond reads 0 -
+a real value, not "unknown".
+
+What it is and is not:
+
+- **The body's thread, not the body's work.** A body that hands work to other threads
+  is charged only for its own; one that blocks is charged nothing for the wait. That is
+  what the method names say: `thread`, never `process`.
+- **Measured, or absent.** A platform must be able to tell this thread's time apart and
+  split it into user and system time. Where it cannot - a POSIX system without
+  `RUSAGE_THREAD` or Mach, whose `CLOCK_THREAD_CPUTIME_ID` gives only a total, or a
+  freestanding port whose HAL returns `NULL` - the attempt carries no CPU time, and a
+  total never poses as user time.
+- **Granularity is the platform's.** Windows advances thread times by clock ticks (about
+  15.6 ms), so short bodies read 0 there and long ones read in steps of a tick.
+- **A dead letter keeps them**, as a process job's: the last failed attempt's values
+  are copied onto it - except in bounded mode, which allocates nothing after open, so
+  its dead letters carry none (the `FAILED` event still does).
+- **OOP and PROGRAM jobs are unaffected**: their `cpu.*` come from the process, always,
+  as the table above says.
 
 ## Progress
 
