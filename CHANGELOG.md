@@ -472,8 +472,9 @@ the release version and is documented in `include/gptps.h`.
   rungs at 2.1, 2.8, 2.10 and 2.12.
 - **`GPTPS_PENDING_CAP` can be set at build time** (`-DGPTPS_PENDING_CAP=n`, n >= 1; the
   default stays 256). It sizes the event buffer `gptps_step` and the dispatcher keep on
-  their stack, about 51 KB by default, which on a small target is the host's own stack. A
-  lower cap changes no outcome and no order - a full buffer makes the pass run again -
+  their stack, about 54 KiB by default (216 bytes an entry on a 64-bit target), which
+  on a small target is the host's own stack. A lower cap changes no outcome and no
+  order - a full buffer makes the pass run again -
   but also lowers how many completions one pass accounts and how many items one shutdown
   pass ends (docs/HAL.md, Porting). `freestanding/build.sh` now builds with a cap of 8,
   and `reconcile_cap1` / `step_cap1` (POSIX) run those tests against a core built with a

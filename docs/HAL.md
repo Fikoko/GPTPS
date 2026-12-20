@@ -258,9 +258,9 @@ intake an interrupt handler pushes into, is plain C99 and needs nothing but this
 `freestanding/build.sh` builds it into the demo that way.
 
 **Stack.** `gptps_step` (and the dispatcher thread) buffers a pass's events in a local
-array of `GPTPS_PENDING_CAP` entries, 256 by default and about 200 bytes each on a
-64-bit target: some 51 KB of the stack of the thread that calls `gptps_step`. A port
-with a small stack lowers it with `-DGPTPS_PENDING_CAP=16` (about 3 KB; any value from
+array of `GPTPS_PENDING_CAP` entries, 256 by default and 216 bytes each on a
+64-bit target: some 54 KiB of the stack of the thread that calls `gptps_step`. A port
+with a small stack lowers it with `-DGPTPS_PENDING_CAP=16` (about 3.5 KB; any value from
 1 up keeps every guarantee, because a full buffer only makes the pass run again). The
 cap also bounds how many completions one pass accounts and how many items one pass of
 a shutdown ends, so a lower one spreads a burst over more passes, and more lock round

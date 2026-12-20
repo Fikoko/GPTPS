@@ -2324,8 +2324,8 @@ static void *worker_main(void *arg)
  * bounded only by intake depth, which is unbounded by default.
  *
  * Overridable at build time (-DGPTPS_PENDING_CAP=n), because the buffer is a local
- * array: n * sizeof(gptps_pending_ev), about 200 bytes an entry on LP64, so the
- * default puts some 51 KB on the dispatcher's stack and - what matters on a small
+ * array: n * sizeof(gptps_pending_ev), 216 bytes an entry on LP64, so the
+ * default puts some 54 KiB on the dispatcher's stack and - what matters on a small
  * target - on the stack of whatever thread calls gptps_step. Any n >= 1 keeps every
  * guarantee, since a full buffer only sets `more` and the pass runs again; a smaller
  * n costs one lock round trip (and one re-run of the pass) per n events. The cap is
