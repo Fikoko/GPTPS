@@ -1123,6 +1123,14 @@ add_test(NAME fuzz_corpus_cron COMMAND fuzz_replay_cron ${CMAKE_CURRENT_SOURCE_D
 set_tests_properties(fuzz_corpus_cron PROPERTIES TIMEOUT 120)
 endif()
 
+if(TARGET gptps_dedup)
+add_executable(test_dedup tests/test_dedup.c)       # coalescing submit by key; recent window
+target_include_directories(test_dedup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_dedup PRIVATE gptps_dedup)
+add_test(NAME dedup COMMAND test_dedup)
+set_tests_properties(dedup PROPERTIES TIMEOUT 60)
+endif()
+
 if(TARGET gptps_wasm_exec)
 add_executable(test_wasm tests/test_wasm.c)            # module-as-task; OOP case POSIX-only
 target_include_directories(test_wasm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)

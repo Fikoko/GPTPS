@@ -13,7 +13,7 @@
 # two engines in one process. The dlopen tier is the supported way to get a binary
 # boundary, and it works precisely BECAUSE a plug-in links no core symbols at all.
 
-set(GPTPS_ADDON_ALL adapt await balance durable_queue gpu_quota keyed orch pool ratelimit remote retry sched stats statslog timer tui wasm_exec xport)
+set(GPTPS_ADDON_ALL adapt await balance dedup durable_queue gpu_quota keyed orch pool ratelimit remote retry sched stats statslog timer tui wasm_exec xport)
 
 # GPTPS_ADDONS is the human knob; the per-add-on GPTPS_ADDON_<NAME> booleans are what
 # a distro packager scripts against. The list only sets their DEFAULTS.
@@ -116,6 +116,7 @@ endfunction()
 
 gptps_addon(adapt         SOURCE gptps_adapt.c         HEADER gptps_adapt.h         DESC "memory declarations from measured peaks")
 gptps_addon(await         SOURCE gptps_await.c         HEADER gptps_await.h         DESC "blocking wait(handle) on the observer seam")
+gptps_addon(dedup         SOURCE gptps_dedup.c         HEADER gptps_dedup.h         DESC "coalescing submit: one item per key, plus a recent window")
 gptps_addon(durable_queue SOURCE gptps_durable_queue.c HEADER gptps_durable_queue.h DESC "crash-durable submission journal")
 gptps_addon(gpu_quota     SOURCE gptps_gpu_quota.c     HEADER gptps_gpu_quota.h     DESC "named-resource admission quota")
 gptps_addon(keyed         SOURCE gptps_keyed.c         HEADER gptps_keyed.h         DESC "per-key concurrency limits and per-key ordered strands")

@@ -1083,6 +1083,7 @@ gptps/
 │   ├── gptps_retry.c    retry rules by exit code / status / attempt: never, or after a (growing, jittered) wait
 │   ├── gptps_keyed.c    per-key concurrency limits and per-key ordered strands
 │   ├── gptps_await.c    blocking wait(handle);  gptps_orch.c  run-after / fan-in dependencies
+│   ├── gptps_dedup.c    one item per key: coalescing submit (string or tag key) + a recent window
 │   ├── gptps_durable_queue.c  crash-durable journal;  gptps_gpu_quota.c  named-resource quota
 │   ├── gptps_wasm_exec.c  module-as-task;  gptps_tui.c  live terminal dashboard
 │   ├── gptps_remote.c   cross-host wire CODEC (built + tested; deliberately not distributed)

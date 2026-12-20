@@ -44,6 +44,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ADDONS="adapt|gptps_adapt.c|gptps_adapt.h|memory declarations from measured peaks
 await|gptps_await.c|gptps_await.h|blocking wait(handle) on the observer seam
 balance|gptps_balance.c|gptps_balance.h|late-binding load balancer above pool (needs pool)
+dedup|gptps_dedup.c|gptps_dedup.h|coalescing submit: one item per key, plus a recent window
 durable_queue|gptps_durable_queue.c|gptps_durable_queue.h|crash-durable submission journal
 gpu_quota|gptps_gpu_quota.c|gptps_gpu_quota.h|named-resource admission quota
 keyed|gptps_keyed.c|gptps_keyed.h|per-key concurrency limits and per-key ordered strands
