@@ -11,10 +11,11 @@ every row against GPTPS:
 - **embedded and RTOS work queues**: Zephyr, FreeRTOS, OSEK/AUTOSAR;
 - **cross-cutting concerns** that all of them share.
 
-After merging duplicates, the families contain about 75 distinct capabilities. Each row
-below says where GPTPS provides one, or why it does not.
+After merging duplicates, the tables below hold 113 rows, one capability each. Each row
+says where GPTPS provides it, or why it does not.
 
-Status takes one of four values:
+Status takes one of these values, and a row that needs two of them names both (`add-on
+sched + core`, `add-on orch + recipe`):
 
 - **core**: in the library (`include/gptps.h`); the ABI version is given where it
   matters.
@@ -24,6 +25,11 @@ Status takes one of four values:
   one.
 - **non-goal**: deliberately not built. [Non-goals](#deliberate-non-goals) gives the
   reason and links to the Readme's table.
+- **core seam**: the core provides the hook and the host plugs in the mechanism (for
+  example `child_setup` for sandboxing).
+- **partial**: some of it is there; the How column says which part is missing.
+- **not done**: in scope but not built yet. [Not done](#not-done-and-why) says why and
+  what it would take.
 
 Each row was checked against the current headers and code. Several rows moved in the
 ABI 2.12 batch. Where a capability used to be a recipe and is now an API, the row names
