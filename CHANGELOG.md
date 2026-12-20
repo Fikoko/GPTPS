@@ -145,6 +145,19 @@ the release version and is documented in `include/gptps.h`.
   host's own SIGINT handler and Ctrl-Z under job control, the repaint at `fg`, and RECENT
   growing on a tall terminal.
 
+- **`gptps_next_wake_ms(e, &ms)` (ABI 2.12): when a MANUAL host's next step has work.**
+  A tickless host - an RTOS that sleeps on a programmed timer, an event loop - no longer
+  has to poll `gptps_step`: after a step it asks how long it may sleep. `0` is step now
+  (something was submitted, completed, cancelled, resumed or re-budgeted, or admitted
+  work waits to run); `n` is the earliest start time, retry backoff, DEFER, snooze,
+  service restart or pending attempt's deadline; `GPTPS_WAKE_NONE` is nothing scheduled.
+  It is the value the dispatcher already sleeps on, kept by the pass, plus a mark set by
+  everything that would wake the dispatcher - so intake held back by a budget a pending
+  attempt holds is not reported as due. Not in the host table (stepping is the host's).
+  `freestanding/demo_freestanding.c` now runs a tickless loop with no OS, and
+  **`tests/test_next_wake.c`** covers idle, start times, snoozes, pending deadlines and
+  budget-blocked intake.
+
 ### Changed
 
 - **perf(engine): the delayed queue is kept in due order.** Retries in backoff, REQUEUE

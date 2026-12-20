@@ -471,6 +471,14 @@ struct gptps {
      * a GPTPS_EV_SAMPLE; 0 = never. Read by the executing thread with no lock held,
      * so it is accessed through the HAL's acquire/release pair. */
     uint32_t       sample_ms;
+    /* gptps_next_wake_ms (ABI 2.12). next_wake is what the last pass computed: the
+     * earliest delayed due time, running or pending deadline, or shutdown grace end, on
+     * the monotonic clock; 0 = nothing timed. wake_poked is set by every disp_wake -
+     * each thing that would wake a sleeping dispatcher - and cleared as a pass starts,
+     * so "a pass has run since the last poke" tells a MANUAL host whether stepping now
+     * could do anything that waiting would not. Both under e->m. */
+    uint64_t       next_wake;
+    int            wake_poked;
     bool           workers_exit;
     bool           manual;         /* MANUAL mode: no threads; driven by gptps_step() */
 
@@ -1123,6 +1131,17 @@ static void pend_to_done(gptps *e, gptps_item *it)
 }
 
 static const char *item_name(const gptps_item *it);
+/* Wake the dispatcher: something changed that a pass should look at. Every such wake
+ * goes through here, so it also marks the engine poked for gptps_next_wake_ms - in
+ * MANUAL mode, where no dispatcher sleeps on cv_disp, that mark is the whole point:
+ * it is how a tickless host learns a submit, a completion, a cancel or a setting
+ * wants a step before any timer does. e->m held. */
+static void disp_wake(gptps *e)
+{
+    e->wake_poked = 1;
+    gptps_cond_signal(e->cv_disp);
+}
+
 static void emit_now(gptps *e, gptps_event_cb cb, void *ud, const gptps_pending_ev *p);
 static gptps_cb_thread *cb_enter_locked(gptps *e);
 static void cb_leave(gptps_cb_thread *t);
@@ -1159,7 +1178,7 @@ static void pend_close(gptps *e, gptps_item *it, const gptps_pending_ev *p)
     fifo_remove(&e->running_items, it);
     fifo_push(&e->done, it);
     e->completing -= 1;
-    gptps_cond_signal(e->cv_disp);
+    disp_wake(e);
     gptps_cond_broadcast(e->cv_drain);     /* a removal, or a MANUAL shutdown, may wait on it */
 }
 
@@ -1831,7 +1850,7 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
                  * detach - so admission can use the slot at once. */
                 it->slot_freed = 1;
                 e->running -= 1;
-                gptps_cond_signal(e->cv_disp);
+                disp_wake(e);
                 gptps_mutex_unlock(e->m);
                 return GPTPS_PENDING;          /* no event: the attempt is still open */
             } else {
@@ -2135,19 +2154,19 @@ static void *worker_main(void *arg)
              * spin forever and hang the drain). */
             it->outcome = GPTPS_E_CANCELLED;
             fifo_push(&e->done, it);
-            gptps_cond_signal(e->cv_disp);
+            disp_wake(e);
             continue;                       /* lock still held; loop top re-checks ready */
         }
         if (it->preempt) {
             /* preempted before it started (gptps_cancel_ex): back to the queue
              * through the done-drain, which gives back what admission reserved */
             item_give_back(e, it);
-            gptps_cond_signal(e->cv_disp);
+            disp_wake(e);
             continue;
         }
         cb = e->ev_cb; ud = e->ev_ud;      /* snapshot callback under the lock */
         item_start(e, it);
-        gptps_cond_signal(e->cv_disp);     /* let dispatcher track the new deadline */
+        disp_wake(e);     /* let dispatcher track the new deadline */
         gptps_mutex_unlock(e->m);
 
         eff = execute(e, it, cb, ud, w->idx);
@@ -2157,7 +2176,7 @@ static void *worker_main(void *arg)
         fifo_remove(&e->running_items, it);
         it->outcome = eff;
         fifo_push(&e->done, it);
-        gptps_cond_signal(e->cv_disp);
+        disp_wake(e);
     }
     gptps_mutex_unlock(e->m);
     return NULL;
@@ -2447,6 +2466,8 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
     uint64_t held_mem = 0;  /* ... and their memory (a saturating sum) from any work */
     int64_t held_score = 0; /* ... the highest of them outranks (its sched_score) */
     int past_grace = 0;     /* shutting down and the grace is over: admit nothing (3b) */
+
+    e->wake_poked = 0;      /* this pass looks at whatever a poke announced */
 
         /* 1) drain completed: release budget, then retry / terminal decision.
          * Bounded by the event buffer: an item left in `done` is picked up by the
@@ -3031,6 +3052,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
 
     *out_npend = npend;
     *out_next_wake = next_wake;
+    e->next_wake = next_wake;           /* gptps_next_wake_ms */
     if (out_more) *out_more = more;
 }
 
@@ -3155,7 +3177,7 @@ static gptps_status sc_wr_maxmem(void *t, const char *v)
         if (gptps_config_resolve(NULL, &l) != GPTPS_OK) return GPTPS_E_CONFIG;
         mem = l.max_memory_bytes;
     }
-    gptps_mutex_lock(e->m); e->limits.max_memory_bytes = mem; gptps_cond_signal(e->cv_disp); gptps_mutex_unlock(e->m);
+    gptps_mutex_lock(e->m); e->limits.max_memory_bytes = mem; disp_wake(e); gptps_mutex_unlock(e->m);
     return GPTPS_OK;
 }
 /* Restart-only, and only that: the write is kept for reads and gptps_settings_save
@@ -3167,7 +3189,7 @@ static gptps_status sc_wr_maxmem(void *t, const char *v)
 static size_t       sc_rd_conc(void *t, char *b, size_t c) { gptps *e = (gptps *)t; size_t n; gptps_mutex_lock(e->m); n = rd_u32(b, c, e->conc_next); gptps_mutex_unlock(e->m); return n; }
 static gptps_status sc_wr_conc(void *t, const char *v) { gptps *e = (gptps *)t; gptps_mutex_lock(e->m); e->conc_next = (uint32_t)strtoul(v, NULL, 10); gptps_mutex_unlock(e->m); return GPTPS_OK; }
 static size_t       sc_rd_intake(void *t, char *b, size_t c) { gptps *e = (gptps *)t; size_t n; gptps_mutex_lock(e->m); n = rd_u32(b, c, e->limits.max_intake_depth); gptps_mutex_unlock(e->m); return n; }
-static gptps_status sc_wr_intake(void *t, const char *v) { gptps *e = (gptps *)t; gptps_mutex_lock(e->m); e->limits.max_intake_depth = (uint32_t)strtoul(v, NULL, 10); gptps_cond_signal(e->cv_disp); gptps_mutex_unlock(e->m); return GPTPS_OK; }
+static gptps_status sc_wr_intake(void *t, const char *v) { gptps *e = (gptps *)t; gptps_mutex_lock(e->m); e->limits.max_intake_depth = (uint32_t)strtoul(v, NULL, 10); disp_wake(e); gptps_mutex_unlock(e->m); return GPTPS_OK; }
 static size_t       sc_rd_grace(void *t, char *b, size_t c) { gptps *e = (gptps *)t; size_t n; gptps_mutex_lock(e->m); n = rd_u32(b, c, e->shutdown_grace_ms); gptps_mutex_unlock(e->m); return n; }
 static gptps_status sc_wr_grace(void *t, const char *v) { gptps *e = (gptps *)t; gptps_mutex_lock(e->m); e->shutdown_grace_ms = (uint32_t)strtoul(v, NULL, 10); gptps_mutex_unlock(e->m); return GPTPS_OK; }
 static size_t       sc_rd_sample(void *t, char *b, size_t c) { gptps *e = (gptps *)t; return rd_u32(b, c, gptps_hal_load_acquire_u32(&e->sample_ms)); }
@@ -3194,14 +3216,14 @@ static gptps_status sb_wr_result(void *t, const char *v)       { gptps *e = (gpt
 static size_t rs_rd_budget(void *t, char *b, size_t c)
 { gptps_res_cell *x = (gptps_res_cell *)t; size_t n; gptps_mutex_lock(x->e->m); n = rd_u64(b, c, x->e->resources[x->ri].budget); gptps_mutex_unlock(x->e->m); return n; }
 static gptps_status rs_wr_budget(void *t, const char *v)
-{ gptps_res_cell *x = (gptps_res_cell *)t; gptps_mutex_lock(x->e->m); x->e->resources[x->ri].budget = (uint64_t)strtoull(v, NULL, 10); gptps_cond_signal(x->e->cv_disp); gptps_mutex_unlock(x->e->m); return GPTPS_OK; }
+{ gptps_res_cell *x = (gptps_res_cell *)t; gptps_mutex_lock(x->e->m); x->e->resources[x->ri].budget = (uint64_t)strtoull(v, NULL, 10); disp_wake(x->e); gptps_mutex_unlock(x->e->m); return GPTPS_OK; }
 static size_t rs_rd_cost(void *t, char *b, size_t c)
 { gptps_res_cell *x = (gptps_res_cell *)t; size_t n; gptps_mutex_lock(x->e->m); n = rd_u64(b, c, x->r->res_cost ? x->r->res_cost[x->ri] : 0); gptps_mutex_unlock(x->e->m); return n; }
 static gptps_status rs_wr_cost(void *t, const char *v)
-{ gptps_res_cell *x = (gptps_res_cell *)t; gptps_mutex_lock(x->e->m); if (x->r->res_cost) x->r->res_cost[x->ri] = (uint64_t)strtoull(v, NULL, 10); gptps_cond_signal(x->e->cv_disp); gptps_mutex_unlock(x->e->m); return GPTPS_OK; }
+{ gptps_res_cell *x = (gptps_res_cell *)t; gptps_mutex_lock(x->e->m); if (x->r->res_cost) x->r->res_cost[x->ri] = (uint64_t)strtoull(v, NULL, 10); disp_wake(x->e); gptps_mutex_unlock(x->e->m); return GPTPS_OK; }
 
 static size_t       sc_rd_resv(void *t, char *b, size_t c) { gptps *e = (gptps *)t; size_t n; gptps_mutex_lock(e->m); n = rd_u32(b, c, e->reserve_after_skips); gptps_mutex_unlock(e->m); return n; }
-static gptps_status sc_wr_resv(void *t, const char *v) { gptps *e = (gptps *)t; gptps_mutex_lock(e->m); e->reserve_after_skips = (uint32_t)strtoul(v, NULL, 10); gptps_cond_signal(e->cv_disp); gptps_mutex_unlock(e->m); return GPTPS_OK; }
+static gptps_status sc_wr_resv(void *t, const char *v) { gptps *e = (gptps *)t; gptps_mutex_lock(e->m); e->reserve_after_skips = (uint32_t)strtoul(v, NULL, 10); disp_wake(e); gptps_mutex_unlock(e->m); return GPTPS_OK; }
 
 /* per-task settings: target = gptps_reg* (locks reg->engine->m) */
 static const char *const ONFAIL_CHOICES[] = { "dead_letter", "requeue", "drop", 0 };
@@ -3847,7 +3869,7 @@ static gptps_status open_engine(const gptps_config *cfg, gptps **out_engine)
 fail_threads:
     gptps_mutex_lock(e->m);
     e->stopping = true;
-    gptps_cond_signal(e->cv_disp);
+    disp_wake(e);
     gptps_mutex_unlock(e->m);
     gptps_thread_join(e->dispatcher);
     for (i = 0; i < e->nworkers; ++i) if (e->workers[i]) gptps_thread_join(e->workers[i]);
@@ -5214,7 +5236,7 @@ static int res_rebudget(gptps *e, const char *name, uint64_t budget)
             e->resources[i].budget = budget;
             /* Wake the dispatcher: a raise may admit waiting work now, and a shrink
              * may strand queued items that the admission scan must dead-letter. */
-            gptps_cond_signal(e->cv_disp);
+            disp_wake(e);
             return 1;
         }
     return 0;
@@ -5367,7 +5389,7 @@ gptps_status gptps_set_task_resource_cost(gptps *e, const char *task_name,
     for (i = 0; i < e->nres; ++i)
         if (strcmp(e->resources[i].name, resource) == 0) {
             if (r->res_cost) r->res_cost[i] = amount;
-            gptps_cond_signal(e->cv_disp);   /* queued items of the type are judged by it now */
+            disp_wake(e);   /* queued items of the type are judged by it now */
             gptps_mutex_unlock(e->m);
             return GPTPS_OK;
         }
@@ -5804,7 +5826,7 @@ gptps_status gptps_set_task_dispatch_paused(gptps *e, const char *task_name, int
     /* Wake the dispatcher either way: a resume has work to admit at once (no latency
      * beyond one pass), and a pause may have taken the item a reservation was held
      * for, which frees the work behind it. */
-    gptps_cond_signal(e->cv_disp);
+    disp_wake(e);
     gptps_mutex_unlock(e->m);
     return GPTPS_OK;
 }
@@ -5977,7 +5999,7 @@ static gptps_status unregister_task(gptps *e, const char *task_name, unsigned fl
              * removal lifts the dispatch pause, or this call would not return. */
             dispatch_resume(e, r);
         }
-        gptps_cond_signal(e->cv_disp);        /* wake the dispatcher to drive the drain */
+        disp_wake(e);        /* wake the dispatcher to drive the drain */
     }
 
     /* Tear the per-task settings down NOW, not after the drain.
@@ -6717,7 +6739,7 @@ static void addon_unwind(gptps *e, const void *tag)
         memcpy(e->sched_owner, e->sched_undo_owner, sizeof e->sched_owner);
         e->sched_tag = NULL;
         intake_rekey(e);
-        gptps_cond_signal(e->cv_disp);   /* re-evaluate ordering on the next pass */
+        disp_wake(e);   /* re-evaluate ordering on the next pass */
     }
     gptps_mutex_unlock(e->m);
 
@@ -7349,7 +7371,7 @@ static gptps_status submit_internal(gptps *e, const char *task_name,
     }
     hidx_put(e, it);
     if (out_handle) *out_handle = it->handle;
-    gptps_cond_signal(e->cv_disp);
+    disp_wake(e);
     {
         /* Emit QUEUED with the lock RELEASED (every other emit site is already
          * off-lock). Holding e->m across an observer let a slow sink stall all
@@ -7475,7 +7497,7 @@ gptps_status gptps_cancel(gptps *e, gptps_handle h)
      * idle engine. Waking cv_disp matters too: the cancelled item may be
      * the reserved `top` that was holding back skip-to-fit backfill. */
     gptps_cond_broadcast(e->cv_drain);
-    gptps_cond_signal(e->cv_disp);
+    disp_wake(e);
     in = cb_enter_locked(e);
     gptps_mutex_unlock(e->m);
     emit_now(e, cb, ud, &p);        /* lock released: observers may re-enter */
@@ -7644,7 +7666,7 @@ gptps_status gptps_cancel_task_items(gptps *e, const char *task_name, unsigned f
         gptps_cond_broadcast(e->cv_work);   /* a worker discards what is in `ready` */
     }
     gptps_cond_broadcast(e->cv_drain);      /* see gptps_cancel: a drain may be waiting on these */
-    gptps_cond_signal(e->cv_disp);
+    disp_wake(e);
     cb = e->ev_cb; ud = e->ev_ud;
     in = cb_enter_locked(e);
     gptps_mutex_unlock(e->m);
@@ -7771,7 +7793,7 @@ gptps_status gptps_set_scheduler_ex(gptps *e, gptps_sched_fn fn, void *user_data
     } else {
         e->sched_owner[0] = '\0';
     }
-    gptps_cond_signal(e->cv_disp);   /* re-evaluate ordering on the next pass */
+    disp_wake(e);   /* re-evaluate ordering on the next pass */
     gptps_mutex_unlock(e->m);
     return GPTPS_OK;
 }
@@ -8056,6 +8078,36 @@ run_ready:
     return GPTPS_OK;
 }
 
+/* What the last pass worked out, plus whether anything poked the engine since: the
+ * same two things a sleeping dispatcher waits on (dispatcher_main), handed to a host
+ * that sleeps for it. Work already admitted or finished and not yet accounted (in
+ * `ready` or `done`: a step that ran something leaves the rest admitted, and the
+ * drain idiom steps again) is due now. Everything else that can make a step useful
+ * either pokes (a submit, a completion, a cancel, a resume, a budget raised) or is a
+ * time the pass already folded into next_wake - which is why a host that follows
+ * this never misses work and never steps for nothing, and why it must not be
+ * "whatever is queued": intake held back by a budget a pending attempt holds would
+ * then read as due now, and a tickless host would spin until the completion came. */
+gptps_status gptps_next_wake_ms(gptps *e, uint64_t *out_ms)
+{
+    uint64_t at, now;
+    if (out_ms) *out_ms = GPTPS_WAKE_NONE;
+    if (!e || !out_ms) return GPTPS_E_INVAL;
+    GPTPS_REFUSE_AFTER_FORK(e, GPTPS_E_SHUTDOWN);
+    gptps_mutex_lock(e->m);
+    if (e->wake_poked || e->ready.head || e->done.head) {
+        *out_ms = 0;
+    } else if (e->next_wake) {
+        at = e->next_wake;
+        now = gptps_hal_monotonic_ms();
+        /* GPTPS_WAKE_NONE is UINT64_MAX; a real wait never reaches it (that would be a
+         * due time 584 million years out), but a saturated one must not read as none. */
+        *out_ms = (at <= now) ? 0 : (at - now == GPTPS_WAKE_NONE ? GPTPS_WAKE_NONE - 1 : at - now);
+    }
+    gptps_mutex_unlock(e->m);
+    return GPTPS_OK;
+}
+
 /* Stop every SERVICE instance so the dispatcher can reach its drain condition.
  * A service run() loops until the cancel flag is raised, and its REQUEUE policy
  * would otherwise restart it forever - so without this, a running service would
@@ -8158,7 +8210,7 @@ gptps_status gptps_shutdown_ex(gptps *e, const gptps_shutdown_options *opt)
     dropped.head = dropped.tail = NULL; dropped.count = 0; dropped.id = GPTPS_Q_NONE;
     stop_services(e, &dropped);         /* cooperatively stop long-running service instances */
     cb = e->ev_cb; ud = e->ev_ud;       /* snapshot under the lock */
-    gptps_cond_signal(e->cv_disp);
+    disp_wake(e);
     gptps_cond_broadcast(e->cv_work);   /* wake idle workers to discard cancelled service instances */
     gptps_mutex_unlock(e->m);
 

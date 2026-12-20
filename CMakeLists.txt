@@ -1404,6 +1404,13 @@ target_link_libraries(test_reconcile PRIVATE gptps)
 add_test(NAME reconcile COMMAND test_reconcile)
 set_tests_properties(reconcile PROPERTIES TIMEOUT 60)
 
+# --- ABI 2.12: gptps_next_wake_ms, the wake a tickless MANUAL host sleeps until -----
+add_executable(test_next_wake tests/test_next_wake.c)
+target_include_directories(test_next_wake PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_next_wake PRIVATE gptps)
+add_test(NAME next_wake COMMAND test_next_wake)
+set_tests_properties(next_wake PROPERTIES TIMEOUT 60)
+
 # --- ABI 2.12: snooze, external completion, preemption back to intake --------
 add_executable(test_snooze tests/test_snooze.c)
 target_include_directories(test_snooze PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -183,6 +183,16 @@ deadline can't *preempt* it — cooperative tasks poll `gptps_is_cancelled()` /
 engines reject `gptps_step` with `GPTPS_E_INVAL`; MANUAL `gptps_shutdown` skips the
 joins and drains the in-flight queues directly.
 
+A host that sleeps between steps asks `gptps_next_wake_ms` (ABI 2.12) how long it
+may. It is the dispatcher's sleep, made public: the pass already folds every timed
+thing - the head of `delayed`, running and pending deadlines, the shutdown grace -
+into `next_wake`, and stores it on the engine; and every site that would wake a
+sleeping dispatcher goes through `disp_wake`, which also sets `wake_poked`, cleared
+as a pass starts. A poke since the last pass, or anything in `ready` or `done`, is
+"step now"; otherwise the stored time, or `GPTPS_WAKE_NONE`. It is deliberately not
+"is anything queued": intake held back by a budget that a pending attempt holds would
+read as due, and a tickless host would spin until the completion came - which pokes.
+
 ### 3.2 The allocator seam (`gptps_set_allocator`)
 
 All **core** allocation (engine, settings, config, executors) routes through

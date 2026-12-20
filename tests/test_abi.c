@@ -533,6 +533,14 @@ int main(void)
             CHECK(GPTPS_WAIT_SNOOZED == GPTPS_WAIT_BACKOFF + 1);
             CHECK(fsn(NULL, 5) == GPTPS_E_INVAL && fcs(NULL) == 0);
         }
+        /* 2.12, hooks for embedded and tickless hosts: gptps_next_wake_ms, and
+         * GPTPS_WAKE_NONE as the largest uint64_t (a host compares against it). */
+        {
+            gptps_status (*fnw)(gptps *, uint64_t *) = gptps_next_wake_ms;
+            uint64_t w = 0;
+            CHECK(fnw != NULL && GPTPS_WAKE_NONE == UINT64_MAX);
+            CHECK(fnw(NULL, &w) == GPTPS_E_INVAL && w == GPTPS_WAKE_NONE);
+        }
         /* The ABI this file guards. A new minor appends something: add its guards
          * above, then move this. */
         CHECK(GPTPS_ABI_VERSION_MAJOR == 2u && GPTPS_ABI_VERSION_MINOR == 12u);

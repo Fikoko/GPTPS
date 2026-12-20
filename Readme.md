@@ -209,6 +209,7 @@ calls `dlopen`, so it needs `-ldl`). Pick which add-ons get built with
 | `gptps_addon_disable(e, ns_or_name)` | ask a plug-in to stop participating (it stays mapped — there is no unload) |
 | `gptps_set_scheduler_ex(e, fn, ud, owner, flags)` · `gptps_scheduler_owner(e)` | take the ordering seam **only if free**, and see who holds it |
 | `gptps_step(e, &ran)` | MANUAL mode: pump the engine on the calling thread (no worker threads) |
+| `gptps_next_wake_ms(e, &ms)` | MANUAL mode: how long a tickless host may sleep before the next step has work (`GPTPS_WAKE_NONE`: nothing scheduled) |
 | `gptps_set_allocator(&a)` | redirect all core allocation to a custom `malloc`/`realloc`/`free` |
 | `gptps_shutdown(e)` | drain in-flight + queued work (bounded by `limits.shutdown_grace_ms`), then free |
 | `gptps_shutdown_ex(e, &opt)` | the same, handing every dead letter left (those it made included) to `opt.dead_letter` first |
@@ -900,6 +901,15 @@ gptps_open_ex(&cfg, &e);
 /* ... register + submit ... */
 size_t n; do { gptps_step(e, &n); } while (n);   /* runs on THIS thread */
 ```
+
+A **tickless** host does not step on a timer tick: after a step it asks
+`gptps_next_wake_ms(e, &ms)` and sleeps that long - `0` means step now, and
+`GPTPS_WAKE_NONE` means nothing is scheduled, so it sleeps until it submits, completes
+a token or changes something itself. The value covers start times, retry backoff,
+DEFERs, snoozes, service restarts and pending attempts' deadlines; anything the host
+does to the engine resets it to `0`. So the host steps exactly when stepping can do
+something - the dispatcher's own sleep, handed to the host. `freestanding/demo_freestanding.c`
+runs that loop with no OS.
 
 Pair it with **`gptps_set_allocator()`** to take GPTPS off the libc heap entirely —
 point it at a static pool (SQLite-style; covers all core allocation). Together,

@@ -167,7 +167,7 @@ v1.4 `register_setting` · v1.8 `unregister_task`, `task_exists`, `define_global
 `complete_later`, `complete`, `cancel_ex`.
 
 Deliberately absent, with reasons in the header: engine lifecycle
-(`open`/`shutdown`/`step`), the process-wide `set_allocator`/`set_log_sink`,
+(`open`/`shutdown`/`step`/`next_wake_ms`), the process-wide `set_allocator`/`set_log_sink`,
 `load_addon`, the single-slot `set_event_cb`, and the destructive
 `dead_letter_drain`.
 

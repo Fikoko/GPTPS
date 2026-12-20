@@ -117,8 +117,9 @@ extern "C" {
  * gptps_complete (gptps_completion), gptps_cancel_ex (GPTPS_CANCEL_REQUEUE), the
  * GPTPS_EV_SNOOZED kind with GPTPS_EV_FLAG_PREEMPTED, GPTPS_ITEM_PENDING,
  * GPTPS_WAIT_SNOOZED, `pending` appended to gptps_engine_totals, and `snooze`,
- * `ctx_snoozes`, `complete_later`, `complete` and `cancel_ex` to the host table.
- * Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
+ * `ctx_snoozes`, `complete_later`, `complete` and `cancel_ex` to the host table;
+ * and, also 2.12, hooks for embedded and tickless hosts: gptps_next_wake_ms
+ * (GPTPS_WAKE_NONE). Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
 #define GPTPS_ABI_VERSION_MAJOR 2u
 #define GPTPS_ABI_VERSION_MINOR 12u
 #define GPTPS_ABI_MAGIC         0x47505450u /* "GPTP" */
@@ -1415,6 +1416,36 @@ GPTPS_API gptps_status gptps_item_state(gptps *e, gptps_handle h, gptps_item_pha
  * follows. */
 GPTPS_API gptps_status gptps_step(gptps *e, size_t *out_ran);
 
+/* ABI 2.12: when the next gptps_step has work to do - for a MANUAL host that sleeps
+ * between steps (a tickless RTOS, an event loop with a timer) instead of polling.
+ * *out_ms receives how many ms from now:
+ *   0                 step now: work was submitted, completed (gptps_complete),
+ *                     cancelled or resumed, a budget was raised, or something admitted
+ *                     is still waiting to run, since the last step;
+ *   n                 nothing is due before n ms: the earliest of a start time
+ *                     (GPTPS_SUBMIT_NOT_BEFORE), a retry backoff, a constraint DEFER,
+ *                     a snooze, a SERVICE restart, a pending attempt's deadline and the
+ *                     shutdown grace's end;
+ *   GPTPS_WAKE_NONE   nothing is scheduled: the engine is idle, or everything waiting
+ *                     waits on something only the host can do (complete a token,
+ *                     resume a type).
+ * So a tickless loop is
+ *   for (;;) { gptps_step(e, NULL); gptps_next_wake_ms(e, &ms);
+ *              sleep until ms has passed (forever for GPTPS_WAKE_NONE) or until the
+ *              host itself submits, completes, cancels or changes a setting; }
+ * and steps exactly when stepping can do something. It is the dispatcher's own sleep,
+ * which a THREADED engine takes internally - so there the value is the dispatcher's
+ * view and only informational; the host never needs to step. The value is a
+ * snapshot, computed from the last pass: anything the host does to the engine
+ * afterwards makes it 0, which is why a host that waits for both the time and its own
+ * calls needs nothing else. Times are on gptps_now_ms's clock (the HAL's monotonic
+ * clock; on the freestanding stub that counts reads, not ms). GPTPS_OK;
+ * GPTPS_E_INVAL for a NULL argument (*out_ms, if given, is GPTPS_WAKE_NONE);
+ * GPTPS_E_SHUTDOWN in a forked child. Not in the host table, as gptps_step is not:
+ * pumping the engine is the host's. */
+#define GPTPS_WAKE_NONE UINT64_MAX
+GPTPS_API gptps_status gptps_next_wake_ms(gptps *e, uint64_t *out_ms);
+
 /* Drain in-flight + queued work, join the threads, free the engine.
  *
  * BOUNDED: in-flight work gets `limits.shutdown_grace_ms` (default 30000, live-
@@ -2348,7 +2379,7 @@ typedef struct {
     gptps_status         (*cancel_ex)(gptps *e, gptps_handle h, unsigned flags);
 
     /* DELIBERATELY ABSENT, so the omissions read as decisions rather than oversights:
-     *   open / open_ex / shutdown / step - engine LIFECYCLE is the host's. A module
+     *   open / open_ex / shutdown / step / next_wake_ms - engine LIFECYCLE is the host's. A module
      *     that wants to own an engine is a compiled-in module by definition (it has
      *     to be called into); addons/gptps_pool and addons/gptps_xport are exactly
      *     that, and neither is loadable nor needs to be.

@@ -9,6 +9,12 @@
  * a silent diagnostic sink (no stdio output). Exit code 0 means the engine
  * registered, submitted, ran, and delivered a correct result through nothing but
  * the HAL seam. This is the concrete form of the "embeddable / bare-metal" claim.
+ *
+ * The second half is a TICKLESS host: one that does not step on a periodic tick but
+ * asks gptps_next_wake_ms when the engine next has something to do, and sleeps until
+ * then - on real hardware, a timer programmed for that long and a WFI. Here the stub
+ * clock counts reads, so "sleeping" is reading the clock that many times; the point
+ * is the shape of the loop and that it steps only when there is work.
  */
 #include "gptps.h"
 #include <string.h>   /* memset/memcpy: pure libc, available even under -ffreestanding on a hosted toolchain */
@@ -99,8 +105,29 @@ int main(void)
     guard = 0;
     do { if (gptps_step(e, &ran) != GPTPS_OK) return 6; } while ((ran || !g_got) && ++guard < 1000);
 
-    gptps_shutdown(e);
-
     if (!g_got || g_result != expected) return 7;
+
+    /* tickless: work due 40 ms (here: 40 clock reads) after its submit */
+    {
+        gptps_submit_ext x;
+        uint64_t wake, t;
+        size_t steps = 0;
+        memset(&x, 0, sizeof x);
+        x.base.struct_size = sizeof x;
+        x.base.flags = GPTPS_SUBMIT_NOT_BEFORE;
+        x.not_before_in_ms = 40;
+        g_got = 0;
+        if (gptps_submit_ex(e, "sum", payload, 5, &x.base, &h) != GPTPS_OK) return 8;
+        for (;;) {
+            if (gptps_next_wake_ms(e, &wake) != GPTPS_OK) return 9;
+            if (wake == GPTPS_WAKE_NONE) break;          /* idle: sleep until the host submits */
+            for (t = 0; t < wake; ++t) (void)gptps_now_ms(NULL);  /* "sleep" for `wake` */
+            if (gptps_step(e, &ran) != GPTPS_OK) return 10;
+            if (++steps > 4) return 11;                 /* one step to park it, one when due */
+        }
+        if (!g_got || g_result != expected) return 12;
+    }
+
+    gptps_shutdown(e);
     return 0;   /* the core ran a task through only the HAL seam: no threads, dlopen, fork, or heap */
 }
