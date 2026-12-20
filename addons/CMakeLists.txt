@@ -13,7 +13,7 @@
 # two engines in one process. The dlopen tier is the supported way to get a binary
 # boundary, and it works precisely BECAUSE a plug-in links no core symbols at all.
 
-set(GPTPS_ADDON_ALL adapt await balance durable_queue gpu_quota keyed orch pool ratelimit remote retry sched stats statslog tui wasm_exec xport)
+set(GPTPS_ADDON_ALL adapt await balance durable_queue gpu_quota keyed orch pool ratelimit remote retry sched stats statslog timer tui wasm_exec xport)
 
 # GPTPS_ADDONS is the human knob; the per-add-on GPTPS_ADDON_<NAME> booleans are what
 # a distro packager scripts against. The list only sets their DEFAULTS.
@@ -148,6 +148,9 @@ if(TARGET gptps_statslog)
     endif()
     target_link_libraries(gptps_statslog PUBLIC gptps_stats)
 endif()
+# timer runs one thread of its own when the host asks (gptps_timer_start): pthreads on
+# POSIX, _beginthreadex on Windows, so it builds everywhere the core does.
+gptps_addon(timer         SOURCE gptps_timer.c         HEADER gptps_timer.h         DESC "interval and cron schedules, submitted ahead with a start time")
 gptps_addon(tui           SOURCE gptps_tui.c           HEADER gptps_tui.h           DESC "real-time terminal dashboard")
 gptps_addon(wasm_exec     SOURCE gptps_wasm_exec.c     HEADER gptps_wasm_exec.h     DESC "module-as-task, pluggable runtime")
 gptps_addon(xport         SOURCE gptps_xport.c         HEADER gptps_xport.h         DESC "worker processes, each with its own engine (scale-out; POSIX)" POSIX_ONLY)

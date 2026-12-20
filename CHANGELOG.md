@@ -19,6 +19,21 @@ the release version and is documented in `include/gptps.h`.
   only after the one before reached its terminal event. Tables are sized at install and
   never grow; a full one makes work wait, never run over its limit. Settings
   `keyed.limit`, `keyed.key`, `keyed.recheck_ms` (docs/CONFIG.md). Tested by `test_keyed`.
+- **Recurring work: the `gptps_timer` add-on.** Interval schedules (release k at
+  `t0 + k*P` on the engine's monotonic clock, so they never drift) and 5-field cron
+  schedules (a documented subset; UTC plus a fixed offset - daylight-saving local time is
+  deliberately not offered) that submit a named task with a payload. Each occurrence is
+  submitted up to `lead_ms` ahead with `GPTPS_SUBMIT_NOT_BEFORE`, so the engine admits it
+  at its release and it never starts early, and is tagged (`GPTPS_SUBMIT_TAG`) with its
+  schedule and occurrence number. Missed releases never cause a catch-up storm
+  (`MISFIRE_COALESCE` runs one, `MISFIRE_SKIP` none); an overlap policy (`ALLOW`, `SKIP`,
+  `QUEUE_ONE`) decides what a release does while the previous occurrence is still
+  outstanding. Driven by one thread of its own (`gptps_timer_start`) or by the host
+  (`gptps_timer_tick` before `gptps_step`, with `gptps_timer_next_ms` for tickless loops).
+  Schedules are added and removed at runtime; memory is fixed at create
+  (`max_schedules`, `max_payload`), and schedules sit in a heap, so an idle tick is O(1)
+  and a due one O(log S). The cron parser is bounded and fuzzed (`tests/fuzz/fuzz_cron.c`).
+  Tests: `timer`, `timer_perf`, `timer_threaded`, `fuzz_corpus_cron`.
 - **A start time on a submit: `GPTPS_SUBMIT_NOT_BEFORE` (ABI 2.12).** Set the flag and
   `not_before_in_ms` on the new `gptps_submit_ext` and pass `&x.base` to
   `gptps_submit_ex`. The item is `QUEUED` and cancellable at once but waits in the

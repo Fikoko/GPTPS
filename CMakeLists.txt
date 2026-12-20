@@ -1101,6 +1101,28 @@ add_test(NAME await COMMAND test_await)
 set_tests_properties(await PROPERTIES TIMEOUT 30)
 endif()
 
+# gptps_timer: interval and cron schedules. timer is deterministic (MANUAL engine, the
+# timer's injectable clocks); timer_perf is its complexity gate (an idle tick is O(1)
+# in the number of schedules); timer_threaded drives it with its own thread on the
+# real clock.
+if(TARGET gptps_timer)
+add_executable(test_timer tests/test_timer.c)
+target_include_directories(test_timer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_timer PRIVATE gptps_timer)
+add_test(NAME timer COMMAND test_timer)
+add_test(NAME timer_perf COMMAND test_timer --perf)
+add_executable(test_timer_threaded tests/test_timer_threaded.c)
+target_include_directories(test_timer_threaded PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_timer_threaded PRIVATE gptps_timer)
+add_test(NAME timer_threaded COMMAND test_timer_threaded)
+set_tests_properties(timer timer_perf timer_threaded PROPERTIES TIMEOUT 60)
+add_executable(fuzz_replay_cron tests/fuzz/fuzz_cron.c tests/fuzz/replay.c)
+target_include_directories(fuzz_replay_cron PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(fuzz_replay_cron PRIVATE gptps_timer)
+add_test(NAME fuzz_corpus_cron COMMAND fuzz_replay_cron ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus/cron)
+set_tests_properties(fuzz_corpus_cron PROPERTIES TIMEOUT 120)
+endif()
+
 if(TARGET gptps_wasm_exec)
 add_executable(test_wasm tests/test_wasm.c)            # module-as-task; OOP case POSIX-only
 target_include_directories(test_wasm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
@@ -1651,8 +1673,9 @@ endif()
 endif() # GPTPS_BUILD_TESTS
 
 # --- fuzzing (tests/fuzz) ---------------------------------------------------
-# GPTPS_FUZZ=ON builds fuzz_toml, fuzz_config, fuzz_save and fuzz_journal: the
-# harnesses, over the core and the durable queue compiled again for them - traced
+# GPTPS_FUZZ=ON builds fuzz_toml, fuzz_config, fuzz_save, fuzz_journal and fuzz_cron:
+# the harnesses, over the core, the durable queue and the timer's cron parser
+# compiled again for them - traced
 # for coverage, under ASan and UBSan by default. The engine is tests/fuzz/driver.c,
 # which needs only -fsanitize-coverage=trace-pc,trace-cmp, so it works with GCC as
 # well as Clang; with Clang, GPTPS_FUZZ_ENGINE=libfuzzer builds the same harnesses
@@ -1693,7 +1716,7 @@ if(GPTPS_FUZZ)
         message(FATAL_ERROR "GPTPS_FUZZ_ENGINE is driver or libfuzzer, not '${GPTPS_FUZZ_ENGINE}'")
     endif()
     # The code under test, traced: a library of its own, since the default one is not.
-    add_library(gptps_fuzzcov STATIC ${GPTPS_SRC} addons/gptps_durable_queue.c)
+    add_library(gptps_fuzzcov STATIC ${GPTPS_SRC} addons/gptps_durable_queue.c addons/gptps_timer.c)
     target_include_directories(gptps_fuzzcov PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/addons)
     target_compile_options(gptps_fuzzcov PRIVATE ${_fz_cov} ${_fz_san} -g)
@@ -1703,7 +1726,7 @@ if(GPTPS_FUZZ)
         add_library(gptps_fuzz_driver OBJECT tests/fuzz/driver.c)
         target_compile_options(gptps_fuzz_driver PRIVATE ${_fz_san} -g)
     endif()
-    foreach(_fz toml config save journal)
+    foreach(_fz toml config save journal cron)
         if(GPTPS_FUZZ_ENGINE STREQUAL "driver")
             add_executable(fuzz_${_fz} tests/fuzz/fuzz_${_fz}.c $<TARGET_OBJECTS:gptps_fuzz_driver>)
         else()
