@@ -664,7 +664,8 @@ needed). Removal is therefore **tombstone + drain**:
 - `gptps_clone_task` deep-copies a reg's def under a new name (sharing the run fn);
   `gptps_set_task_enabled` flips a reversible `enabled` flag; `gptps_task_count/
   get_info` enumerate (including draining types, with live queue counts), while
-  `gptps_task_exists` and `gptps_task_flags` look a name up and skip them.
+  `gptps_task_exists`, `gptps_task_flags` and `gptps_task_lookup` (both at once, one
+  lock) look a name up and skip them.
 - The `tui` add-on's **tasks** and **dead-letter** panes are thin views over these
   calls; deleting from the TUI uses DRAIN (cancel-force on demand).
 
