@@ -40,6 +40,7 @@ calling everything an add-on.
 | `durable_queue` | module | observer | all | `gptps::durable_queue` | `gptps-durable_queue` |
 | `gpu_quota` | module | *(named resources)* | all | `gptps::gpu_quota` | `gptps-gpu_quota` |
 | `gpu_quota_plugin` | **plug-in** | *(named resources + settings)* | all | *(MODULE, `.so`)* | — |
+| `keyed` | module | constraint + observer + settings | all | `gptps::keyed` | `gptps-keyed` |
 | `orch` | module | observer | all | `gptps::orch` | `gptps-orch` |
 | `pool` | *composition* | none — public API only | all | `gptps::pool` | `gptps-pool` |
 | `ratelimit` | module | constraint + observer + settings | all | `gptps::ratelimit` | `gptps-ratelimit` |
