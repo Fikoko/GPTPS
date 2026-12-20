@@ -214,6 +214,11 @@ the release version and is documented in `include/gptps.h`.
   difference: items that fall due in the same pass are now promoted earliest due first
   rather than in the order they were parked, which shows only between items of equal
   priority or score.
+- **perf(engine): a removal waiting for its type to drain no longer walks the queues.**
+  `gptps_unregister_task` in DRAIN (or a THREADED CANCEL waiting for in-flight work)
+  re-counted the type's live items by walking intake, delayed, ready, done and running
+  under the engine lock, after every dispatcher pass of any type, for as long as the
+  drain lasted. It now reads the per-type counts (ABI 2.9), O(1).
 - **A THREADED shutdown no longer waits out its grace for parked work that cannot run in
   it.** An item in `delayed` due at or after the grace's end is ended at once
   (`DEAD_LETTERED` / `DROPPED`, `GPTPS_E_SHUTDOWN`, `GPTPS_EV_FLAG_SHUTDOWN`), the way the

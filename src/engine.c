@@ -5540,19 +5540,25 @@ static void dispatch_resume(gptps *e, gptps_reg *r)
     }
 }
 
-static unsigned fifo_count_reg(const gptps_fifo *q, const gptps_reg *r)
-{ const gptps_item *it; unsigned n = 0; for (it = q->head; it; it = it->next) if (it->reg == r) ++n; return n; }
-
-/* live (non-dead-letter) items still referencing r */
-static unsigned reg_live_refs(const gptps *e, const gptps_reg *r)
+/* Live (non-dead-letter) items still referencing r: what a removal waits on. Read off
+ * the per-type counts, O(1). It used to walk intake, delayed, ready, done and running
+ * on every call - and a THREADED DRAIN calls it after every dispatcher pass, of any
+ * type, for as long as the drain lasts, under e->m: a removal beside a deep backlog
+ * of other work stalled every submitter and the dispatcher for O(n) per pass. The
+ * counts are the walk's numbers by construction ("per-type counts"), which
+ * tests/test_counts.c holds them to. Caller holds e->m. */
+static unsigned reg_live_refs(const gptps_reg *r)
 {
-    return fifo_count_reg(&e->intake, r) + fifo_count_reg(&e->delayed, r)
-         + fifo_count_reg(&e->ready, r)  + fifo_count_reg(&e->done, r)
-         + fifo_count_reg(&e->running_items, r) + (unsigned)r->held.count
-         + (unsigned)r->nq[GPTPS_Q_PENDING];
+    return (unsigned)(r->nq[GPTPS_Q_INTAKE] + r->nq[GPTPS_Q_DELAYED] + r->nq[GPTPS_Q_READY]
+                    + r->nq[GPTPS_Q_DONE]   + r->nq[GPTPS_Q_RUNNING] + r->nq[GPTPS_Q_PAUSED]
+                    + r->nq[GPTPS_Q_PENDING]);
 }
 
 #ifdef GPTPS_COUNTS_CHECK
+/* The walk the per-type counts replace, kept to check them by. */
+static unsigned fifo_count_reg(const gptps_fifo *q, const gptps_reg *r)
+{ const gptps_item *it; unsigned n = 0; for (it = q->head; it; it = it->next) if (it->reg == r) ++n; return n; }
+
 /* Test-only (tests/test_counts.c compiles engine.c with GPTPS_COUNTS_CHECK): re-count
  * everything the per-type counts and each queue's own count claim, by walking, and
  * return how many disagree - 0 when "per-type counts" holds. Every registered type
@@ -6019,7 +6025,7 @@ static gptps_status unregister_task(gptps *e, const char *task_name, unsigned fl
              * thread. The body is executing out of r->def right now, so the slot
              * cannot be freed. Refuse, exactly as a re-entrant gptps_shutdown does,
              * and leave the type untouched so a retry after the step is clean. */
-            if (fifo_count_reg(&e->running_items, r) > 0) {
+            if (r->nq[GPTPS_Q_RUNNING] > 0) {
                 gptps_mutex_unlock(e->m);
                 return GPTPS_E_BUSY;
             }
@@ -6035,7 +6041,7 @@ static gptps_status unregister_task(gptps *e, const char *task_name, unsigned fl
             fifo_detach_reg_admitted(e, &e->done,  r, &dropped);
             fifo_detach_reg_admitted(e, &e->pending, r, &dropped);   /* the treap: rebuilt by its unlinks */
             index_drop_list(e, &dropped);   /* drained below, without the lock */
-        } else if (reg_live_refs(e, r) > 0) {
+        } else if (reg_live_refs(r) > 0) {
             gptps_mutex_unlock(e->m);     /* DRAIN/REJECT: step the queue empty first, then remove */
             return GPTPS_E_BUSY;
         } else {
@@ -6043,7 +6049,7 @@ static gptps_status unregister_task(gptps *e, const char *task_name, unsigned fl
         }
     } else {
         /* THREADED: tombstone, optionally cancel, then block until the type drains. */
-        if (mode == GPTPS_REMOVE_REJECT_IF_BUSY && reg_live_refs(e, r) > 0) {
+        if (mode == GPTPS_REMOVE_REJECT_IF_BUSY && reg_live_refs(r) > 0) {
             gptps_mutex_unlock(e->m);
             return GPTPS_E_BUSY;
         }
@@ -6063,11 +6069,11 @@ static gptps_status unregister_task(gptps *e, const char *task_name, unsigned fl
          * nothing to wait for - an idle type, or a CANCEL of work that is only
          * queued, which it detaches below - still completes here. */
         if (engine_is_reentrant(e, gptps_hal_thread_id())) {
-            unsigned owed = fifo_count_reg(&e->ready, r) + fifo_count_reg(&e->done, r)
-                          + fifo_count_reg(&e->running_items, r) + (unsigned)r->nq[GPTPS_Q_PENDING];
+            unsigned owed = (unsigned)(r->nq[GPTPS_Q_READY] + r->nq[GPTPS_Q_DONE]
+                                     + r->nq[GPTPS_Q_RUNNING] + r->nq[GPTPS_Q_PENDING]);
             if (mode != GPTPS_REMOVE_CANCEL)
-                owed += fifo_count_reg(&e->intake, r) + fifo_count_reg(&e->delayed, r)
-                      + (unsigned)r->held.count;
+                owed += (unsigned)(r->nq[GPTPS_Q_INTAKE] + r->nq[GPTPS_Q_DELAYED]
+                                   + r->nq[GPTPS_Q_PAUSED]);
             if (owed > 0) { gptps_mutex_unlock(e->m); return GPTPS_E_BUSY; }
         }
         r->removed = true;               /* reject new submits + stop retries (bounded drain) */
@@ -6156,7 +6162,7 @@ static gptps_status unregister_task(gptps *e, const char *task_name, unsigned fl
     }
 
     if (!e->manual)                           /* THREADED: block until the type drains */
-        while (reg_live_refs(e, r) > 0)
+        while (reg_live_refs(r) > 0)
             gptps_cond_wait(e->cv_drain, e->m);
 
     /* A concurrent gptps_define_task_setting or gptps_define_resource may hold this reg
