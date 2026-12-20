@@ -249,7 +249,7 @@ static const int PANES[] = { TUI_PANE_DASH, TUI_PANE_TASKS, TUI_PANE_SETTINGS, T
 /* 1) every pane on the grid, colour and unicode on and off, with heavy data */
 static void test_grid(void)
 {
-    static const int CW[] = { 1, 2, 5, 10, 19, 20, 23, 24, 25, 30, 40, 60, 79, 80, 81, 100, 132, 200, 201, 260 };
+    static const int CW[] = { 1, 2, 5, 10, 19, 20, 23, 24, 25, 30, 40, 60, 79, 80, 81, 100, 132, 200, 201, 260, 300, 999, 1000, 1001 };
     static const int RH[] = { 1, 2, 3, 4, 5, 8, 10, 12, 16, 20, 24, 40, 80 };
     gptps *e = open_manual();
     gptps_tui *t;

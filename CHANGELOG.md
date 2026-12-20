@@ -15,6 +15,10 @@ the release version and is documented in `include/gptps.h`.
   The mouse wheel scrolled the terminal instead of the dashboard. A window resize in
   VTE-based terminals such as GNOME Terminal rewrapped and shifted the frame. The last
   frame also stayed in the shell after quit.
+- **The dashboard spans a wide terminal.** A frame is now fitted to up to 1000 columns
+  (1.15.1: 200). On a wider terminal the title bar and the rule under it stopped short of
+  the right edge. Memory is unchanged: the rule still caches its first 200 columns and
+  draws the rest past them.
 - **`examples/dashboard.c`: "flaky" now fails about half of its attempts.** It decided on
   the millisecond's parity. Its items start in the same millisecond and a retry follows at
   once, so every attempt in a run passed or every one failed. Each attempt now flips its

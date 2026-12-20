@@ -178,6 +178,8 @@ static uint64_t tui_now_us(void)
 #define TUI_FRAME_MAX (256u * 1024u)
 /* The rows a frame is fitted to at most (a taller terminal draws this many). */
 #define TUI_ROWS_MAX  1000
+#define TUI_COLS_MAX  1000           /* the widest frame (1.15.1: 200, the rest of a wider terminal left blank) */
+#define TUI_RULE_COLS 200            /* the rule's cached columns; a wider one is drawn on past them */
 /* done/s: the snapshots of the finished count the windowed rate is computed from, taken at
  * render - none on the event path - at most one per max(1 s, window / TUI_RATE_N). */
 #define TUI_RATE_N    32
@@ -786,7 +788,7 @@ typedef struct {
     int      legrows, leg_W, leg_uni, leg_ok;
     uint64_t leg_builds;                 /* times the legend was rebuilt (tests: the cache holds) */
     uint64_t leg_gen;
-    char     rule[16 + 200 * 3 + 16];
+    char     rule[16 + TUI_RULE_COLS * 3 + 16];   /* the rule's first TUI_RULE_COLS columns, cached */
     int      rule_W, rule_uni;
     /* the rows and records this frame shows: at most R of each */
     tui_vrow  *rows;
@@ -2056,11 +2058,11 @@ static int draw_rows(const gptps_tui *t)
     return R > TUI_ROWS_MAX ? TUI_ROWS_MAX : R;
 }
 
-/* The columns a frame is fitted to: the terminal's (80 headless), at most 200 - a wider
- * terminal just has room to the right. Never more than the terminal has: 1.15.0 drew 24
- * columns on a narrower one, and every line wrapped (below TUI_MIN_W a frame now says
- * "terminal too small"). */
-static int draw_width(const gptps_tui *t) { int W = t->cols > 0 ? t->cols : 80; if (W > 200) W = 200; return W; }
+/* The columns a frame is fitted to: the terminal's (80 headless), at most TUI_COLS_MAX (1.15.1:
+ * 200, so on a wider terminal the title bar and the rule stopped short of its right edge).
+ * Never more than the terminal has: 1.15.0 drew 24 columns on a narrower one, and every
+ * line wrapped (below TUI_MIN_W a frame now says "terminal too small"). */
+static int draw_width(const gptps_tui *t) { int W = t->cols > 0 ? t->cols : 80; if (W > TUI_COLS_MAX) W = TUI_COLS_MAX; return W; }
 
 /* The cut marker of a text fitted to its room (1.15.1): an ellipsis, or '~' without unicode. */
 static const char *cut_mark(const gptps_tui *t) { return t->cfg.unicode ? "\xe2\x80\xa6" : "~"; }
@@ -3933,13 +3935,17 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
         pos = titlebar(buf, cap, pos, t, W, stats);
         if (v->rule_W != W || v->rule_uni != uni) {        /* the rule: cached, by width and glyphs */
             size_t rp = (size_t)snprintf(v->rule, sizeof v->rule, "\x1b[2m");
-            for (k = 0; k < W && rp + 4 < sizeof v->rule - 6; ++k) {
+            for (k = 0; k < W && k < TUI_RULE_COLS; ++k) {
                 memcpy(v->rule + rp, uni ? "\xe2\x94\x80" : "-", uni ? 3 : 1); rp += uni ? 3 : 1;
             }
-            memcpy(v->rule + rp, "\x1b[0m\n", 6);
+            v->rule[rp] = 0;
             v->rule_W = W; v->rule_uni = uni;
         }
-        if (!(v->lay & LAY_NO_RULE)) pos = appendf(buf, cap, pos, "%s", v->rule);
+        if (!(v->lay & LAY_NO_RULE)) {
+            pos = appendf(buf, cap, pos, "%s", v->rule);
+            for (k = TUI_RULE_COLS; k < W; ++k) pos = appendf(buf, cap, pos, "%s", uni ? "\xe2\x94\x80" : "-");
+            pos = appendf(buf, cap, pos, "\x1b[0m\n");
+        }
     } else {
         char tail[160], fit[1024], tx[1024];
         int room;
