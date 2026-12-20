@@ -54,6 +54,47 @@ the release version and is documented in `include/gptps.h`.
   complexity gate: a dispatcher pass over 8x the parked work costs the same, and parking
   stays O(log d).
 
+- **Control plane (ABI 2.12): hold a type, cap it, sweep it, and ask why an item
+  waits.**
+  - `gptps_set_task_dispatch_paused(e, name, paused)` pauses a type's DISPATCH, the half
+    of a pause `gptps_set_task_enabled` does not give: submits are still taken, and none
+    of the type's queued work is admitted until it is resumed. Held work leaves the
+    admission queue for a list of the type's own, so it blocks no other type - it is not
+    walked, skipped, charged by the starvation guard or reserved for - and costs admission
+    nothing however deep it is; a resume puts each item back where it was (O(log n) each)
+    and wakes the dispatcher, so it starts at once. Work of the type waiting for a time
+    is held when it falls due. Held work counts as queued (`gptps_task_info.queued`, the
+    new `gptps_engine_totals.paused`) and against `limits.max_intake_depth`; cancel,
+    `GPTPS_REMOVE_CANCEL` and shutdown end it as queued work (shutdown at once, handed
+    back by `gptps_shutdown_ex`); a THREADED `GPTPS_REMOVE_DRAIN` resumes the type first.
+    `gptps_task_info.dispatch_paused` (appended) reports it, and the TUI's task list
+    shows such a type as `held`.
+  - A per-type intake cap: `gptps_task_def.max_queued` (appended), live and in the config
+    file as `tasks.<name>.max_queued`. Past it a submit of that type returns
+    `GPTPS_E_FULL`, as the engine-wide `limits.max_intake_depth` does, so one lane that
+    cannot drain stops taking work before it takes the whole bound from every other.
+    It counts everything of the type that waits: queued, backing off, held.
+    `gptps_task_info.max_queued` (appended) reports it.
+  - `gptps_cancel_task_items(e, name, flags, &count)` cancels every waiting item of a type
+    - queued, held, or waiting for a time - each with its one `FAILED` /
+    `GPTPS_E_CANCELLED`, and with `GPTPS_CANCEL_RUNNING` asks its admitted and running
+    items to stop too, as `gptps_cancel` would. One walk of the queues, and the host
+    needs no handles.
+  - `gptps_item_state(e, handle, &phase, &reason)`: `GPTPS_ITEM_QUEUED` / `DELAYED` /
+    `RUNNING` / `GONE`, and while it waits why (`gptps_wait_reason`): slots, memory, a
+    named resource, a reservation for a starving item, a dispatch pause, a constraint's
+    DEFER, a start time, a backoff. O(1) through the handle index; a queued item's reason
+    is read off the live budgets and one handle the admission pass keeps, so the hot path
+    pays one store per pass and a byte stamped where an item is parked.
+  - Plug-ins reach the three through new host-table slots `set_task_dispatch_paused`,
+    `cancel_task_items` and `item_state`, after `ctx_tag`; `gptps_conformance`'s 2.12 rung
+    covers them.
+- **`tests/test_control_plane.c`** (the pause, its order and its effect on the guard; every
+  wait reason; the cap; the sweep; shutdown and removal of held work; MANUAL and THREADED,
+  with a per-handle terminal ledger) and **`tests/test_pause_perf.c`**, a complexity gate:
+  admission beside 8x the held work costs the same, and a resume stays O(k log n).
+  `tests/test_counts.c` now pauses and resumes dispatch and sweeps types in its random runs.
+
 - **`tests/test_tui_term.c` (POSIX):** the live dashboard on a real pty. It covers the
   alternate screen entered and left, the terminal given back on `q`, Ctrl-C, SIGTERM, a
   host's own SIGINT handler and Ctrl-Z under job control, the repaint at `fg`, and RECENT

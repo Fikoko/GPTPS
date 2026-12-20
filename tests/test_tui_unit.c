@@ -2909,14 +2909,14 @@ static void test_pane_cache(void)
     CHECK(health(t).gauges != GPTPS_TUI_GAUGES_EXACT && t->trk_lb == 1);
     tui_ec_running = 0;
     CHECK(health(t).gauges == GPTPS_TUI_GAUGES_EXACT && t->trk_lb == 0);
-    /* the detail pane at 24 rows: a task's 11 default settings all show (stage D's fixed
+    /* the detail pane at 24 rows: a task's 12 default settings all show (stage D's fixed
      * 14 lines hid the last), and while editing with a status the frame still fits */
     t->rows = 24;
     t->pane = TUI_PANE_DETAIL; t->detail_sel = 0;
     copy_name(t->detail_task, sizeof t->detail_task, "pc_5");
     gptps_tui_press(t, 'R');
     gptps_tui_render(t, frame, sizeof frame);
-    CHECK(t->pc.n >= 2 && t->pc.n <= 11);
+    CHECK(t->pc.n >= 2 && t->pc.n <= 12);
     if (t->pc.n >= 2) {
         const char *last = t->pc.pool + t->pc.sets[t->pc.n - 1].key + strlen("tasks.pc_5.");
         CHECK(strstr(frame, last) != NULL);

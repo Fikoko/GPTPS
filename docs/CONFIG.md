@@ -65,6 +65,7 @@ The meanings are those the tables below give, from the same descriptions.
 | `tasks.<task>.io_max_write_bps` | no cap | - |
 | `tasks.<task>.stop_grace_ms` | killed at once | - |
 | `tasks.<task>.stderr_tail_bytes` | not captured (stderr is the host's) | - |
+| `tasks.<task>.max_queued` | no cap of its own | - |
 | `resources.<name>` | none: a submit that costs any is refused, and queued work that does is dead-lettered (GPTPS_E_BUDGET) - not a pause | - |
 | `tasks.<task>.resources.<name>` | none | - |
 | `tui.recent` | off, its memory freed | - |
@@ -137,6 +138,7 @@ Values for every task, applied as it registers. A value in `[tasks.<task>]` wins
 | `io_max_write_bps` | whole number, 0 or more | `0` | at once | block-device writes a process job may make, bytes/s on each device. Enforced in cgroup mode, and on Windows 10 1607 / Server 2016 and later, which hold reads and writes together as one per-volume limit - the smaller of the two caps, warned once when they differ; elsewhere warned once. 0 = no cap |
 | `stop_grace_ms` | whole number, 0 to 300000 | `0` | at once | program jobs: ms a program that has to be stopped (timeout, cancel, removal, shutdown) gets after SIGTERM (Ctrl+Break on Windows) before it is killed; 0 = killed at once |
 | `stderr_tail_bytes` | whole number, 0 to 65536 | `0` | at once | program jobs: bytes of the end of a failed attempt's stderr kept for its FAILED event and dead letter; 0 = not captured (stderr is the host's) |
+| `max_queued` | whole number, 0 or more | `0` | at once | items of this type that may wait at once (queued, backing off or held by a dispatch pause); past it gptps_submit returns GPTPS_E_FULL. 0 = no cap of its own |
 
 ## [tasks.<task>]
 
@@ -155,6 +157,7 @@ One task's values, applied when a task of that name registers. A table for a tas
 | `io_max_write_bps` | whole number, 0 or more | `0` | at once | block-device writes a process job may make, bytes/s on each device. Enforced in cgroup mode, and on Windows 10 1607 / Server 2016 and later, which hold reads and writes together as one per-volume limit - the smaller of the two caps, warned once when they differ; elsewhere warned once. 0 = no cap |
 | `stop_grace_ms` | whole number, 0 to 300000 | `0` | at once | program jobs: ms a program that has to be stopped (timeout, cancel, removal, shutdown) gets after SIGTERM (Ctrl+Break on Windows) before it is killed; 0 = killed at once |
 | `stderr_tail_bytes` | whole number, 0 to 65536 | `0` | at once | program jobs: bytes of the end of a failed attempt's stderr kept for its FAILED event and dead letter; 0 = not captured (stderr is the host's) |
+| `max_queued` | whole number, 0 or more | `0` | at once | items of this type that may wait at once (queued, backing off or held by a dispatch pause); past it gptps_submit returns GPTPS_E_FULL. 0 = no cap of its own |
 
 ## [tasks.<task>.resources]
 

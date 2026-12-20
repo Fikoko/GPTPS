@@ -105,7 +105,13 @@ extern "C" {
  * per-item opaque tag, GPTPS_SUBMIT_TAG (gptps_submit_ext.tag), echoed as `tag` on
  * gptps_event, gptps_sched_input, gptps_constraint_input and gptps_dead_letter, the
  * item's due time appended to gptps_event as `deadline_ms`, gptps_ctx_handle and
- * gptps_ctx_tag, and `ctx_handle` / `ctx_tag` appended to the host table.
+ * gptps_ctx_tag, and `ctx_handle` / `ctx_tag` appended to the host table; and, also
+ * 2.12, the control plane: gptps_set_task_dispatch_paused (a type's queued work held,
+ * submits still taken), gptps_cancel_task_items (GPTPS_CANCEL_RUNNING), gptps_item_state
+ * (gptps_item_phase, gptps_wait_reason), a per-type intake cap appended to
+ * gptps_task_def as `max_queued` (tasks.<name>.max_queued), `dispatch_paused` and
+ * `max_queued` appended to gptps_task_info, `paused` to gptps_engine_totals, and
+ * `set_task_dispatch_paused` / `cancel_task_items` / `item_state` to the host table.
  * Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
 #define GPTPS_ABI_VERSION_MAJOR 2u
 #define GPTPS_ABI_VERSION_MINOR 12u
@@ -503,6 +509,15 @@ typedef struct {
      *   values its type had when it was submitted, as it does the CPU and I/O caps. */
     uint32_t            stop_grace_ms;
     uint32_t            stderr_tail_bytes;
+    /* ABI 2.12 - a per-type intake cap: at most this many of the type's items may
+     * wait at once (gptps_task_info.queued: intake, backoff and a dispatch pause
+     * together); a submit past it returns GPTPS_E_FULL, as the engine-wide
+     * limits.max_intake_depth does. 0 = no cap of its own. Live as
+     * tasks.<name>.max_queued, and from [task_defaults] / [tasks.<name>]. It lets one
+     * runaway producer fill its own lane without taking the whole intake bound from
+     * every other type. Read only if struct_size covers it; uint64_t so that it GROWS
+     * sizeof on every ABI (see `flags`). */
+    uint64_t            max_queued;
 } gptps_task_def;
 
 /* ============================================================================
@@ -849,6 +864,12 @@ typedef struct {
      * `name`). Filled only if your struct_size covers it. A reader that keeps the
      * record, or runs while types come and go - a dashboard - uses this. */
     char                 name_copy[GPTPS_TASK_NAME_MAX + 1];
+    /* ABI 2.12: 1 while gptps_set_task_dispatch_paused holds the type's queued work
+     * back (its submits are still accepted unless `enabled` is 0 as well), and its
+     * intake cap (gptps_task_def.max_queued; 0 = none). Filled only if your
+     * struct_size covers them. */
+    int                  dispatch_paused;
+    uint64_t             max_queued;
 } gptps_task_info;
 
 /* Number of registered task types (includes types that are draining toward removal,
@@ -877,6 +898,9 @@ typedef struct {
     uint64_t dead;          /* dead letters retained (= gptps_dead_letter_count), those
                              * of types unregistered since included - which no
                              * gptps_task_info row counts any more */
+    /* ABI 2.12: of `queued`, those held back by gptps_set_task_dispatch_paused.
+     * Written only if your struct_size covers it. */
+    uint64_t paused;
 } gptps_engine_totals;
 /* Fill *out. Fields appended later are written only if your struct_size covers them;
  * nothing past your struct_size is touched. GPTPS_E_INVAL for a NULL argument or a
@@ -899,6 +923,38 @@ GPTPS_API gptps_status gptps_task_flags(gptps *e, const char *task_name, uint64_
 /* Pause / resume a task type without removing it: a disabled type keeps its config
  * and stats but rejects new gptps_submit (GPTPS_E_NOTFOUND), reversibly. */
 GPTPS_API gptps_status gptps_set_task_enabled(gptps *e, const char *task_name, int enabled);
+
+/* ABI 2.12: pause / resume a task type's DISPATCH, the other half of a pause. Where
+ * gptps_set_task_enabled(0) refuses new submits and lets what is queued run, this
+ * keeps accepting submits (unless the type is also disabled) and admits none of the
+ * type's queued work until resumed: an operator draining a downstream, or a
+ * maintenance window, keeps the backlog and stops only its start.
+ *
+ *   - What is already admitted - running, or in MANUAL mode admitted for the next
+ *     gptps_step - runs to its end; nothing is pulled back.
+ *   - Held items are out of the admission queue, so they block no other type: they
+ *     are not walked, not skipped (so not charged by the starvation guard) and not
+ *     reserved for. Holding a type's backlog costs one walk of the queue, at the
+ *     pause; resuming puts each item back in O(log n), in the place it held before
+ *     (its submission order among its score is kept), and wakes the dispatcher, so
+ *     it is admitted at once if it fits.
+ *   - A held item is still queued: it counts in gptps_task_info.queued (and in
+ *     gptps_engine_totals.queued / .paused), against limits.max_intake_depth and the
+ *     type's max_queued, and gptps_cancel, gptps_cancel_task_items, a GPTPS_REMOVE_CANCEL
+ *     and shutdown end it as they end queued work. Work of the type waiting for a time
+ *     (backoff, a constraint's DEFER, a GPTPS_SUBMIT_NOT_BEFORE start) keeps waiting,
+ *     and is held when it falls due.
+ *   - Shutdown does not wait for held work: it ends at once, DEAD_LETTERED (or
+ *     DROPPED under on_failure = drop) with GPTPS_E_SHUTDOWN and
+ *     GPTPS_EV_FLAG_SHUTDOWN, as work that could not start within the grace does, and
+ *     gptps_shutdown_ex hands it back. A GPTPS_REMOVE_DRAIN of a paused type resumes
+ *     it first (a drain that waits for held work would never end); REJECT_IF_BUSY counts
+ *     held work as busy, and in MANUAL mode so does DRAIN.
+ *
+ * gptps_task_info.dispatch_paused reports it. Idempotent. GPTPS_E_NOTFOUND for an
+ * unknown type (or one draining toward removal, or still being registered by another
+ * thread), GPTPS_E_INVAL for a NULL argument, GPTPS_E_SHUTDOWN during teardown. */
+GPTPS_API gptps_status gptps_set_task_dispatch_paused(gptps *e, const char *task_name, int paused);
 
 /* Duplicate an existing task type under a new name (same run/exec/argv/user_data).
  * Cost + failure policy are copied from `src` and then re-layered from any open
@@ -1116,6 +1172,65 @@ GPTPS_API gptps_status gptps_submit_ex(gptps *e, const char *task_name,
  * completion is a harmless no-op), GPTPS_E_SHUTDOWN during teardown. Safe to call
  * from any thread, including from inside an event callback. */
 GPTPS_API gptps_status gptps_cancel(gptps *e, gptps_handle h);
+
+/* ABI 2.12: cancel every item of one type that is waiting - queued, held by a dispatch
+ * pause, or waiting for a time (backoff, a DEFER, a start time) - and, with
+ * GPTPS_CANCEL_RUNNING, every one admitted or in flight too, each exactly as
+ * gptps_cancel would: a waiting item ends with GPTPS_EV_FAILED / GPTPS_E_CANCELLED,
+ * emitted before this returns, with the engine lock released; an admitted one is
+ * asked to stop (cooperatively, for an in-process body) and ends when it does. The
+ * type stays registered and keeps accepting submits; pause it first
+ * (gptps_set_task_enabled) to stop new ones landing behind the sweep. *out_count, if
+ * not NULL, gets how many items were cancelled. One walk of the engine's queues, so
+ * O(queued + running) - against n gptps_cancel calls, which would also need the host
+ * to know every handle. GPTPS_E_NOTFOUND for an unknown type, GPTPS_E_INVAL for a NULL
+ * argument or an unknown flag, GPTPS_E_SHUTDOWN during teardown. Safe from any thread,
+ * including an event callback. */
+#define GPTPS_CANCEL_RUNNING 0x1u   /* also stop the type's admitted and in-flight items */
+GPTPS_API gptps_status gptps_cancel_task_items(gptps *e, const char *task_name, unsigned flags,
+                                               size_t *out_count);
+
+/* ABI 2.12: where an item is, and - while it waits - why it has not started.
+ * (The enum is not called gptps_item_state because a C typedef and a function cannot
+ * share a name.) */
+typedef enum {
+    GPTPS_ITEM_GONE = 0,     /* unknown handle, or the item has ended (its terminal event
+                              * is out or on its way); also a retained dead letter */
+    GPTPS_ITEM_QUEUED,       /* waiting to be admitted */
+    GPTPS_ITEM_DELAYED,      /* waiting for a time before it may be admitted */
+    GPTPS_ITEM_RUNNING       /* admitted: about to start, running, or run and awaiting
+                              * the engine's verdict (gptps_task_info.running counts it) */
+} gptps_item_phase;
+
+typedef enum {
+    GPTPS_WAIT_NONE = 0,     /* nothing named below: next in line (admitted at the next
+                              * pass, or the next gptps_step), or not waiting at all */
+    GPTPS_WAIT_SLOTS,        /* every limits.max_concurrent_tasks slot is taken */
+    GPTPS_WAIT_MEMORY,       /* its declared memory does not fit limits.max_memory_bytes
+                              * beside what is admitted */
+    GPTPS_WAIT_RESOURCE,     /* a named resource's budget (gptps_define_resource) lacks
+                              * room for its cost */
+    GPTPS_WAIT_RESERVED,     /* admission is held for a starving item ahead of it (the
+                              * starvation guard, scheduler.reserve_after_skips) */
+    GPTPS_WAIT_PAUSED,       /* its type's dispatch is paused (gptps_set_task_dispatch_paused) */
+    GPTPS_WAIT_DEFERRED,     /* DELAYED: a constraint answered GPTPS_DEFER */
+    GPTPS_WAIT_NOT_BEFORE,   /* DELAYED: its GPTPS_SUBMIT_NOT_BEFORE start */
+    GPTPS_WAIT_BACKOFF       /* DELAYED: a retry's backoff, a REQUEUE cycle, a service restart */
+} gptps_wait_reason;
+
+/* Fill *out_phase and, if not NULL, *out_reason for the item `h` names. O(1): the item
+ * is found through the handle index gptps_cancel uses, and a queued item's reason is
+ * read off the live budgets and the last admission pass, not searched for - nothing is
+ * added to the admission path but one store per pass. For a QUEUED item the reason is
+ * the first that holds of SLOTS, MEMORY, RESOURCE, RESERVED, PAUSED (a held item is
+ * always PAUSED); NONE means it would be admitted now but for the items ranked ahead of
+ * it, or the dispatcher's (or the host's gptps_step) next pass. A DELAYED one's is
+ * DEFERRED, NOT_BEFORE or BACKOFF. A RUNNING or GONE one's is NONE. The answer is a
+ * snapshot: by the time it is read the item may have moved on. GPTPS_OK if the item is
+ * live; GPTPS_E_NOTFOUND (phase GONE) if not; GPTPS_E_INVAL for a NULL engine or
+ * out_phase; GPTPS_E_SHUTDOWN in a forked child. */
+GPTPS_API gptps_status gptps_item_state(gptps *e, gptps_handle h, gptps_item_phase *out_phase,
+                                        gptps_wait_reason *out_reason);
 
 /* Single-threaded pump - MANUAL mode only (GPTPS_E_INVAL otherwise). Runs the
  * engine on the CALLING thread with no dispatcher/worker threads: one call
@@ -2035,6 +2150,15 @@ typedef struct {
      * before them. */
     gptps_handle         (*ctx_handle)(const gptps_ctx *ctx);
     uint64_t             (*ctx_tag)(const gptps_ctx *ctx);
+    /* --- ABI 2.12, after them: the control-plane trio - gptps_set_task_dispatch_paused,
+     * gptps_cancel_task_items and gptps_item_state - so an add-on that schedules or
+     * supervises work (a dashboard, a drain controller) can hold a type, sweep it, and
+     * ask why an item waits. Check struct_size first. */
+    gptps_status         (*set_task_dispatch_paused)(gptps *e, const char *task_name, int paused);
+    gptps_status         (*cancel_task_items)(gptps *e, const char *task_name, unsigned flags,
+                                              size_t *out_count);
+    gptps_status         (*item_state)(gptps *e, gptps_handle h, gptps_item_phase *out_phase,
+                                       gptps_wait_reason *out_reason);
 
     /* DELIBERATELY ABSENT, so the omissions read as decisions rather than oversights:
      *   open / open_ex / shutdown / step - engine LIFECYCLE is the host's. A module

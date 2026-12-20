@@ -14,7 +14,8 @@
  *   submit (plain and with policies: retries, a backoff that parks the retry in
  *   `delayed`, dead letter / requeue / drop), cancel (queued, admitted, and from
  *   inside a task body while others run), fail and retry, dead letters evicted past
- *   a small cap, re-drive of a drain and plain discard, pause / resume, clone,
+ *   a small cap, re-drive of a drain and plain discard, pause / resume (of intake and,
+ *   2.12, of dispatch, so held work), a whole type's cancel, clone,
  *   unregister in all three modes and re-register under the same name, shutdown and
  *   a fresh engine; and, with every allocation failing across one unregister, a
  *   type parked on e->retired that still owns dead letters, then their drain.
@@ -91,7 +92,7 @@ static void verify_public(gptps *e)
         q += ti.queued; run += ti.running; dead += ti.dead;
         for (r = e->registry; r && strcmp(r->name, ti.name_copy) != 0; r = r->next) { }
         if (!r) { ++fails; continue; }
-        if (ti.queued  != fifo_count_reg(&e->intake, r) + fifo_count_reg(&e->delayed, r) ||
+        if (ti.queued  != fifo_count_reg(&e->intake, r) + fifo_count_reg(&e->delayed, r) + r->held.count ||
             ti.running != fifo_count_reg(&e->ready, r) + fifo_count_reg(&e->running_items, r)
                           + fifo_count_reg(&e->done, r) ||
             ti.dead    != fifo_count_reg(&e->dead_letter, r)) {
@@ -100,7 +101,8 @@ static void verify_public(gptps *e)
         }
     }
     if (q != t.queued || run != t.running || dead > t.dead ||
-        t.dead != gptps_dead_letter_count(e) || t.delayed > t.queued) {
+        t.dead != gptps_dead_letter_count(e) || t.delayed > t.queued ||
+        t.paused != e->npaused || t.paused + t.delayed > t.queued) {
         if (g_bad++ < 10)
             printf("FAIL %s op %lu: totals q %llu/%llu run %llu/%llu dead %llu/%llu\n", g_leg, g_op,
                    (unsigned long long)q, (unsigned long long)t.queued,
@@ -235,15 +237,19 @@ static void one_op(gptps *e, int setup_ok, int threaded)
             if (gptps_submit_ex(e, tn, pl, 1, &o, &h) == GPTPS_OK) remember(h);
         } else if (gptps_submit(e, tn, pl, 1, &h) == GPTPS_OK) remember(h);
     } else if (k < 48) {                            /* cancel: queued, admitted or done */
-        (void)gptps_cancel(e, a_handle());
+        if (rnd(12) == 0)                           /* ... or a whole type's (ABI 2.12) */
+            (void)gptps_cancel_task_items(e, tn, rnd(2) ? GPTPS_CANCEL_RUNNING : 0u, NULL);
+        else
+            (void)gptps_cancel(e, a_handle());
     } else if (k < 72) {                            /* step (MANUAL) */
         size_t ran;
         if (!threaded) { unsigned n = 1 + rnd(3); while (n--) (void)gptps_step(e, &ran); }
     } else if (k < 77) {                            /* drain the dead letters */
         if (rnd(2)) (void)gptps_dead_letter_drain(e, redrive_cb, e);
         else        (void)gptps_dead_letter_drain(e, NULL, NULL);
-    } else if (k < 84) {                            /* pause / resume */
-        (void)gptps_set_task_enabled(e, tn, (int)rnd(2));
+    } else if (k < 84) {                            /* pause / resume: intake, or (2.12) dispatch */
+        if (rnd(2)) (void)gptps_set_task_enabled(e, tn, (int)rnd(2));
+        else        (void)gptps_set_task_dispatch_paused(e, rnd(8) ? tn : "svc", (int)rnd(2));
     } else if (k < 87) {                            /* the dead-letter cap, live */
         char v[8];
         snprintf(v, sizeof v, "%u", 1 + rnd(12));

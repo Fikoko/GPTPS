@@ -530,6 +530,22 @@ target_link_libraries(test_tag PRIVATE gptps)
 add_test(NAME tag COMMAND test_tag)
 set_tests_properties(tag PROPERTIES TIMEOUT 60)
 
+# The 2.12 control plane: a per-type dispatch pause, the per-type intake cap, cancelling
+# a type's items, and gptps_item_state's phase and wait reason; MANUAL and THREADED.
+add_executable(test_control_plane tests/test_control_plane.c)
+target_include_directories(test_control_plane PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_control_plane PRIVATE gptps)
+add_test(NAME control_plane COMMAND test_control_plane)
+set_tests_properties(control_plane PROPERTIES TIMEOUT 60)
+
+# A dispatch pause costs admission nothing per held item, and a resume is O(k log n):
+# a complexity gate on the shape of the curve, like delayed_perf.
+add_executable(test_pause_perf tests/test_pause_perf.c)
+target_include_directories(test_pause_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_pause_perf PRIVATE gptps)
+add_test(NAME pause_perf COMMAND test_pause_perf)
+set_tests_properties(pause_perf PROPERTIES TIMEOUT 120)
+
 add_executable(test_deadletter tests/test_deadletter.c) # dead-letter drain API
 target_include_directories(test_deadletter
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src

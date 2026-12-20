@@ -40,6 +40,7 @@ general-purpose**, pushing platform specifics into the HAL.
         │   queues:  intake → ready → (worker pool) → done      │
         │            delayed (by due time) running_items        │
         │            dead_letter (retained terminal failures)   │
+        │            held (per type, under a dispatch pause)    │
         │                                                      │
         │   executors:  INPROC | OOP (fork) | PROGRAM (exec)    │
         └───────────┬───────────────────────────┬──────────────┘
@@ -121,7 +122,11 @@ without deadlock or re-entrancy under the lock.
    restart, a constraint's DEFER, a `GPTPS_SUBMIT_NOT_BEFORE` start) in due order, on
    the same in-item treap as `intake`, so this reads its head and stops at the first
    item not due: O(1) when nothing is, O(log d) per item promoted, earliest due first
-   and FIFO among equal due times. Then **2b.**
+   and FIFO among equal due times. An item of a type whose dispatch is paused
+   (`gptps_set_task_dispatch_paused`, ABI 2.12) goes to that type's own `held` list
+   instead, out of the admission queue, so step 4 never walks, skips or reserves for
+   it; a resume puts each held item back in `intake` at the place it left (its
+   `intake_seq` is kept), O(log n) each. Then **2b.**
    step 1's retries join `delayed`, only now, so none is promotable in the pass that
    announced it: its `RETRIED` goes out (step 5) before any pass can admit it, even at
    zero backoff. One already due sets `more`, so the next pass runs at once.
@@ -138,7 +143,8 @@ without deadlock or re-entrancy under the lock.
    ends everything still queued or in backoff by its policy (`DEAD_LETTERED`, or
    `DROPPED` under drop, with `GPTPS_E_SHUTDOWN` and `GPTPS_EV_FLAG_SHUTDOWN`). Work in
    `delayed` that is not due until the deadline or after is ended that way at once,
-   since it could not run before the deadline anyway.
+   since it could not run before the deadline anyway, and so is work `held` by a
+   dispatch pause, which nothing resumes once stopping.
 7. **Sleep** — `cond_timedwait` until the nearest deadline/backoff, or `cond_wait`
    until signalled. (Steps 1–7 hold the lock continuously when no events were
    emitted, so no wakeup can be lost.)

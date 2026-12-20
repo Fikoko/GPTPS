@@ -115,6 +115,8 @@ priority        = 10                 # run resizes ahead of lower-priority work
 #                                    # kill (timeout, cancel, removal, shutdown); max 300000
 # stderr_tail_bytes = 4096           # the end of a failed run's stderr, on its FAILED
 #                                    # event and dead letter; max 65536, 0 = not captured
+# max_queued        = 1000           # 2.12: at most this many resizes waiting (queued,
+#                                    # backing off or held); past it a submit gets GPTPS_E_FULL
 
 [tasks.resize.resources]
 gpu = 1                              # each resize holds one of the two GPUs while it runs

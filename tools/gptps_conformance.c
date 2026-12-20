@@ -112,6 +112,9 @@ static int          p_settings_provisional(gptps *e, const char *k) { (void)e;(v
 static gptps_status p_settings_hold(gptps *e, int h) { (void)e;(void)h; if(!g_poisoned) g_poisoned="settings_hold"; return GPTPS_E_ABI; }
 static gptps_handle p_ctx_handle(const gptps_ctx *c) { (void)c; if(!g_poisoned) g_poisoned="ctx_handle"; return 0; }
 static uint64_t     p_ctx_tag(const gptps_ctx *c) { (void)c; if(!g_poisoned) g_poisoned="ctx_tag"; return 0; }
+static gptps_status p_set_task_dispatch_paused(gptps *e, const char *n, int p) { (void)e;(void)n;(void)p; if(!g_poisoned) g_poisoned="set_task_dispatch_paused"; return GPTPS_E_ABI; }
+static gptps_status p_cancel_task_items(gptps *e, const char *n, unsigned f, size_t *c) { (void)e;(void)n;(void)f;(void)c; if(!g_poisoned) g_poisoned="cancel_task_items"; return GPTPS_E_ABI; }
+static gptps_status p_item_state(gptps *e, gptps_handle h, gptps_item_phase *ph, gptps_wait_reason *w) { (void)e;(void)h;(void)ph;(void)w; if(!g_poisoned) g_poisoned="item_state"; return GPTPS_E_ABI; }
 
 /* emit_event has no public symbol (it is internal to the engine), so the harness
  * supplies a benign stand-in rather than the real thing. A plug-in that emits an
@@ -173,6 +176,9 @@ static void build_table(gptps_api_routines *t, size_t rung_size)
     SLOT(settings_hold,           gptps_settings_hold,           p_settings_hold);
     SLOT(ctx_handle,              gptps_ctx_handle,              p_ctx_handle);
     SLOT(ctx_tag,                 gptps_ctx_tag,                 p_ctx_tag);
+    SLOT(set_task_dispatch_paused, gptps_set_task_dispatch_paused, p_set_task_dispatch_paused);
+    SLOT(cancel_task_items,       gptps_cancel_task_items,       p_cancel_task_items);
+    SLOT(item_state,              gptps_item_state,              p_item_state);
 #undef SLOT
 }
 

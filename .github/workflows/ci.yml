@@ -478,7 +478,7 @@ jobs:
   # contract leaves (spurious and early wakeups, signals that wake everyone, a 16 ms
   # clock, late thread starts) - so the core is shown to need nothing more. A new
   # seed each run; the log names it, and GPTPS_CHAOS_SEED replays the same choices.
-  # The three *_perf gates are left out: they time the shape of a curve on the HAL's
+  # The *_perf gates are left out: they time the shape of a curve on the HAL's
   # own clock, which this HAL coarsens and perturbs on purpose, so there they measure
   # the chaos rather than the engine (one failed that way, at 3.33, on a loaded run).
   hal_chaos:

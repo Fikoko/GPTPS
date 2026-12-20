@@ -390,10 +390,11 @@ int main(void)
     CHECK(has_key(e, "stats.dead_letters_evicted"));
     CHECK(has_key(e, "scheduler.reserve_after_skips"));
 
-    /* a task adds its eleven knobs: six, the three process caps of ABI 2.6, and
-     * (1.10) the two PROGRAM numbers of ABI 2.7 */
+    /* a task adds its twelve knobs: six, the three process caps of ABI 2.6, (1.10)
+     * the two PROGRAM numbers of ABI 2.7, and the 2.12 intake cap */
     reg(e, "work");
-    CHECK(gptps_settings_count(e) == core_n + 11);
+    CHECK(gptps_settings_count(e) == core_n + 12);
+    CHECK(has_key(e, "tasks.work.max_queued"));
     CHECK(has_key(e, "tasks.work.timeout_seconds"));
     CHECK(has_key(e, "tasks.work.on_failure"));
     CHECK(has_key(e, "tasks.work.cpu_max_millicpus"));
@@ -402,7 +403,7 @@ int main(void)
     CHECK(has_key(e, "tasks.work.stop_grace_ms"));
     CHECK(has_key(e, "tasks.work.stderr_tail_bytes"));
     reg(e, "bulk");
-    CHECK(gptps_settings_count(e) == core_n + 22);
+    CHECK(gptps_settings_count(e) == core_n + 24);
     /* their ranges are the executor's caps: past them a value is refused, not clamped */
     CHECK(gptps_settings_set(e, "tasks.work.stop_grace_ms", "300000") == GPTPS_OK);
     CHECK(gptps_settings_set(e, "tasks.work.stop_grace_ms", "300001") != GPTPS_OK);

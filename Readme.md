@@ -185,8 +185,11 @@ calls `dlopen`, so it needs `-ldl`). Pick which add-ons get built with
 | `gptps_define_resource(e, name, budget)` · `gptps_set_task_resource_cost(e, name, res, n)` | declare a named admission budget (GPU/IO/seats/quota) and a task's per-item cost against it |
 | `gptps_submit(e, name, payload, len, &handle)` / `gptps_submit_ex(…, &opts, …)` | enqueue work (`_ex`: per-submit priority / policy / timeout / due time, and a start time through `gptps_submit_ext`) |
 | `gptps_cancel(e, handle)` | cancel one queued / in-flight item |
+| `gptps_cancel_task_items(e, name, flags, &n)` | cancel every waiting item of a type (`GPTPS_CANCEL_RUNNING`: the running ones too) |
+| `gptps_item_state(e, handle, &phase, &why)` | where an item is (queued / delayed / running / gone) and why it has not started |
 | `gptps_task_count/get_info/exists(e, …)` | enumerate / introspect registered task types |
-| `gptps_set_task_enabled(e, name, on)` | pause / resume a task type (reversible) |
+| `gptps_set_task_enabled(e, name, on)` | pause / resume a task type's intake (reversible) |
+| `gptps_set_task_dispatch_paused(e, name, on)` | hold / release a task type's queued work, still taking submits |
 | `gptps_clone_task(e, src, dst)` | duplicate a task type under a new name |
 | `gptps_unregister_task(e, name, flags)` | remove a task type (reject-if-busy / drain / cancel) |
 | `gptps_define_global/define_task_setting(e, …)` | declare a custom typed global / per-task setting |
@@ -487,6 +490,11 @@ gptps_engine_counts(e, &tot);                         /* engine-wide queued/dela
 uint64_t fl; gptps_task_flags(e, "resize", &fl);      /* GPTPS_TASK_* by name, race-free */
 
 gptps_set_task_enabled(e, "resize", 0);               /* pause: reject new submits, reversibly */
+gptps_set_task_dispatch_paused(e, "resize", 1);       /* hold: keep taking work, start none of it */
+gptps_settings_set(e, "tasks.resize.max_queued", "500");  /* its own intake cap: GPTPS_E_FULL past it */
+gptps_cancel_task_items(e, "resize", 0, &n);          /* cancel all of its waiting work */
+gptps_item_phase ph; gptps_wait_reason why;
+gptps_item_state(e, h, &ph, &why);                    /* QUEUED + GPTPS_WAIT_MEMORY, say */
 gptps_clone_task(e, "resize", "resize_hi");           /* duplicate, then retune the copy */
 gptps_unregister_task(e, "resize", GPTPS_REMOVE_DRAIN);   /* finish in-flight work, then remove */
 ```
@@ -497,6 +505,22 @@ gptps_unregister_task(e, "resize", GPTPS_REMOVE_DRAIN);   /* finish in-flight wo
   116 ms for a 64-row dashboard frame), and
   `gptps_engine_counts` gives the engine-wide totals the same way. A dashboard or a host
   can poll them as often as it likes.
+- **Two pauses** (ABI 2.12). `gptps_set_task_enabled(…, 0)` stops new work arriving and
+  lets the queue run; `gptps_set_task_dispatch_paused(…, 1)` keeps the queue filling and
+  starts none of it - a downstream is down, a maintenance window - until released. Held
+  work leaves the admission queue for a list of the type's own, so it holds back no other
+  type and costs admission nothing however deep it grows (`tests/test_pause_perf.c`); a
+  release puts it back where it was and starts it at once. It still counts as queued (and
+  as `gptps_engine_totals.paused`), and cancel, removal and shutdown end it as they end
+  queued work - shutdown at once, since it cannot start.
+- **Why is it waiting?** `gptps_item_state` answers in O(1) per handle: the slots are
+  full, its memory or a named resource does not fit, admission is reserved for a starving
+  item ahead, its type is held, or - waiting for a time - a constraint's DEFER, its start
+  time or a retry's backoff. `GPTPS_WAIT_NONE` for a queued item means it is next in line.
+- **Per-type intake cap** (ABI 2.12): `tasks.<name>.max_queued` (or
+  `gptps_task_def.max_queued`) refuses a type's submits with `GPTPS_E_FULL` once that many
+  of its items wait - so one lane that cannot drain does not take
+  `limits.max_intake_depth` from the others.
 - **Removal policy** (the `flags`): `GPTPS_REMOVE_REJECT_IF_BUSY` (default — refuse with
   `GPTPS_E_BUSY` while work is outstanding), `GPTPS_REMOVE_DRAIN` (stop new submits, let
   queued + in-flight finish, then free), or `GPTPS_REMOVE_CANCEL` (drop queued, cancel

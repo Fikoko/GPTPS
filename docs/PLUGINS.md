@@ -128,8 +128,13 @@ A task body in a plug-in reads its item's handle and tag through the host-table 
 `ctx_handle` and `ctx_tag` (2.12). They sit past `settings_hold`, so check
 `api->struct_size >= offsetof(gptps_api_routines, ctx_tag) + sizeof api->ctx_tag` in
 `setup` and decline with `GPTPS_E_ABI` (or do without) on an older host;
-`tests/addon_tag.c` is a minimal example, and `tools/gptps_conformance` has a 2.12 rung
-that hands a plug-in a table ending exactly there.
+`tests/addon_tag.c` is a minimal example, and `tools/gptps_conformance`'s 2.10 rung hands
+a plug-in a table ending just before them.
+
+The 2.12 control plane follows them: `set_task_dispatch_paused`, `cancel_task_items` and
+`item_state` - hold a type's queued work, sweep a type, and ask where an item is and why
+it waits. Check `api->struct_size >= offsetof(gptps_api_routines, item_state) + sizeof
+api->item_state` before using any of the three; an older host's table ends before them.
 
 A plug-in that measures something of its own names it under its namespace
 (`mytool.queue_depth`) and gives every value its method; MEASUREMENTS.md has the rules.
@@ -145,7 +150,9 @@ v1.4 `register_setting` · v1.8 `unregister_task`, `task_exists`, `define_global
 `now_ms`, `result_set_nocopy`, `task_setting_int`, `task_setting_str`, `submit`,
 `submit_ex`, `settings_get`, `settings_set`, `settings_watch`, `set_task_priority`,
 `strerror`, `version`, `set_scheduler_ex` · **2.8** `task_flags` (is a type a
-`GPTPS_TASK_SERVICE`, whose handle has a terminal event per run?), `event_measure`.
+`GPTPS_TASK_SERVICE`, whose handle has a terminal event per run?), `event_measure` ·
+**2.10** `settings_provisional`, `settings_hold` · **2.12** `ctx_handle`, `ctx_tag`,
+`set_task_dispatch_paused`, `cancel_task_items`, `item_state`.
 
 Deliberately absent, with reasons in the header: engine lifecycle
 (`open`/`shutdown`/`step`), the process-wide `set_allocator`/`set_log_sink`,

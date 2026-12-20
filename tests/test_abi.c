@@ -458,14 +458,44 @@ int main(void)
             typedef char hc_after[(offsetof(gptps_api_routines, ctx_handle) ==
                                    offsetof(gptps_api_routines, settings_hold) + sizeof(void (*)(void))) ? 1 : -1];
             typedef char ht_last[(offsetof(gptps_api_routines, ctx_tag) ==
-                                  offsetof(gptps_api_routines, ctx_handle) + sizeof(void (*)(void)) &&
-                                  offsetof(gptps_api_routines, ctx_tag) + sizeof(void (*)(void)) ==
-                                  sizeof(gptps_api_routines)) ? 1 : -1];
+                                  offsetof(gptps_api_routines, ctx_handle) + sizeof(void (*)(void))) ? 1 : -1];
             gptps_handle (*fh)(const gptps_ctx *) = gptps_ctx_handle;
             uint64_t (*ft)(const gptps_ctx *) = gptps_ctx_tag;
             (void)sizeof(se_tag); (void)sizeof(ev_tag); (void)sizeof(dl_tag); (void)sizeof(si_tag);
             (void)sizeof(ci_tag); (void)sizeof(hc_after); (void)sizeof(ht_last);
             CHECK(fh != NULL && ft != NULL && fh(NULL) == 0 && ft(NULL) == 0);
+        }
+        /* 2.12, the control plane: gptps_task_def appends max_queued after
+         * stderr_tail_bytes, starting past the 2.7 struct (uint64_t, so never in its tail
+         * padding); gptps_task_info appends dispatch_paused then max_queued after
+         * name_copy; gptps_engine_totals appends `paused` after `dead`; the host table
+         * appends set_task_dispatch_paused right after ctx_tag, then cancel_task_items,
+         * then item_state, the last member. */
+        {
+            typedef struct { char b[offsetof(gptps_task_def, stderr_tail_bytes) + sizeof(uint32_t)]; uint64_t align; } td_2_7_end;
+            typedef struct { char b[offsetof(gptps_task_info, name_copy) + GPTPS_TASK_NAME_MAX + 1]; uint64_t align; } ti_2_8_end;
+            typedef char td_maxq[(offsetof(gptps_task_def, max_queued) >= offsetof(td_2_7_end, align) &&
+                                  offsetof(gptps_task_def, max_queued) + sizeof(uint64_t) <= sizeof(gptps_task_def)) ? 1 : -1];
+            typedef char ti_paused[(offsetof(gptps_task_info, dispatch_paused) >= offsetof(ti_2_8_end, align) &&
+                                    offsetof(gptps_task_info, max_queued) > offsetof(gptps_task_info, dispatch_paused) &&
+                                    offsetof(gptps_task_info, max_queued) + sizeof(uint64_t) <= sizeof(gptps_task_info)) ? 1 : -1];
+            typedef char et_paused[(offsetof(gptps_engine_totals, paused) == offsetof(gptps_engine_totals, dead) + 8 &&
+                                    offsetof(gptps_engine_totals, paused) + 8 <= sizeof(gptps_engine_totals)) ? 1 : -1];
+            typedef char hd_after[(offsetof(gptps_api_routines, set_task_dispatch_paused) ==
+                                   offsetof(gptps_api_routines, ctx_tag) + sizeof(void (*)(void)) &&
+                                   offsetof(gptps_api_routines, cancel_task_items) ==
+                                   offsetof(gptps_api_routines, set_task_dispatch_paused) + sizeof(void (*)(void)) &&
+                                   offsetof(gptps_api_routines, item_state) ==
+                                   offsetof(gptps_api_routines, cancel_task_items) + sizeof(void (*)(void)) &&
+                                   offsetof(gptps_api_routines, item_state) + sizeof(void (*)(void)) ==
+                                   sizeof(gptps_api_routines)) ? 1 : -1];
+            gptps_status (*fp)(gptps *, const char *, int) = gptps_set_task_dispatch_paused;
+            gptps_status (*fc)(gptps *, const char *, unsigned, size_t *) = gptps_cancel_task_items;
+            gptps_status (*fs)(gptps *, gptps_handle, gptps_item_phase *, gptps_wait_reason *) = gptps_item_state;
+            (void)sizeof(td_maxq); (void)sizeof(ti_paused); (void)sizeof(et_paused); (void)sizeof(hd_after);
+            CHECK(fp != NULL && fc != NULL && fs != NULL);
+            CHECK(GPTPS_ITEM_GONE == 0 && GPTPS_ITEM_RUNNING == 3);
+            CHECK(GPTPS_WAIT_NONE == 0 && GPTPS_WAIT_BACKOFF == 8);
         }
         /* The ABI this file guards. A new minor appends something: add its guards
          * above, then move this. */
@@ -487,6 +517,7 @@ int main(void)
             FLAG(GPTPS_EV_FLAG_SHUTDOWN), FLAG(GPTPS_EV_FLAG_SELF_CANCELLED)
         };
         static const flag_def sched[] = { FLAG(GPTPS_SCHED_REPLACE), FLAG(GPTPS_SCHED_STABLE) };
+        static const flag_def cancel[] = { FLAG(GPTPS_CANCEL_RUNNING) };
         /* Internal, but the same word-of-bits shape: what an executor reports applied. */
         static const flag_def cap[] = {
             FLAG(GPTPS_CAP_CPU), FLAG(GPTPS_CAP_IO), FLAG(GPTPS_CAP_MEM_CG), FLAG(GPTPS_CAP_GRACE),
@@ -496,6 +527,7 @@ int main(void)
         check_bits("GPTPS_SUBMIT_*", submit, NELEM(submit));
         check_bits("GPTPS_EV_FLAG_*", evflag, NELEM(evflag));
         check_bits("GPTPS_SCHED_*", sched, NELEM(sched));
+        check_bits("GPTPS_CANCEL_*", cancel, NELEM(cancel));
         check_bits("GPTPS_CAP_*", cap, NELEM(cap));
         /* The task flags live in a uint64_t; the others in 32-bit words. */
         CHECK((GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_POLICY | GPTPS_SUBMIT_TIMEOUT_MS |
@@ -505,6 +537,7 @@ int main(void)
         check_family_complete(GPTPS_PUBLIC_HEADER, "GPTPS_SUBMIT_", NULL, submit, NELEM(submit));
         check_family_complete(GPTPS_PUBLIC_HEADER, "GPTPS_EV_FLAG_", NULL, evflag, NELEM(evflag));
         check_family_complete(GPTPS_PUBLIC_HEADER, "GPTPS_SCHED_", NULL, sched, NELEM(sched));
+        check_family_complete(GPTPS_PUBLIC_HEADER, "GPTPS_CANCEL_", NULL, cancel, NELEM(cancel));
 #else
         (void)task_skip;
         printf("FAIL built without GPTPS_PUBLIC_HEADER: cannot check the flag lists are complete\n");
