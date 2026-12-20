@@ -1395,6 +1395,9 @@ static void dq_on_event(const gptps_event *ev, void *ud)
      * gptps_dq_submit, gptps_dq_recover and trial_next deliver it on their own
      * thread while they hold dq->mu. */
     if (ev->kind == GPTPS_EV_QUEUED || ev->kind == GPTPS_EV_RETRIED) return;
+    /* ...nor for these, which journal nothing: SAMPLE, and a body's PROGRESS (ABI 2.12),
+     * which may come every 100 ms from each running body - not worth the lock. */
+    if (ev->kind == GPTPS_EV_SAMPLE || ev->kind == GPTPS_EV_PROGRESS) return;
     apx_mutex_lock(&dq->mu);
     rc = find_open(dq, ev->handle);
     if (rc) {

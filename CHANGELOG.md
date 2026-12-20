@@ -181,6 +181,12 @@ the release version and is documented in `include/gptps.h`.
   ctx. Plug-ins reach it through the new last host-table slot `progress`.
   **`tests/test_progress.c`** covers order, rate limit, a flood, per-attempt limits,
   no observers and THREADED delivery.
+- **The add-ons ignore event kinds they keep nothing of.** `gptps_stats` drops any kind
+  that is not part of an item's life (or SAMPLE) before its lock - an unknown kind for a
+  handle it did not hold used to take a table entry as a live event - and the TUI does
+  the same; `gptps_durable_queue` skips SAMPLE and PROGRESS without its lock.
+  `tests/test_stats_unit.c` holds stats to it.
+
 ### Changed
 
 - **perf(engine): the delayed queue is kept in due order.** Retries in backoff, REQUEUE

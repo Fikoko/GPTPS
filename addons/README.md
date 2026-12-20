@@ -224,7 +224,7 @@ anything a prior run left pending.
 - **Set-aside runs** (ABI 2.12): a `GPTPS_EV_SNOOZED` - the body snoozed, or the item
   was preempted - closes the run as a `FAILED` does (the record is no longer in flight,
   so a crash before its next run is not counted against it) and leaves the record open:
-  the item runs again.
+  the item runs again. A body's `GPTPS_EV_PROGRESS` journals nothing and takes no lock.
 - **Journaling does not stall the engine.** Only the submitting thread waits for the
   disk: no lock the engine's threads need is held across the fsync, and submits made at
   the same time share one fsync (group commit). To journal many items from one thread,
@@ -599,6 +599,9 @@ gptps_stats_task(st, "resize", &c);                 // one task type
   handle. It takes a run-time sample, moves the handle from in flight back to pending,
   and starts its next queue wait; it is no failure and counts in no total. An attempt
   pending on `gptps_complete` stays in flight until it completes.
+- **Progress** (ABI 2.12): a body's `GPTPS_EV_PROGRESS` moves nothing, and neither does
+  any kind the add-on does not know - they are dropped before the lock, so a later
+  engine's kind can never take a handle-table entry as if it were a live event.
 - **Cost:** one lock and one hash lookup per event, plus a hashed task-row lookup (FNV-1a,
   one probe and one compare, whatever the number of types) on a handle's first event.
   The event path allocates nothing (1.12): the task rows, the handle table and the
@@ -752,7 +755,8 @@ enabled automatically). Panes/metrics:
   two journals merged by time: **PROBLEMS** (`FAILED`, `RETRIED`, `DEAD_LETTERED`,
   `DROPPED`, each with why) and **ACTIVITY** (`QUEUED`, `STARTED`, `FINISHED`, and the
   2.12 `SNOOZED` that ends a run set aside - it leaves the in-flight gauge and counts as
-  no failure; 24 bytes a record), so the lifecycle flood of a busy engine never pushes a failure out. Each
+  no failure; 24 bytes a record; a body's 2.12 `PROGRESS` and any kind it does not know
+  are left out), so the lifecycle flood of a busy engine never pushes a failure out. Each
   journal is sized on its own (`cfg.recent_lines` / `cfg.activity_lines`, at runtime
   `gptps_tui_set_recent`, `tui.recent`, `tui.activity`: 0..4096, 0 = off and freed), and
   what was overwritten before any frame showed it is counted exactly by sequence number

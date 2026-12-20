@@ -1000,12 +1000,24 @@ static stats_slot *st_grow_on_event(gptps_stats *s, const gptps_event *ev, st_wa
     return gone;
 }
 
+/* The kinds an item's life is made of, and SAMPLE, whose measurements are folded. Any
+ * other kind - PROGRESS (ABI 2.12), a body's own report, and whatever a later engine
+ * adds - moves nothing here, and must not: an unknown kind for a handle the table does
+ * not hold would otherwise take an entry, or a refused span's place, as a live event. */
+static int st_kind_known(int k)
+{
+    return k == GPTPS_EV_QUEUED || k == GPTPS_EV_STARTED || k == GPTPS_EV_FINISHED ||
+           k == GPTPS_EV_FAILED || k == GPTPS_EV_RETRIED || k == GPTPS_EV_DEAD_LETTERED ||
+           k == GPTPS_EV_DROPPED || k == GPTPS_EV_SAMPLE || k == GPTPS_EV_SNOOZED;
+}
+
 static void stats_observe(const gptps_event *ev, void *ud)
 {
     gptps_stats *s = (gptps_stats *)ud;
     stats_slot *gone = NULL;
     st_warns w;
     if (!ST_FLAG_GET(&s->on)) return;           /* switched off: not even the lock */
+    if (!st_kind_known((int)ev->kind)) return;  /* nor for a kind it keeps nothing of */
     w.n = 0;
     apx_mutex_lock(&s->mu);
     if (s->on && s->grow_ev && st_live(s) >= s->live_cap) gone = st_grow_on_event(s, ev, &w);

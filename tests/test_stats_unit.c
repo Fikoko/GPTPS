@@ -1277,6 +1277,28 @@ static void test_storm_grow(void)
 }
 #endif
 
+/* ABI 2.12: a body's PROGRESS, and any kind the add-on does not know, moves nothing - not
+ * for a handle it tracks (a running one stays running), nor for one it does not hold,
+ * which must not take an entry as a live event would. */
+static void test_unknown_kinds(void)
+{
+    gptps_stats *s = mk(8, 4, 4, 1);
+    gptps_stats_counters c;
+    CHECK(s != NULL); if (!s) return;
+    emit(s, GPTPS_EV_QUEUED, "p", 1, 0);
+    emit(s, GPTPS_EV_STARTED, "p", 1, 1);
+    emit(s, GPTPS_EV_PROGRESS, "p", 1, 2);
+    emit(s, GPTPS_EV_PROGRESS, "p", 99, 2);           /* a handle it never saw */
+    emit(s, (gptps_event_kind)(GPTPS_EV_PROGRESS + 7), "p", 98, 2);   /* a later engine's kind */
+    CHECK(st_live(s) == 1 && tab_find(s, 99) == NULL && tab_find(s, 98) == NULL);
+    c = total(s);
+    CHECK(c.in_flight == 1 && c.pending == 0);
+    emit(s, GPTPS_EV_FINISHED, "p", 1, 3);
+    c = total(s);
+    CHECK(c.in_flight == 0 && c.finished == 1 && st_live(s) == 0);
+    gptps_stats_close(s);
+}
+
 int main(void)
 {
     log_end();                                        /* WARNs not under test stay off stderr */
@@ -1295,6 +1317,7 @@ int main(void)
     test_grow_on_event();
     test_burst_grow();
     test_untracked_live();
+    test_unknown_kinds();
 #if !defined(_WIN32)
     test_storm();
     test_storm_grow();

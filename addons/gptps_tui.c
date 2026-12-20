@@ -1526,6 +1526,10 @@ static void tui_on_event(const gptps_event *ev, void *ud)
     /* A running job's samples (measure.sample_ms) are not part of any item's life: they
      * would only flood the log. The peak column reads the attempts' own measurements. */
     if (ev->kind == GPTPS_EV_SAMPLE) return;
+    /* Nor is a body's progress report (ABI 2.12), nor a kind a later engine adds: none
+     * of them moves a handle, and trk_event would give an unknown kind for a handle it
+     * does not hold a live slot, as if it had started. */
+    if (ev->kind > GPTPS_EV_SNOOZED) return;
     mu_lock(&t->mu);
     t->gen++;
     /* Something changed. The first change after a frame wakes a live loop that waits in
@@ -1657,6 +1661,7 @@ static const char *kind_str(int k)
         case GPTPS_EV_DROPPED:       return "DROPPED";
         case GPTPS_EV_SAMPLE:        return "SAMPLE";
         case GPTPS_EV_SNOOZED:       return "SNOOZED";
+        case GPTPS_EV_PROGRESS:      return "PROGRESS";
         default:                     return "?";
     }
 }
