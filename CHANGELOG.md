@@ -214,6 +214,27 @@ the release version and is documented in `include/gptps.h`.
   difference: items that fall due in the same pass are now promoted earliest due first
   rather than in the order they were parked, which shows only between items of equal
   priority or score.
+- **perf(engine): admission remembers that nothing fits.** When memory or a named
+  resource, not slots, was what bound, every dispatcher pass - one per submit, start,
+  completion and cancel - walked all of intake to find that nothing fit: O(n) a pass
+  for nothing, so 80k queued items cost 4.2 s of dispatcher time, quadratic. A pass
+  that walks intake to the end without a fit now records it, with a lower bound of the
+  queued items' memory, and later passes skip the walk until something can change the
+  answer: a release, an arrival that fits (or can never fit), or a change of the rules -
+  `limits.max_memory_bytes`, a resource's budget or a type's cost, a new resource, a
+  dispatch pause or resume, a removal, a new scheduler, shutdown. A queue saturated by
+  memory now costs O(1) a pass and drains at O(1) an item when memory alone binds. The
+  admission walk also no longer restarts from the head after each decision: a pass that
+  DEFERs, DENYs or admits k items behind s that do not fit costs O(s + k) to find them,
+  not O(k*s). Admission order is unchanged (`tests/test_admission_order.c`); the new
+  `tests/test_saturation_perf.c` gates both shapes, and `tests/test_admission_memo.c`
+  drives every change on the list into a blocked engine and re-proves the memo by the
+  walk after every step.
+- **perf(engine): a submit does not wake a saturated dispatcher.** Every submit
+  signalled the dispatcher, which with every slot taken - or nothing fitting - woke, ran
+  a pass and admitted nothing, once per submit. Such a submit now leaves it asleep:
+  whatever ends the saturation (a completion, a slot let go, a release, a setting) wakes
+  it itself. MANUAL mode and `gptps_next_wake_ms` are unchanged.
 - **perf(engine): a removal waiting for its type to drain no longer walks the queues.**
   `gptps_unregister_task` in DRAIN (or a THREADED CANCEL waiting for in-flight work)
   re-counted the type's live items by walking intake, delayed, ready, done and running

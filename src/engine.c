@@ -430,6 +430,16 @@ struct gptps {
      * drain - it keeps its reservation for as long as it is up - so the starvation
      * guard leaves it out of "can `top` fit once running work drains". */
     uint64_t       svc_mem;        /* DISPATCHER-ONLY */
+    /* The admission memo (see "the admission memo"): what step 4 last proved about
+     * intake, valid while adm_epoch == fit_epoch. All under e->m. */
+    uint64_t       fit_epoch;      /* bumped by every change to what an item is judged against */
+    uint64_t       adm_epoch;      /* fit_epoch when the memo was taken; != fit_epoch: no memo */
+    uint64_t       adm_min_mem;    /* a lower bound of every intake item's mem_bytes */
+    int            adm_blocked;    /* no intake item fits the ledger as it now stands */
+#ifdef GPTPS_COUNTS_CHECK
+    unsigned       adm_bad;        /* test-only: a memo that was wrong when a pass trusted it */
+    unsigned long  passes;         /* test-only: engine_pass calls, to count dispatcher wakes */
+#endif
     /* One line engine_pass composed under the lock for the caller to log with the
      * lock released (guard_log_flush); "" = none. */
     char           guard_msg[512];
@@ -967,12 +977,15 @@ static void tq_unlink(gptps_fifo *q, gptps_item **root, gptps_item *it)
 
 static void intake_reindex(gptps *e) { tq_reindex(&e->intake, &e->intake_root); }
 
+static void adm_arrival(gptps *e, const gptps_item *it);   /* with "the admission memo" */
+
 /* Put `it` into intake at its place in admission order: after every item that goes
  * before it, which keeps equal scores in submission order. O(log n). */
 static void intake_insert(gptps *e, gptps_item *it)
 {
     it->intake_seq = ++e->intake_seq;                    /* the tie-break; also the heap key's seed */
     tq_insert(&e->intake, &e->intake_root, intake_before, it);
+    adm_arrival(e, it);
 }
 
 static void intake_unlink(gptps *e, gptps_item *it) { tq_unlink(&e->intake, &e->intake_root, it); }
@@ -991,6 +1004,7 @@ static gptps_item *intake_pop(gptps *e)
 static void intake_reinsert(gptps *e, gptps_item *it)
 {
     tq_insert(&e->intake, &e->intake_root, intake_before, it);
+    adm_arrival(e, it);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1146,15 +1160,35 @@ static void pend_to_done(gptps *e, gptps_item *it)
 }
 
 static const char *item_name(const gptps_item *it);
-/* Wake the dispatcher: something changed that a pass should look at. Every such wake
- * goes through here, so it also marks the engine poked for gptps_next_wake_ms - in
- * MANUAL mode, where no dispatcher sleeps on cv_disp, that mark is the whole point:
- * it is how a tickless host learns a submit, a completion, a cancel or a setting
- * wants a step before any timer does. e->m held. */
-static void disp_wake(gptps *e)
+/* Wake the dispatcher for work the admission memo already accounts for: an arrival
+ * (adm_arrival judged it), a completion, a slot let go, a start, a cancel. None of
+ * these can make a waiting item fit that did not - what a completion gives back is
+ * given back by ledger_release, which tells the memo itself, and taking an item out
+ * of a queue frees nothing another needs - so they leave the memo standing. Every
+ * wake goes through here, so it also marks the engine poked for gptps_next_wake_ms -
+ * in MANUAL mode, where no dispatcher sleeps on cv_disp, that mark is the whole
+ * point: it is how a tickless host learns a submit, a completion, a cancel or a
+ * setting wants a step before any timer does. e->m held. */
+static void disp_poke(gptps *e)
 {
     e->wake_poked = 1;
     gptps_cond_signal(e->cv_disp);
+}
+
+/* Something changed that admission judges items against, or may have: a budget, a
+ * cost, the set of resources, the registry, the ordering seam. What step 4 last
+ * proved about intake no longer holds, so the next pass walks it afresh. e->m held. */
+static void fit_changed(gptps *e) { e->fit_epoch += 1; }
+
+/* Wake the dispatcher: something changed that a pass should look at. This is the
+ * default, and it forgets the admission memo, because a caller outside the hot paths
+ * above - a setting's write, a pause or resume, a removal, a new seam - is exactly
+ * where a budget or a cost moves; a wake that forgot to say so would leave admission
+ * stalled behind a stale "nothing fits". Forgetting costs one walk of intake. */
+static void disp_wake(gptps *e)
+{
+    fit_changed(e);
+    disp_poke(e);
 }
 
 static void emit_now(gptps *e, gptps_event_cb cb, void *ud, const gptps_pending_ev *p);
@@ -1193,7 +1227,7 @@ static void pend_close(gptps *e, gptps_item *it, const gptps_pending_ev *p)
     fifo_remove(&e->running_items, it);
     fifo_push(&e->done, it);
     e->completing -= 1;
-    disp_wake(e);
+    disp_poke(e);
     gptps_cond_broadcast(e->cv_drain);     /* a removal, or a MANUAL shutdown, may wait on it */
 }
 
@@ -1921,7 +1955,7 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
                  * detach - so admission can use the slot at once. */
                 it->slot_freed = 1;
                 e->running -= 1;
-                disp_wake(e);
+                disp_poke(e);
                 gptps_mutex_unlock(e->m);
                 return GPTPS_PENDING;          /* no event: the attempt is still open */
             } else {
@@ -2233,19 +2267,19 @@ static void *worker_main(void *arg)
              * spin forever and hang the drain). */
             it->outcome = GPTPS_E_CANCELLED;
             fifo_push(&e->done, it);
-            disp_wake(e);
+            disp_poke(e);
             continue;                       /* lock still held; loop top re-checks ready */
         }
         if (it->preempt) {
             /* preempted before it started (gptps_cancel_ex): back to the queue
              * through the done-drain, which gives back what admission reserved */
             item_give_back(e, it);
-            disp_wake(e);
+            disp_poke(e);
             continue;
         }
         cb = e->ev_cb; ud = e->ev_ud;      /* snapshot callback under the lock */
         item_start(e, it);
-        disp_wake(e);     /* let dispatcher track the new deadline */
+        disp_poke(e);     /* let dispatcher track the new deadline */
         gptps_mutex_unlock(e->m);
 
         eff = execute(e, it, cb, ud, w->idx);
@@ -2255,7 +2289,7 @@ static void *worker_main(void *arg)
         fifo_remove(&e->running_items, it);
         it->outcome = eff;
         fifo_push(&e->done, it);
-        disp_wake(e);
+        disp_poke(e);
     }
     gptps_mutex_unlock(e->m);
     if (e->worker_stop) e->worker_stop((uint32_t)w->idx, e->worker_user);   /* its last act */
@@ -2419,6 +2453,96 @@ static int res_never_fits(const gptps *e, const gptps_item *it)
     return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/* the admission memo                                                        */
+/* ------------------------------------------------------------------------- */
+/* Step 4 looks for the first intake item that fits the live budget. When the head
+ * fits that is O(1); when memory or a named resource, not slots, is what binds, the
+ * walk passes every item that does not fit, and when NOTHING fits it walks all of
+ * intake and admits nothing. A pass runs on every submit, start, completion and
+ * cancel, so an engine saturated by memory with n items queued paid O(n) a pass for
+ * nothing: 80k such submits cost 4.2 s of dispatcher time, quadratic, where the same
+ * queue bound by slots cost 165 ms (tests/test_admission_memo.c gates the shape).
+ *
+ * So step 4 remembers what it proved. A walk that reaches the end of intake with
+ * nothing fitting (and nothing stranded) records that, with a lower bound of every
+ * queued item's mem_bytes, and the epoch of what items are judged against:
+ *
+ *   adm_blocked   nothing in intake fits the ledger as it now stands. While it holds
+ *                 a pass skips the walk: O(1), not O(n).
+ *   adm_min_mem   no intake item declares less memory. A pass in which even that
+ *                 cannot fit beside what is reserved skips the walk too - which is what
+ *                 keeps a drain O(1) an item: one completion frees one item's worth,
+ *                 the head takes it, and the rest is known not to fit without a look.
+ *
+ * Fit is monotone in the ledger: admitting reserves more, so it never makes an item
+ * fit that did not, and only giving back or a change of the rules can. So the memo is
+ * kept, not re-proved, through everything else, and dropped by exactly these:
+ *
+ *   - ledger_release (any give-back: the done-drain, a detach): clears adm_blocked;
+ *     adm_min_mem is still a lower bound.
+ *   - an arrival (adm_arrival, from intake_insert / intake_reinsert: a submit, a
+ *     promotion from `delayed` - a retry, a REQUEUE cycle, a service restart, a
+ *     constraint's DEFER coming back - or a dispatch resume) is judged alone, O(1+R):
+ *     it lowers adm_min_mem, clears adm_blocked if it fits, and if it can never fit
+ *     drops the memo, so the walk dead-letters it as it would have.
+ *   - fit_changed (bumps fit_epoch; every disp_wake does it): max_memory_bytes, a
+ *     resource's budget, a type's resource cost, a new resource, a dispatch pause or
+ *     resume, a removal, a new scheduling seam, a shutdown. A budget lowered is also
+ *     how a queued item becomes stranded, so a walk must look for those afresh.
+ *
+ * Not on the list, and why: taking an item out of intake (cancel, a constraint's DEFER
+ * or DENY, a stranded dead letter, an admission, a pause) frees nothing anyone else
+ * needs; and a scheduler hook re-scoring every pass changes the order, while "nothing
+ * fits" is a fact about the set. A wake that needs none of this goes through
+ * disp_poke; any other through disp_wake, which drops the memo - a wake that is unsure
+ * costs one walk, never a stall. tests/test_counts.c re-proves the memo by the walk
+ * after every operation (adm_check), and tests/test_admission_memo.c drives each
+ * event above into an engine the memo had declared blocked.
+ *
+ * What is left is the walk past items that do not fit to one that does, O(s) for s
+ * skipped. That is a search, not a pop: with memory and R resources a fit is a
+ * dominance query, for which no ordered structure answers "the first that fits" below
+ * a walk in general. */
+static int adm_memo(const gptps *e) { return e->adm_epoch == e->fit_epoch; }
+
+/* `it` has just entered intake: keep the memo true of it. e->m held. */
+static void adm_arrival(gptps *e, const gptps_item *it)
+{
+    if (!adm_memo(e)) return;
+    if (res_never_fits(e, it)) { fit_changed(e); return; }   /* the walk dead-letters it */
+    if (it->cost.mem_bytes < e->adm_min_mem) e->adm_min_mem = it->cost.mem_bytes;
+    if (e->adm_blocked && e->reserved_mem + it->cost.mem_bytes <= e->limits.max_memory_bytes &&
+        res_fits(e, it))
+        e->adm_blocked = 0;
+}
+
+/* Does the memo prove that no intake item fits now (and none is stranded)? Then step
+ * 4 has nothing to walk for. e->m held. */
+static int adm_none_fits(const gptps *e)
+{
+    if (!adm_memo(e)) return 0;
+    if (e->adm_blocked) return 1;
+    return e->reserved_mem > e->limits.max_memory_bytes ||
+           e->adm_min_mem > e->limits.max_memory_bytes - e->reserved_mem;
+}
+
+#ifdef GPTPS_COUNTS_CHECK
+/* Test-only: when the memo says nothing fits, walk intake and count the items that
+ * do - or are stranded - which it would have hidden from step 4. 0 when it is true. */
+static unsigned adm_check(const gptps *e)
+{
+    const gptps_item *it;
+    unsigned bad = 0;
+    if (!adm_none_fits(e)) return 0;
+    for (it = e->intake.head; it; it = it->next)
+        if (res_never_fits(e, it) ||
+            (e->reserved_mem + it->cost.mem_bytes <= e->limits.max_memory_bytes && res_fits(e, it)))
+            ++bad;
+    return bad;
+}
+#endif
+
 /* Does this admitted item hold its reservation for as long as it is up? */
 static int item_is_service(const gptps_item *it) { return it->reg && it->reg->service; }
 
@@ -2428,6 +2552,7 @@ static int item_is_service(const gptps_item *it) { return it->reg && it->reg->se
  * in its place. e->m held. */
 static void ledger_release(gptps *e, gptps_item *it)
 {
+    e->adm_blocked = 0;                              /* what it gives back may fit a waiting item */
     e->reserved_mem -= it->cost.mem_bytes;
     if (it->slot_freed) it->slot_freed = 0; else e->running -= 1;
     if (item_is_service(it)) e->svc_mem -= it->cost.mem_bytes;
@@ -2546,8 +2671,14 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
     uint64_t held_mem = 0;  /* ... and their memory (a saturating sum) from any work */
     int64_t held_score = 0; /* ... the highest of them outranks (its sched_score) */
     int past_grace = 0;     /* shutting down and the grace is over: admit nothing (3b) */
+    gptps_item *from;       /* step 4: where the fit walk resumes ... */
+    gptps_item *gfrom;      /* ... and where the starvation guard's does */
+    uint64_t scan_min = UINT64_MAX;   /* step 4: the least mem_bytes the walk has passed */
 
     e->wake_poked = 0;      /* this pass looks at whatever a poke announced */
+#ifdef GPTPS_COUNTS_CHECK
+    e->passes += 1;
+#endif
 
         /* 1) drain completed: release budget, then retry / terminal decision.
          * Bounded by the event buffer: an item left in `done` is picked up by the
@@ -2974,6 +3105,20 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
             intake_resort(e);   /* the keys just changed, so the order has to be rebuilt */
         }
         e->reserve_h = 0;   /* this pass decides it afresh (gptps_item_state) */
+        /* The walk does not restart from the head after each decision. Everything it
+         * passed did not fit, and still does not: admitting only reserves more, and a
+         * DEFER, a DENY or a stranded dead letter takes one item out and changes no
+         * budget. Nor did it pass anything stranded, and nothing in a pass lowers a
+         * budget. So the first item that fits, or is stranded, is never ahead of where
+         * the last decision was made, and the walk picks up there: a pass making k
+         * decisions behind s items that do not fit costs O(s + k), where restarting
+         * cost O(k*s) - a constraint DEFERring a run of fitting items behind a blocked
+         * head paid the whole of s for each. The guard's walk resumes likewise across a
+         * DEFER or a DENY, which change no skip count and nothing it tests; an
+         * admission charges every item ahead of it a skip, so after one the guard looks
+         * again from the head - O(s), like the charging itself. The decisions, and so
+         * the order (tests/test_admission_order.c), are the ones restarting made. */
+        from = gfrom = e->intake.head;
         while (!past_grace && e->intake.head && e->running < e->limits.max_concurrent_tasks) {
             gptps_item *best = NULL, *cur;
             gptps_item *top = e->intake.head;            /* ordered intake: the head IS `top` */
@@ -2986,9 +3131,19 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
              * oldest at that score) - the item the old full-queue scan picked. Walking
              * only as far as that item is what makes admission O(1) in the common case
              * where the head fits, instead of O(queue depth) per admitted item. */
+            if (adm_none_fits(e)) {
+                /* The memo proves the walk would find nothing ("the admission memo").
+                 * One that holds after an admission is "nothing fits" for now too. */
+#ifdef GPTPS_COUNTS_CHECK
+                e->adm_bad += adm_check(e);
+#endif
+                e->adm_blocked = 1;
+                break;
+            }
             {
                 gptps_item *stranded = NULL;
-                for (cur = e->intake.head; cur; cur = cur->next) {
+                for (cur = from; cur; cur = cur->next) {
+                    if (cur->cost.mem_bytes < scan_min) scan_min = cur->cost.mem_bytes;
                     if (res_never_fits(e, cur)) { stranded = cur; break; }
                     if (e->reserved_mem + cur->cost.mem_bytes <= e->limits.max_memory_bytes &&
                         res_fits(e, cur)) { best = cur; break; }
@@ -2999,6 +3154,8 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                      * gone before the next scan. Same shape as the DENY path below;
                      * like it, stop while the item is still queued if pend[] is full. */
                     if (npend >= GPTPS_PENDING_CAP) { more = 1; break; }
+                    from = stranded->next;
+                    if (gfrom == stranded) gfrom = from;
                     intake_unlink(e, stranded);
                     stranded->outcome = GPTPS_E_BUDGET;
                     pend[npend].kind = GPTPS_EV_DEAD_LETTERED; pend[npend].handle = stranded->handle;
@@ -3007,11 +3164,19 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                     pend[npend].tag = stranded->tag; pend[npend].due = stranded->due_ms;
                     pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0; pend[npend].flags = 0; ++npend;
                     dead_letter_push(e, stranded);
-                    continue;                            /* rescan: the head may have changed */
+                    continue;                            /* on from where it stood */
                 }
             }
 
-            if (!best) break;                            /* nothing fits the live budget now */
+            if (!best) {
+                /* Nothing fits the live budget now - and every item in intake was
+                 * walked in this pass, the ones ahead of `from` before the last
+                 * decision. That is the memo: kept until something can change it. */
+                e->adm_epoch   = e->fit_epoch;
+                e->adm_min_mem = scan_min;
+                e->adm_blocked = 1;
+                break;
+            }
             /* Keep back for 2b's due retries what they would have taken had they
              * been promoted in this pass. In intake they would sit ahead of every
              * item they outrank (intake_insert puts an item after all of score >=
@@ -3057,13 +3222,15 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                  * type (guard_log_flush). The walk covers only the items the scan
                  * above already passed. */
                 gptps_item *reserve_for = NULL;
-                for (cur = top; cur != best; cur = cur->next) {
+                for (cur = gfrom; cur != best; cur = cur->next) {
                     if (cur->skips < e->reserve_after_skips) continue;
                     if (guard_can_drain_to_fit(e, cur)) { reserve_for = cur; break; }
                     guard_note_unreservable(e, cur);
                 }
                 if (reserve_for) { e->reserve_h = reserve_for->handle; break; }
             }
+            /* whatever is decided for `best`, both walks go on from past it */
+            from = gfrom = best->next;
 
             dec = run_constraints(e, best, &retry_after); /* consulted only on the chosen item */
             if (dec == GPTPS_DEFER) {
@@ -3108,6 +3275,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
             for (cur = top; cur != best; cur = cur->next)   /* charge every skipped higher-ranked item */
                 if (cur->skips != UINT32_MAX) cur->skips += 1;
             intake_unlink(e, best);
+            gfrom = e->intake.head;                      /* the skips just changed: see above */
             e->reserved_mem += best->cost.mem_bytes;
             e->running      += 1;
             if (item_is_service(best)) e->svc_mem += best->cost.mem_bytes;
@@ -3844,6 +4012,7 @@ static gptps_status open_engine(const gptps_config *cfg, gptps **out_engine)
     e->ready.id  = GPTPS_Q_READY;    e->running_items.id = GPTPS_Q_RUNNING;
     e->done.id   = GPTPS_Q_DONE;     e->dead_letter.id = GPTPS_Q_DEAD;
     e->pending.id = GPTPS_Q_PENDING;
+    e->fit_epoch = 1;                /* adm_epoch is 0: no memo until a pass takes one */
     e->reserve_after_skips = GPTPS_RESERVE_AFTER;
     e->shutdown_grace_ms   = GPTPS_SHUTDOWN_GRACE_MS_DEFAULT;
     e->max_dead_letters    = GPTPS_MAX_DEAD_LETTERS_DEFAULT;
@@ -5441,6 +5610,9 @@ gptps_status gptps_define_resource(gptps *e, const char *name, uint64_t budget)
             e->resources[ri].addon = addon;
             for (r = e->registry; r; r = r->next) r->res_cost[ri] = 0;
             e->nres += 1;
+            /* Every type costs 0 of it, so nothing fits less - but a new dimension
+             * is what admission judges by now, and the memo was taken without it. */
+            fit_changed(e);
             nm = NULL;                      /* the engine's, until shutdown */
             if (bx) { bx->ri = ri; res_cell_publish(e, bx, &e->res_cells); bx = NULL; }
             while ((x = costs) != NULL) {
@@ -5600,6 +5772,8 @@ static unsigned counts_verify(gptps *e)
         }
         if (held != e->npaused) ++bad;
     }
+    /* and the admission memo: now, and whenever a pass trusted it */
+    bad += adm_check(e) + e->adm_bad;
     return bad;
 }
 #endif
@@ -6041,6 +6215,7 @@ static gptps_status unregister_task(gptps *e, const char *task_name, unsigned fl
             fifo_detach_reg_admitted(e, &e->done,  r, &dropped);
             fifo_detach_reg_admitted(e, &e->pending, r, &dropped);   /* the treap: rebuilt by its unlinks */
             index_drop_list(e, &dropped);   /* drained below, without the lock */
+            fit_changed(e);   /* as THREADED's disp_wake does: a removal is a registry change */
         } else if (reg_live_refs(r) > 0) {
             gptps_mutex_unlock(e->m);     /* DRAIN/REJECT: step the queue empty first, then remove */
             return GPTPS_E_BUSY;
@@ -7303,6 +7478,7 @@ static gptps_status submit_internal(gptps *e, const char *task_name,
     uint64_t nb_in = 0;         /* ... its not_before_in_ms */
     int tg = 0;                 /* GPTPS_SUBMIT_TAG applies */
     uint64_t tag = 0;           /* ... its tag */
+    int quiet = 0;              /* no pass could admit it: leave the dispatcher asleep */
 
     if (!e || !task_name) return GPTPS_E_INVAL;
     if (opts && opts->struct_size < GPTPS_SUBMIT_OPTIONS_MIN_SIZE) return GPTPS_E_INVAL; /* ABI: append-safe floor */
@@ -7473,10 +7649,19 @@ static gptps_status submit_internal(gptps *e, const char *task_name,
         held_push(e, it);
     } else {
         intake_insert(e, it);   /* by admission order, so the dispatcher need not search */
+        /* A pass is for admitting it, and none can while every slot is taken, or the
+         * memo (adm_arrival judged it just now) proves nothing fits: a producer
+         * outrunning a saturated engine woke the dispatcher - a context switch and a
+         * pass - once per submit, to do nothing. No wake is lost by not sending it:
+         * what would change either answer - a completion, a slot let go, a release,
+         * a setting - sends its own. MANUAL keeps the poke: no dispatcher sleeps, and
+         * gptps_next_wake_ms stays what it was for a host stepping on it. */
+        quiet = !e->manual && (e->running >= e->limits.max_concurrent_tasks || adm_none_fits(e));
     }
     hidx_put(e, it);
     if (out_handle) *out_handle = it->handle;
-    disp_wake(e);
+    if (quiet) e->wake_poked = 1;
+    else       disp_poke(e);
     {
         /* Emit QUEUED with the lock RELEASED (every other emit site is already
          * off-lock). Holding e->m across an observer let a slow sink stall all
@@ -7500,6 +7685,7 @@ static gptps_status submit_internal(gptps *e, const char *task_name,
         if (e->toml && !e->cfg_opening && !e->cfg_reported) {
             e->cfg_reported = 1;
             e->cfg_report_due = 1;          /* the dispatcher, signalled above, or gptps_step */
+            if (quiet) disp_poke(e);        /* the report needs the dispatcher, if admission does not */
         }
         if (cb || e->observers) in = cb_enter_locked(e);   /* else nothing to bracket */
         gptps_mutex_unlock(e->m);
@@ -7602,7 +7788,7 @@ gptps_status gptps_cancel(gptps *e, gptps_handle h)
      * idle engine. Waking cv_disp matters too: the cancelled item may be
      * the reserved `top` that was holding back skip-to-fit backfill. */
     gptps_cond_broadcast(e->cv_drain);
-    disp_wake(e);
+    disp_poke(e);
     in = cb_enter_locked(e);
     gptps_mutex_unlock(e->m);
     emit_now(e, cb, ud, &p);        /* lock released: observers may re-enter */
@@ -7771,7 +7957,7 @@ gptps_status gptps_cancel_task_items(gptps *e, const char *task_name, unsigned f
         gptps_cond_broadcast(e->cv_work);   /* a worker discards what is in `ready` */
     }
     gptps_cond_broadcast(e->cv_drain);      /* see gptps_cancel: a drain may be waiting on these */
-    disp_wake(e);
+    disp_poke(e);
     cb = e->ev_cb; ud = e->ev_ud;
     in = cb_enter_locked(e);
     gptps_mutex_unlock(e->m);

@@ -446,6 +446,15 @@ target_link_libraries(test_admission_perf PRIVATE gptps)
 add_test(NAME admission_perf COMMAND test_admission_perf)
 set_tests_properties(admission_perf PROPERTIES TIMEOUT 120)
 
+# And where memory, not slots, binds: a queue saturated by memory, and a constraint
+# DEFERring a run of items behind ones that do not fit (the admission memo, and the
+# walk resuming where it stood).
+add_executable(test_saturation_perf tests/test_saturation_perf.c)
+target_include_directories(test_saturation_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_saturation_perf PRIVATE gptps)
+add_test(NAME saturation_perf COMMAND test_saturation_perf)
+set_tests_properties(saturation_perf PROPERTIES TIMEOUT 120)
+
 # Bounded mode (docs/BOUNDED.md): once the first submit has sealed the engine, the
 # work path neither allocates nor frees - a counting allocator holds it to that, in
 # MANUAL and THREADED mode.
@@ -484,6 +493,22 @@ add_test(NAME counts COMMAND test_counts)
 add_test(NAME counts_seed2 COMMAND test_counts 2)
 add_test(NAME counts_seed3 COMMAND test_counts 3)
 set_tests_properties(counts counts_seed2 counts_seed3 PROPERTIES TIMEOUT 300)
+
+# White-box as well: the admission memo. Every change on its list, made to an engine
+# it declared blocked, must be acted on at the next step; nothing that fits may hide
+# behind it (re-proved by the walk after every step); and a saturated THREADED engine
+# is not woken once per submit, nor misses the wake that ends the saturation.
+add_executable(test_admission_memo tests/test_admission_memo.c ${_gptps_src_but_engine})
+target_include_directories(test_admission_memo
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_admission_memo PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+if(GPTPS_HAL_SOURCE MATCHES "hal_sim\\.c$")
+    target_compile_definitions(test_admission_memo PRIVATE GPTPS_TEST_HAL_SIM=1)
+endif()
+add_test(NAME admission_memo COMMAND test_admission_memo)
+add_test(NAME admission_memo_seed2 COMMAND test_admission_memo 2)
+set_tests_properties(admission_memo admission_memo_seed2 PROPERTIES TIMEOUT 120)
 
 # gptps_task_get_info and gptps_engine_counts stay O(1) in queue depth: 64 types and
 # 100k queued against one type and a short queue, as a ratio.

@@ -191,8 +191,9 @@ A host that sleeps between steps asks `gptps_next_wake_ms` (ABI 2.12) how long i
 may. It is the dispatcher's sleep, made public: the pass already folds every timed
 thing - the head of `delayed`, running and pending deadlines, the shutdown grace -
 into `next_wake`, and stores it on the engine; and every site that would wake a
-sleeping dispatcher goes through `disp_wake`, which also sets `wake_poked`, cleared
-as a pass starts. A poke since the last pass, or anything in `ready` or `done`, is
+sleeping dispatcher goes through `disp_wake` (or `disp_poke`, for a wake that leaves
+the admission memo standing), which also sets `wake_poked`, cleared as a pass starts.
+A submit that leaves a saturated dispatcher asleep (section 5) still sets it. A poke since the last pass, or anything in `ready` or `done`, is
 "step now"; otherwise the stored time, or `GPTPS_WAKE_NONE`. It is deliberately not
 "is anything queued": intake held back by a budget that a pending attempt holds would
 read as due, and a tickless host would spin until the completion came - which pokes.
@@ -317,6 +318,21 @@ Then:
 Priority is per task type, set via `gptps_set_task_priority()` or config
 (`[task_defaults]` / `[tasks.<name>]`). Default-0 priorities reduce the scan to
 plain FIFO when the budget isn't the constraint.
+
+**What the scan costs.** `intake` is kept in admission order, so `best` is the first
+item from the head that fits: O(1) when the head does. Past items that do not fit it is
+a walk, O(s) for the s it passes - with memory and named resources both in play, "the
+first that fits" is a dominance query no ordered structure answers in general below a
+walk. Two things keep that walk from repeating. Within a pass, it does not restart from
+the head after a decision: what it passed did not fit, and admitting more cannot change
+that, so a pass making k decisions pays O(s + k) to find them. Across passes, a walk that
+reaches the end of `intake` with nothing fitting is remembered (*the admission memo*,
+`src/engine.c`), with a lower bound of every queued item's memory; until a release, an
+arrival that fits or can never fit, or a change to a budget, a cost, the resources, a
+pause, the registry or the scheduler says otherwise, a pass skips the walk - O(1) - and
+a submit does not wake the dispatcher at all, as it does not while every slot is taken.
+A queue bound by memory alone so drains at O(1) an item
+(`tests/test_saturation_perf.c`).
 
 ---
 
