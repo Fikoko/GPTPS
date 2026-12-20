@@ -27,9 +27,21 @@ static gptps_status work(gptps_ctx *ctx, void *ud)
         if (gptps_now_ms(ctx) - start > 120) break;
     return GPTPS_OK;
 }
+/* a task that fails about half its attempts, so retries and dead-letters show. Each
+ * attempt flips its own coin: a hash of the time and an attempt counter. The time's
+ * parity alone was one coin for the whole run - the items start in the same millisecond
+ * and a retry follows at once (no backoff) - so every attempt passed, or every one
+ * failed. The counter is bumped on worker threads: atomically. */
+static int g_attempts;
 static gptps_status flaky(gptps_ctx *ctx, void *ud)
 {
-    (void)ud; return (gptps_now_ms(ctx) & 1) ? GPTPS_OK : GPTPS_E_TASK;
+    uint64_t x = gptps_now_ms(ctx);
+    (void)ud;
+    x ^= (uint64_t)(unsigned)__atomic_add_fetch(&g_attempts, 1, __ATOMIC_SEQ_CST) * 0x9E3779B97F4A7C15u;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u;       /* splitmix64's finalizer */
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBu;
+    x ^= x >> 31;
+    return (x & 1) ? GPTPS_OK : GPTPS_E_TASK;
 }
 
 static void reg(gptps *e, const char *name, gptps_run_fn fn, uint32_t retries)
