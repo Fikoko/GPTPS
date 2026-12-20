@@ -505,6 +505,22 @@ target_link_libraries(test_cancel_perf PRIVATE gptps)
 add_test(NAME cancel_perf COMMAND test_cancel_perf)
 set_tests_properties(cancel_perf PROPERTIES TIMEOUT 120)
 
+# And for `delayed`: a dispatcher pass costs nothing per parked item (retries in
+# backoff, DEFERs, NOT_BEFORE starts), and parking stays O(log d).
+add_executable(test_delayed_perf tests/test_delayed_perf.c)
+target_include_directories(test_delayed_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_delayed_perf PRIVATE gptps)
+add_test(NAME delayed_perf COMMAND test_delayed_perf)
+set_tests_properties(delayed_perf PROPERTIES TIMEOUT 120)
+
+# GPTPS_SUBMIT_NOT_BEFORE (ABI 2.12): a start time; due-order promotion, cancel,
+# shutdown hand-back, MANUAL and THREADED.
+add_executable(test_not_before tests/test_not_before.c)
+target_include_directories(test_not_before PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_not_before PRIVATE gptps)
+add_test(NAME not_before COMMAND test_not_before)
+set_tests_properties(not_before PROPERTIES TIMEOUT 60)
+
 add_executable(test_deadletter tests/test_deadletter.c) # dead-letter drain API
 target_include_directories(test_deadletter
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src

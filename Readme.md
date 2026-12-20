@@ -183,7 +183,7 @@ calls `dlopen`, so it needs `-ldl`). Pick which add-ons get built with
 | `gptps_register_task(e, &def)` | register a task type (in-process fn **or** external program) |
 | `gptps_set_task_priority(e, name, prio)` | set a task type's scheduling priority (higher runs first) |
 | `gptps_define_resource(e, name, budget)` · `gptps_set_task_resource_cost(e, name, res, n)` | declare a named admission budget (GPU/IO/seats/quota) and a task's per-item cost against it |
-| `gptps_submit(e, name, payload, len, &handle)` / `gptps_submit_ex(…, &opts, …)` | enqueue work (`_ex`: per-submit priority / policy / timeout / due time) |
+| `gptps_submit(e, name, payload, len, &handle)` / `gptps_submit_ex(…, &opts, …)` | enqueue work (`_ex`: per-submit priority / policy / timeout / due time, and a start time through `gptps_submit_ext`) |
 | `gptps_cancel(e, handle)` | cancel one queued / in-flight item |
 | `gptps_task_count/get_info/exists(e, …)` | enumerate / introspect registered task types |
 | `gptps_set_task_enabled(e, name, on)` | pause / resume a task type (reversible) |
@@ -233,6 +233,21 @@ In-process tasks must poll `gptps_is_cancelled()` to honor the timeout. Tasks th
 exhaust their retries are kept in the dead-letter list — reprocess them with
 `gptps_dead_letter_drain()`, before `gptps_shutdown()` (which frees them with the engine),
 or have `gptps_shutdown_ex()` hand them over as it shuts down.
+
+**Start work later.** `GPTPS_SUBMIT_NOT_BEFORE` (ABI 2.12) gives a submit a start time:
+the item is queued (and cancellable) at once, but holds no slot or budget and is not
+admitted until that many ms have passed. It is carried by `gptps_submit_ext`, which
+begins with a `gptps_submit_options`:
+
+```c
+gptps_submit_ext x = { { sizeof x } };
+x.base.flags = GPTPS_SUBMIT_NOT_BEFORE; x.not_before_in_ms = 60000;   /* in a minute */
+gptps_submit_ex(e, "report", buf, len, &x.base, &h);
+```
+
+It waits in the same due-ordered queue as retries in backoff, so a backlog of parked
+work costs a dispatcher pass nothing per item ([`tests/test_delayed_perf.c`](tests/test_delayed_perf.c)).
+`gptps_durable_queue` journals the start, so recovered work keeps it.
 
 **3. Cap how much runs at once (the budget).** Open with explicit limits (or a
 [config file](#configuration-file-optional), so you can re-tune without recompiling):
@@ -1013,9 +1028,9 @@ amalgamation.
 Each add-on is its own installable library (`gptps::pool`, …) with a header, a `.pc` file
 and an amalgamation pair, so you can take a subset without cloning.
 
-At a glance: **63** public functions · **ABI 2.11** (append-only; 2.0 was the first
+At a glance: **63** public functions · **ABI 2.12** (append-only; 2.0 was the first
 and, by design, the last breaking change) · **15** add-on modules + 1 example binary
-plug-in · **127** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
+plug-in · **129** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
 matrix), every one required to pass - and a release tag publishes nothing until all of
 them have passed at that tag (`release.yml` runs `ci.yml` as its gate).
 
@@ -1047,7 +1062,10 @@ hang it hangs your host's exit path — so these are contractual, and
   handle `GPTPS_E_FULL` if a submitter can outrun your workers. Admission and
   `gptps_cancel` are O(1) in queue depth either way, so leaving it unbounded costs
   memory, never throughput ([`tests/test_admission_perf.c`](tests/test_admission_perf.c)
-  and [`tests/test_cancel_perf.c`](tests/test_cancel_perf.c) gate both).
+  and [`tests/test_cancel_perf.c`](tests/test_cancel_perf.c) gate both). Work parked
+  for a time - retries in backoff, deferred, or not yet at its start - costs a pass
+  nothing per item, and parking one is O(log d)
+  ([`tests/test_delayed_perf.c`](tests/test_delayed_perf.c)).
   [`docs/SECURITY.md`](docs/SECURITY.md) has the full table.
 - Every submitted handle reaches exactly one terminal event — the invariant the
   observer seam, and every add-on built on it, depends on

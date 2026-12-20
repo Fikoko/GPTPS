@@ -9,12 +9,48 @@ the release version and is documented in `include/gptps.h`.
 
 ### Added
 
+- **A start time on a submit: `GPTPS_SUBMIT_NOT_BEFORE` (ABI 2.12).** Set the flag and
+  `not_before_in_ms` on the new `gptps_submit_ext` and pass `&x.base` to
+  `gptps_submit_ex`. The item is `QUEUED` and cancellable at once but waits in the
+  delayed queue, holding no slot, memory or resource budget, and is admitted no earlier
+  than that many ms after the submit - in MANUAL (`gptps_step`) and THREADED mode alike.
+  With `limits.max_intake_depth` set, a start-later submit counts parked work against the
+  bound. At shutdown it ends like queued work (`DEAD_LETTERED` / `GPTPS_E_SHUTDOWN`), and
+  `gptps_shutdown_ex` hands it back with what is left of the wait in the new
+  `gptps_dead_letter.not_before_in_ms`, so it can be re-submitted to start when it was
+  meant to. `gptps_submit_ext` exists because `gptps_submit_options` cannot grow any
+  more: `gptps_dead_letter` embeds it by value with fields after it. Options added from
+  now on go in `gptps_submit_ext`, which starts with a `gptps_submit_options`, so
+  `gptps_submit_ex`'s signature and the host table are unchanged.
+- **`tests/test_not_before.c`** (start time: order, cancel, depth bound, shutdown
+  hand-back and re-drive, MANUAL and THREADED) and **`tests/test_delayed_perf.c`**, a
+  complexity gate: a dispatcher pass over 8x the parked work costs the same, and parking
+  stays O(log d).
+
 - **`tests/test_tui_term.c` (POSIX):** the live dashboard on a real pty. It covers the
   alternate screen entered and left, the terminal given back on `q`, Ctrl-C, SIGTERM, a
   host's own SIGINT handler and Ctrl-Z under job control, the repaint at `fg`, and RECENT
   growing on a tall terminal.
 
 ### Changed
+
+- **perf(engine): the delayed queue is kept in due order.** Retries in backoff, REQUEUE
+  cycles, service restarts, constraint DEFERs and start-later submits wait in `delayed`,
+  which every dispatcher pass used to walk in full to find what was due - and a pass runs
+  on every submit, start, completion and cancel. With d items parked that was O(d) per
+  pass, so a parked backlog made the engine's total cost quadratic. It now shares the
+  intake queue's treap, threaded through the same item fields (an item is never in both,
+  so it costs no memory and allocates nothing, and bounded mode is unaffected), keyed by
+  (due time, order parked): the next wake is O(1), a pass with nothing due costs O(1),
+  parking and cancelling are O(log d). Equal due times keep FIFO order. One visible
+  difference: items that fall due in the same pass are now promoted earliest due first
+  rather than in the order they were parked, which shows only between items of equal
+  priority or score.
+- **A THREADED shutdown no longer waits out its grace for parked work that cannot run in
+  it.** An item in `delayed` due at or after the grace's end is ended at once
+  (`DEAD_LETTERED` / `DROPPED`, `GPTPS_E_SHUTDOWN`, `GPTPS_EV_FLAG_SHUTDOWN`), the way the
+  grace's end would have ended it, instead of holding `gptps_shutdown` for the full
+  `limits.shutdown_grace_ms`. One due within the grace still gets its chance to run.
 
 - **CI runs once per commit on a pull request.** `push` now triggers only on `main` and on
   tags, so a branch runs as its pull request instead of twice (push + pull_request). A branch

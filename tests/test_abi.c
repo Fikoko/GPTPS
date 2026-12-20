@@ -412,9 +412,28 @@ int main(void)
             (void)sizeof(dl_run_after); (void)sizeof(dl_run_last); (void)sizeof(so_first); (void)sizeof(so_order);
             CHECK(fs != NULL);
         }
+        /* 2.12: gptps_dead_letter appends not_before_in_ms after attempts_run; the new
+         * gptps_submit_ext begins with a whole gptps_submit_options - so &x.base is &x and
+         * gptps_submit_ex reads it through the pointer it already takes - and its first
+         * own field lies past that struct, never in its tail padding, where a caller of
+         * the plain struct could leave bytes struct_size could not tell from a value.
+         * gptps_submit_options itself does not grow: the dead letter embeds it. */
+        {
+            typedef char dl_nb_after[(offsetof(gptps_dead_letter, not_before_in_ms) >=
+                                      offsetof(gptps_dead_letter, attempts_run) + sizeof(uint32_t)) ? 1 : -1];
+            typedef char dl_nb_last[(offsetof(gptps_dead_letter, not_before_in_ms) + sizeof(uint64_t) <=
+                                     sizeof(gptps_dead_letter)) ? 1 : -1];
+            typedef char se_base[(offsetof(gptps_submit_ext, base) == 0) ? 1 : -1];
+            typedef char se_past[(offsetof(gptps_submit_ext, not_before_in_ms) >=
+                                  sizeof(gptps_submit_options)) ? 1 : -1];
+            typedef char dl_opts_kept[(offsetof(gptps_dead_letter, stderr_tail) >=
+                                       offsetof(gptps_dead_letter, options) + sizeof(gptps_submit_options)) ? 1 : -1];
+            (void)sizeof(dl_nb_after); (void)sizeof(dl_nb_last); (void)sizeof(se_base);
+            (void)sizeof(se_past); (void)sizeof(dl_opts_kept);
+        }
         /* The ABI this file guards. A new minor appends something: add its guards
          * above, then move this. */
-        CHECK(GPTPS_ABI_VERSION_MAJOR == 2u && GPTPS_ABI_VERSION_MINOR == 11u);
+        CHECK(GPTPS_ABI_VERSION_MAJOR == 2u && GPTPS_ABI_VERSION_MINOR == 12u);
     }
 
     /* 7) Every flag family: single, distinct bits, and the whole family listed. */
@@ -425,7 +444,7 @@ int main(void)
         static const char *const task_skip[] = { "GPTPS_TASK_NAME_MAX", NULL };
         static const flag_def submit[] = {
             FLAG(GPTPS_SUBMIT_PRIORITY), FLAG(GPTPS_SUBMIT_POLICY),
-            FLAG(GPTPS_SUBMIT_TIMEOUT_MS), FLAG(GPTPS_SUBMIT_DEADLINE)
+            FLAG(GPTPS_SUBMIT_TIMEOUT_MS), FLAG(GPTPS_SUBMIT_DEADLINE), FLAG(GPTPS_SUBMIT_NOT_BEFORE)
         };
         static const flag_def evflag[] = {
             FLAG(GPTPS_EV_FLAG_SHUTDOWN), FLAG(GPTPS_EV_FLAG_SELF_CANCELLED)
@@ -443,7 +462,7 @@ int main(void)
         check_bits("GPTPS_CAP_*", cap, NELEM(cap));
         /* The task flags live in a uint64_t; the others in 32-bit words. */
         CHECK((GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_POLICY | GPTPS_SUBMIT_TIMEOUT_MS |
-               GPTPS_SUBMIT_DEADLINE) <= 0xFFFFFFFFu);
+               GPTPS_SUBMIT_DEADLINE | GPTPS_SUBMIT_NOT_BEFORE) <= 0xFFFFFFFFu);
 #if defined(GPTPS_PUBLIC_HEADER)
         check_family_complete(GPTPS_PUBLIC_HEADER, "GPTPS_TASK_", task_skip, task, NELEM(task));
         check_family_complete(GPTPS_PUBLIC_HEADER, "GPTPS_SUBMIT_", NULL, submit, NELEM(submit));

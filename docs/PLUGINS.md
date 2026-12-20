@@ -104,12 +104,21 @@ for (i = 0; i < n; ++i)
 Every field appended since is guarded the same way, against `offsetof` of the field
 plus its size: `stderr_tail` / `stderr_tail_len` on the event and the dead letter
 (2.7), the dead letter's `options` (2.6) and `measures` / `n_measures` (2.8), and
-`deadline_ms` / `now_ms` on the seam inputs (2.6). Each such block is guaranteed to
+`deadline_ms` / `now_ms` on the seam inputs (2.6), and the dead letter's
+`not_before_in_ms` (2.12). Each such block is guaranteed to
 start past the end of the struct as it was before - never in its tail padding, where
 an older host's `struct_size` would already cover it - and `tests/test_abi.c` holds
 every one of those layouts to that on every ABI CI builds, along with the rule that
 each `GPTPS_TASK_*`, `GPTPS_SUBMIT_*`, `GPTPS_EV_FLAG_*` and `GPTPS_SCHED_*` flag is
 its own bit.
+
+A plug-in that submits or forwards work reaches the 2.12 start time
+(`GPTPS_SUBMIT_NOT_BEFORE`) through the `submit_ex` it already has: pass the `base` of a
+`gptps_submit_ext`. `gptps_submit_options` itself no longer grows - the dead letter
+embeds it by value - so a plug-in that copies a caller's options into a
+`gptps_submit_options` of its own keeps only what that struct holds; to forward a start,
+copy into a `gptps_submit_ext` and compare `struct_size` against
+`offsetof(gptps_submit_ext, not_before_in_ms) + sizeof(uint64_t)`.
 
 A plug-in that measures something of its own names it under its namespace
 (`mytool.queue_depth`) and gives every value its method; MEASUREMENTS.md has the rules.

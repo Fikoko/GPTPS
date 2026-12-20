@@ -38,7 +38,7 @@ general-purpose**, pushing platform specifics into the HAL.
         │                      │  failure engine               │
         │                      │  deadline watchdog            │
         │   queues:  intake → ready → (worker pool) → done      │
-        │            delayed (backoff)   running_items          │
+        │            delayed (by due time) running_items        │
         │            dead_letter (retained terminal failures)   │
         │                                                      │
         │   executors:  INPROC | OOP (fork) | PROGRAM (exec)    │
@@ -116,7 +116,12 @@ without deadlock or re-entrancy under the lock.
 1. **Drain `done`** — release each finished item's budget, then decide its fate
    (ok → free; failed with retries left → a pass-local list, its `RETRIED` buffered;
    failed & exhausted → `on_failure`).
-2. **Promote `delayed`** — move backoff-ready items back to `intake`. Then **2b.**
+2. **Promote `delayed`** — move the items that are due back to `intake`. `delayed`
+   holds everything waiting for a time (a retry's backoff, a REQUEUE cycle, a service
+   restart, a constraint's DEFER, a `GPTPS_SUBMIT_NOT_BEFORE` start) in due order, on
+   the same in-item treap as `intake`, so this reads its head and stops at the first
+   item not due: O(1) when nothing is, O(log d) per item promoted, earliest due first
+   and FIFO among equal due times. Then **2b.**
    step 1's retries join `delayed`, only now, so none is promotable in the pass that
    announced it: its `RETRIED` goes out (step 5) before any pass can admit it, even at
    zero backoff. One already due sets `more`, so the next pass runs at once.
@@ -131,7 +136,9 @@ without deadlock or re-entrancy under the lock.
    default 30s, `0` = wait forever), and once it passes, step 3b raises every
    in-flight item's cancel flag so one stuck child cannot hang the host's exit, and
    ends everything still queued or in backoff by its policy (`DEAD_LETTERED`, or
-   `DROPPED` under drop, with `GPTPS_E_SHUTDOWN` and `GPTPS_EV_FLAG_SHUTDOWN`).
+   `DROPPED` under drop, with `GPTPS_E_SHUTDOWN` and `GPTPS_EV_FLAG_SHUTDOWN`). Work in
+   `delayed` that is not due until the deadline or after is ended that way at once,
+   since it could not run before the deadline anyway.
 7. **Sleep** — `cond_timedwait` until the nearest deadline/backoff, or `cond_wait`
    until signalled. (Steps 1–7 hold the lock continuously when no events were
    emitted, so no wakeup can be lost.)
@@ -618,7 +625,12 @@ same kind of step: `gptps_engine_counts` and its `gptps_engine_totals` are new, 
 lists them in (cfg_apply's passes in `src/engine.c`). 2.11 adds `gptps_shutdown_ex` (a dead-letter
 callback in `gptps_shutdown_options`: every dead letter a shutdown leaves, the ones it
 made itself included, goes to the host before the engine is freed) and appends
-`attempts_run` to `gptps_dead_letter`.
+`attempts_run` to `gptps_dead_letter`. 2.12 adds a start time, `GPTPS_SUBMIT_NOT_BEFORE`,
+and appends `not_before_in_ms` to `gptps_dead_letter`. It also adds `gptps_submit_ext`,
+because `gptps_submit_options` had stopped being growable: `gptps_dead_letter` embeds it
+by value with fields after it, so appending to it would have been a reshape after all.
+`gptps_submit_ext` begins with one, `gptps_submit_ex` takes `&x.base` unchanged, and
+struct_size tells the engine which it was given.
 
 ---
 

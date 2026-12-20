@@ -188,7 +188,9 @@ The engine is bounded by construction, and the bounds are the defence:
 The one default that is deliberately permissive is `max_intake_depth`: unbounded
 intake is right for a host that submits its own work and wrong for one that accepts
 work from elsewhere. If a submitter can outrun your workers, set it and handle
-`GPTPS_E_FULL`.
+`GPTPS_E_FULL`. A submit with a start time (`GPTPS_SUBMIT_NOT_BEFORE`) waits in the
+delayed queue rather than intake, so it is checked against the bound with what is
+parked there counted too: setting the bound also bounds work parked for later.
 
 ## Non-guarantees
 

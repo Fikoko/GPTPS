@@ -98,10 +98,13 @@ extern "C" {
  * and gptps_settings_hold (a settings file's keys apply whatever order it lists them in)
  * and appends `settings_provisional` and `settings_hold` to the host table; 2.11 adds
  * gptps_shutdown_ex (gptps_shutdown_options: the dead letters a shutdown leaves, to the
- * host before the engine is freed) and appends `attempts_run` to gptps_dead_letter.
+ * host before the engine is freed) and appends `attempts_run` to gptps_dead_letter;
+ * 2.12 adds a start time, GPTPS_SUBMIT_NOT_BEFORE, carried by gptps_submit_ext (the
+ * growable successor of gptps_submit_options, which gptps_dead_letter's embedding of it
+ * froze), and appends `not_before_in_ms` to gptps_dead_letter.
  * Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
 #define GPTPS_ABI_VERSION_MAJOR 2u
-#define GPTPS_ABI_VERSION_MINOR 11u
+#define GPTPS_ABI_VERSION_MINOR 12u
 #define GPTPS_ABI_MAGIC         0x47505450u /* "GPTP" */
 
 /* --- release version (distinct from the ABI version above) ----------------
@@ -855,7 +858,8 @@ typedef struct {
     size_t   struct_size;   /* = sizeof(gptps_engine_totals) */
     uint64_t queued;        /* items waiting: intake + backoff (the sum of every
                              * gptps_task_info.queued) */
-    uint64_t delayed;       /* of `queued`, those waiting out a retry backoff */
+    uint64_t delayed;       /* of `queued`, those waiting for a time: a retry backoff, a
+                             * restart, a constraint's DEFER, a GPTPS_SUBMIT_NOT_BEFORE start */
     uint64_t running;       /* admitted / in flight, or run and awaiting accounting
                              * (the sum of every gptps_task_info.running) */
     uint64_t dead;          /* dead letters retained (= gptps_dead_letter_count), those
@@ -1010,8 +1014,58 @@ typedef struct {
     uint64_t             deadline_in_ms;
 } gptps_submit_options;
 
+/* ABI 2.12: apply gptps_submit_ext.not_before_in_ms - a START time. The item is
+ * QUEUED at once (its handle is live, gptps_cancel removes it, and it counts as
+ * queued and delayed in gptps_engine_totals), but it waits in the engine's delayed
+ * queue and is not admitted - so it holds no slot, memory or resource budget - until
+ * that many ms after the submit, on the engine's monotonic clock. It then joins the
+ * queue as an item submitted at that moment would, ranked by its priority or the
+ * scheduler's score; it is admitted no EARLIER than its start, and later if the
+ * engine is busy. Relative, not absolute, so that a caller need not read the engine's
+ * clock and a value survives being handed between processes (addons/
+ * gptps_durable_queue journals it on the wall clock). 0 is "start now". A retry's
+ * backoff is counted from its failure, not from this start; a service's first run
+ * waits for it, its restarts do not. It needs gptps_submit_ext: with a struct_size
+ * that does not cover not_before_in_ms the flag is ignored, as any flag the caller's
+ * struct cannot back is. A submit that sets it is refused GPTPS_E_FULL when
+ * limits.max_intake_depth is set and the items waiting - queued or delayed - have
+ * reached it, so parked work cannot grow past the bound queued work keeps.
+ * At shutdown an item still waiting ends like queued work (GPTPS_EV_DEAD_LETTERED or,
+ * under on_failure = drop, GPTPS_EV_DROPPED, status GPTPS_E_SHUTDOWN), and a THREADED
+ * shutdown ends one whose start lies past its grace at once instead of waiting the
+ * grace out; gptps_shutdown_ex hands it back with what is left of its wait. */
+#define GPTPS_SUBMIT_NOT_BEFORE  0x10u /* apply gptps_submit_ext.not_before_in_ms (ABI 2.12) */
+
+/* ABI 2.12: the per-submit options from 2.12 on. gptps_submit_options cannot grow any
+ * more: gptps_dead_letter embeds it BY VALUE with fields after it, so a field appended
+ * to it would move those fields under every binary built against an older header. So
+ * this struct begins with one and grows instead. Fill it, set
+ * base.struct_size = sizeof(gptps_submit_ext), and pass &x.base to gptps_submit_ex -
+ * a pointer to a struct's first member is a pointer to the struct, so no cast is
+ * needed and the engine, seeing the larger struct_size, reads the rest:
+ *
+ *     gptps_submit_ext x;
+ *     memset(&x, 0, sizeof x);
+ *     x.base.struct_size = sizeof x;
+ *     x.base.flags = GPTPS_SUBMIT_NOT_BEFORE;
+ *     x.not_before_in_ms = 60000;                 (start in a minute)
+ *     gptps_submit_ex(e, "job", p, n, &x.base, &h);
+ *
+ * Grows by appending only, like every caller-extensible struct here - and for that
+ * reason it must never be embedded in another public struct. A gptps_submit_options
+ * whose struct_size is sizeof(gptps_submit_options) is still valid, and simply sets
+ * nothing this struct adds. An add-on that copies a caller's options into a
+ * gptps_submit_options of its own keeps only what that holds. */
+typedef struct {
+    gptps_submit_options base;         /* base.struct_size = sizeof(gptps_submit_ext) */
+    uint64_t             not_before_in_ms;  /* GPTPS_SUBMIT_NOT_BEFORE: ms from this submit
+                                        * until it may be admitted */
+} gptps_submit_ext;
+
 /* Like gptps_submit, but applies the per-item overrides in `opts` (NULL =>
- * identical to gptps_submit). GPTPS_E_INVAL if opts is non-NULL and undersized. */
+ * identical to gptps_submit): a gptps_submit_options, or the `base` of a
+ * gptps_submit_ext (ABI 2.12) for the options added since. GPTPS_E_INVAL if opts is
+ * non-NULL and undersized. */
 GPTPS_API gptps_status gptps_submit_ex(gptps *e, const char *task_name,
                                        const void *payload, size_t len,
                                        const gptps_submit_options *opts,
@@ -1365,6 +1419,14 @@ typedef struct {
      * deadline, a cancel); 0 for an item refused before its first run. Read only if
      * struct_size covers it. */
     uint32_t             attempts_run;
+    /* ABI 2.12: what is left of a GPTPS_SUBMIT_NOT_BEFORE start (options.flags has the
+     * flag): its ms still to wait at this drain, 0 once it has passed - so work handed
+     * back by gptps_shutdown_ex before its start can be re-submitted to start when it
+     * was meant to. options cannot carry it (see gptps_submit_ext): to re-drive with it,
+     * copy options into a gptps_submit_ext's base, set base.struct_size to
+     * sizeof(gptps_submit_ext) and not_before_in_ms to this. &options alone re-drives
+     * with the flag ignored: start now. Read only if struct_size covers it. */
+    uint64_t             not_before_in_ms;
 } gptps_dead_letter;
 
 /* Current number of retained dead-lettered tasks (does not drain). */
