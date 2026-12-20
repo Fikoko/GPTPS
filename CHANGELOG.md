@@ -297,6 +297,17 @@ the release version and is documented in `include/gptps.h`.
   the run it makes obsolete; `main`, tags (and so the release gate), the weekly run and
   manual runs are never cancelled.
 
+- **Dashboard (`gptps_tui`): two quadratic paths made linear.** Re-submit all (`r`) in the
+  dead-letter view now compacts the held array in one pass; it removed each accepted item
+  with a memmove of the tail, about 1.6 GB of moves at the 4096-item cap. A host source's
+  TASKS rows now find their `gptps_tui_add_task` label and hotkey through a hash of the
+  name instead of comparing it with every entry, which cost rows x entries strcmps per frame
+  while holding the lock the event path takes. `gptps_tui_add_task`'s duplicate check uses
+  the same index. The index is chained through the entry array itself and lives in padding,
+  so it costs no memory on 64-bit targets and the footprint formula is unchanged. Order,
+  counts and messages are unchanged. `tests/test_tui_perf.c` gates 6 and 7 assert the shape;
+  `tests/test_tui_unit.c` checks 52 and 53 the behaviour.
+
 ### Fixed
 
 - **The conformance harness filled every host-table slot.** Its full table left

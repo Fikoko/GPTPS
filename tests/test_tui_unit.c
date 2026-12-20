@@ -141,6 +141,15 @@
  *     step in turn, PANE the new -pane (the panes' interval doubled up to 60 s, cleared by
  *     'u'); a WARN each, sticky, operator-cleared; several at once follow the order;
  *     PROBLEMS_LOST and FOLDED never shed and say why; the event path allocates nothing.
+ * ABI 2.12 batch:
+ * 52) Re-submit all ('r') is one pass that compacts the held array: the refused items stay
+ *     in their order with their reason, the submitted ones are freed (the allocator's
+ *     count is back where it was), each item is submitted exactly once, the selection
+ *     stays in range.
+ * 53) The add_task entries are their own name index (tui_ui.head/next): through every
+ *     doubling and at each KPI level (no TASKS table at OFF) every entry is found and
+ *     sits on exactly one chain, a second add_task of a name updates it, a name never
+ *     added is not found; a source's rows get their labels from it at KPI off.
  */
 #if !defined(_WIN32)
 #  define _XOPEN_SOURCE 700      /* posix_openpt & co., for 7) */
@@ -735,6 +744,118 @@ static void test_dead_letters(void)
     drain(e);                                      /* the one re-submitted with 'e' */
     gptps_shutdown(e);
     gptps_tui_close(t);
+}
+
+/* 52) */
+static int ok_runs;
+static gptps_status count_task(gptps_ctx *c, void *u) { (void)c; (void)u; ok_runs++; return GPTPS_OK; }
+static void test_dead_letters_compact(void)
+{
+    gptps *e = open_manual(); gptps_tui *t; char frame[16384];
+    size_t i, n = 40;
+    int bad = 0;
+    if (!e) return;
+    deftask(e, "goes", count_task);
+    deftask(e, "stays", count_task);
+    t = install(e);
+    if (!t) { gptps_shutdown(e); return; }
+    /* held items made directly, as tui_take would: every third one for "stays", which is
+     * disabled below, so its re-submit is refused; payload = its position */
+    t->held = (tui_held *)calloc(n, sizeof *t->held);
+    CHECK(t->held != NULL);
+    if (!t->held) { gptps_shutdown(e); gptps_tui_close(t); return; }
+    t->held_cap = n;
+    for (i = 0; i < n; ++i) {
+        tui_held *h = &t->held[i];
+        const char *nm = i % 3 == 0 ? "stays" : "goes";
+        h->task = (char *)malloc(strlen(nm) + 1);
+        h->payload = malloc(1);
+        CHECK(h->task && h->payload);
+        if (!h->task || !h->payload) { gptps_shutdown(e); gptps_tui_close(t); return; }
+        memcpy(h->task, nm, strlen(nm) + 1);
+        *(unsigned char *)h->payload = (unsigned char)i; h->plen = 1;
+        h->status = GPTPS_E_TASK;
+    }
+    t->nheld = n;
+    t->dl_sel = (int)n - 1;                        /* past the end once it shrinks */
+    CHECK(gptps_set_task_enabled(e, "stays", 0) == GPTPS_OK);
+    CHECK(gptps_tui_press(t, 'l') == 4);
+    CHECK(gptps_tui_press(t, 'r') == 4);
+    CHECK(t->nheld == 14);                         /* 0, 3, ..., 39 */
+    for (i = 0; i < t->nheld; ++i) {               /* in their order, with the reason */
+        const tui_held *h = &t->held[i];
+        if (strcmp(h->task, "stays") != 0 || *(unsigned char *)h->payload != (unsigned char)(3 * i) ||
+            h->refused == GPTPS_OK)
+            bad = 1;
+    }
+    CHECK(!bad);
+    CHECK(t->dl_sel >= 0 && (size_t)t->dl_sel < t->nheld);
+    gptps_tui_render(t, frame, sizeof frame);
+    CHECK(strstr(frame, "re-submitted 26; 14 refused and kept here") != NULL);
+    ok_runs = 0;
+    drain(e);
+    CHECK(ok_runs == 26);                          /* each submitted once */
+    /* all refused: nothing moves, nothing goes */
+    CHECK(gptps_tui_press(t, 'r') == 4 && t->nheld == 14);
+    /* all accepted: empty */
+    CHECK(gptps_set_task_enabled(e, "stays", 1) == GPTPS_OK);
+    CHECK(gptps_tui_press(t, 'r') == 4 && t->nheld == 0 && t->dl_sel == 0);
+    drain(e);
+    CHECK(ok_runs == 40);
+    gptps_shutdown(e);
+    gptps_tui_close(t);
+}
+
+/* 53) */
+static int ui_index_sound(const gptps_tui *t)
+{
+    int k, b, seen = 0;
+    for (b = 0; b < t->ui_cap; ++b)
+        for (k = t->ui[b].head; k >= 0; k = t->ui[k].next) {
+            if (k >= t->nui || ui_bucket(t, name_hash(t->ui[k].name)) != (uint32_t)b) return 0;
+            if (++seen > t->nui) return 0;         /* a cycle */
+        }
+    if (seen != t->nui) return 0;
+    for (k = 0; k < t->nui; ++k)
+        if (ui_find(t, t->ui[k].name, name_hash(t->ui[k].name)) != &t->ui[k]) return 0;
+    return 1;
+}
+static void test_ui_index(void)
+{
+    static const int kpis[2] = { GPTPS_TUI_KPI_OFF, GPTPS_TUI_KPI_NORMAL };
+    int j;
+    for (j = 0; j < 2; ++j) {
+        gptps *e = open_manual(); gptps_tui *t; gptps_tui_config c;
+        int i, sound = 1;
+        char nm[32];
+        if (!e) return;
+        memset(&c, 0, sizeof c);
+        c.struct_size = sizeof c; c.max_tasks = 300; c.kpi = kpis[j]; c.color = 0; c.interactive = 0;
+        t = gptps_tui_install(e, &c);
+        CHECK(t != NULL);
+        if (!t) { gptps_shutdown(e); return; }
+        CHECK(j == 1 || t->tasks == NULL);         /* OFF: no TASKS table, no tidx to lean on */
+        for (i = 0; i < 300; ++i) {                /* 8, 16, ..., 256, 300 entries: every doubling */
+            snprintf(nm, sizeof nm, "task_%03d", i);
+            CHECK(gptps_tui_add_task(t, nm, NULL, 0, NULL, 0) == GPTPS_OK);
+            if (!ui_index_sound(t)) sound = 0;
+        }
+        CHECK(sound && t->nui == 300 && t->ui_cap == 300);
+        CHECK(gptps_tui_add_task(t, "task_123", "Again", 'a', NULL, 0) == GPTPS_OK);   /* an update */
+        CHECK(t->nui == 300 && ui_index_sound(t));
+        {
+            tui_ui *u;
+            mu_lock(&t->mu);
+            u = ui_find(t, "task_123", name_hash("task_123"));
+            CHECK(u == &t->ui[123] && strcmp(u->label, "Again") == 0 && u->hotkey == 'a');
+            CHECK(ui_find(t, "task_300", name_hash("task_300")) == NULL);
+            CHECK(ui_find(t, "task_12", name_hash("task_12")) == NULL);
+            mu_unlock(&t->mu);
+        }
+        CHECK(gptps_tui_add_task(t, "task_300", NULL, 0, NULL, 0) == GPTPS_E_FULL);
+        gptps_shutdown(e);
+        gptps_tui_close(t);
+    }
 }
 
 #if !defined(_WIN32)
@@ -4186,6 +4307,8 @@ int main(int argc, char **argv)
     test_editor_and_commit();
     test_hotkey_refused();
     test_dead_letters();
+    test_dead_letters_compact();
+    test_ui_index();
     test_untrusted_settings();
     test_editor_bytes();
     test_long_names();
