@@ -39,8 +39,11 @@
  * for the item by handle (a "charge") until it STARTS; if the item comes back to
  * admission before that, it is admitted on the token it already holds; if it ends
  * first (FINISHED, FAILED, DEAD_LETTERED, DROPPED with no STARTED before it), the
- * token goes back to its bucket. So a deferring neighbour can delay a token's use but
- * never waste one, and the limit is never exceeded.
+ * token goes back to its bucket - unless the bucket has been within one token of full
+ * since it was taken: the refill, capped at the burst, has then already given it back,
+ * and giving it back twice would let one start more than the limit. Such a token is
+ * forfeited and counted (`forfeited`). So a deferring neighbour can delay a token's use
+ * but never waste one the bucket was still short of, and the limit is never exceeded.
  *
  * KEYS (gptps_ratelimit_config.key).
  *   GPTPS_RATELIMIT_KEY_TASK    one bucket per task type (the default).
@@ -192,7 +195,8 @@ typedef struct {
     uint64_t deferred;      /* GPTPS_DEFER answers for want of a token */
     uint64_t booked;        /* tokens booked for a deferred item (GPTPS_RATELIMIT_BOOK) */
     uint64_t refunded;      /* tokens given back: their item did not start */
-    uint64_t forfeited;     /* booked tokens that could not be given back (COST) */
+    uint64_t forfeited;     /* held tokens not given back: under a later booking (COST),
+                             * or already returned by the capped refill (EXACT) */
     uint64_t overflowed;    /* admissions that found no free bucket (BOUNDED) */
     uint64_t untracked;     /* tokens taken without being held (BOUNDED) */
     uint32_t keys;          /* buckets in use now */

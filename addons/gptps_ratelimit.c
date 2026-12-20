@@ -56,7 +56,9 @@ typedef struct {
 
 typedef struct {
     uint64_t tat;         /* in units of 1/unit ms since r->t0 */
-    uint64_t bk;          /* tat right after this key's latest booking (0 = none) */
+    uint64_t bk;          /* tat right after the latest charge no earlier token may be
+                           * given back over: a booking, or an admission the burst cap
+                           * clipped (see do_refund). 0 = none */
     uint64_t key;
     uint32_t hash;
     uint32_t unit;        /* the count `tat` is kept in; resynced when the rule changes */
@@ -310,15 +312,19 @@ static void charge_del(gptps_ratelimit *r, uint32_t i)
 }
 
 /* A held token whose item ended without starting goes back to its bucket - when
- * that is exact. Giving a token back is adding one to a token bucket, capped at the
- * burst: the starts that did happen conformed to a bucket that had at least as many
- * tokens, so they conform still. That fails only past a BOOKING made after this
- * token was taken: the booked item's start time was computed from a tat this token
- * had already advanced, and a token returned under it would let a later item book
- * the same interval. So a token taken before the key's latest booking (bk > end) is
- * forfeited instead - kept, never over-admitted - and so is one whose bucket's unit
- * has changed since (its `end` is in the old unit and cannot be compared). A bucket
- * recycled since was full, which a refund cannot add to. */
+ * that is exact, i.e. when the bucket ends up as if the token had never been taken.
+ * Taking one moved tat by exactly one interval, and so did every charge after it,
+ * unless the burst cap clipped one: an admission that found tat below now + one
+ * interval (the bucket full, or a token short of it) set tat from `now`, not from tat,
+ * so the refill had already paid this token back. Giving it back again then let one
+ * start more than the limit: 1/s, burst 1, A admitted at 0 and held back, B admitted
+ * and started at 1000, A cancelled at 1500 - and C started at 1500, two starts in
+ * 500 ms. Such an admission marks the bucket (bk), as a BOOKING does, whose start time
+ * was computed from a tat this token had already advanced. So a token taken before the
+ * key's latest mark (bk > end) is forfeited - kept, never over-admitted; at most the
+ * part of one interval the cap did not already return is lost - and so is one whose
+ * bucket's unit has changed since (its `end` is in the old unit and cannot be
+ * compared). A bucket recycled since was full, which a refund cannot add to. */
 static void do_refund(gptps_ratelimit *r, const rl_charge *c)
 {
     rl_bucket *x = &r->b[c->slot];
@@ -408,7 +414,11 @@ static gptps_admit_decision rl_fn(const gptps_constraint_input *in, uint32_t *re
     nowu = rel * rule->count;
     tau  = (uint64_t)(rule->burst - 1) * rule->period;
     if (x->tat <= nowu + tau) {              /* conforms: take a token */
+        /* Within an interval of now, a token given back from before this charge
+         * would fall under the cap that max() applies here: mark it (do_refund). */
+        int clipped = x->tat < nowu + rule->period;
         x->tat = (x->tat > nowu ? x->tat : nowu) + rule->period;
+        if (clipped) x->bk = x->tat;
         r->admitted += 1;
         if (!charge_add(r, in->handle, (uint32_t)slot, 0)) r->untracked += 1;
         note_idle(r, x);

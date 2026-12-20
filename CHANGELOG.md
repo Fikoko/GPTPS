@@ -601,6 +601,13 @@ the release version and is documented in `include/gptps.h`.
   an earlier snooze had left, so its next run counted the same attempt again, and its
   dead letter said `attempts_run` 2 for one attempt. `tests/test_preempt.c` case 7.
 
+- **`gptps_ratelimit` no longer gives back a token the refill already returned**
+  (unreleased add-on). A token held for an item that ended without starting went back
+  to its bucket even when the bucket had filled up since; the refill, capped at the
+  burst, had already paid it back, so returning it let one start more than the limit
+  (1/s, burst 1: two starts 500 ms apart). An admission the cap clips now marks the
+  bucket as a booking does, and a token taken before the mark is forfeited and counted
+  in `forfeited`. `tests/test_ratelimit_unit.c` case 3.
 - **The conformance harness filled every host-table slot.** Its full table left
   `task_flags`, `event_measure`, `settings_provisional` and `settings_hold` NULL, so a
   plug-in calling one of them under the harness would crash instead of being tested.

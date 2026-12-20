@@ -13,7 +13,9 @@
  *  2) BURST: 5 at once, the sixth waits one interval.
  *  3) CHARGES: a token is held until STARTED; an item back at admission without
  *     having started is admitted on it, not charged twice; an item that ends
- *     without starting gives its token back; one that started does not.
+ *     without starting gives its token back; one that started does not; one the
+ *     capped refill already gave back (the bucket full since) is forfeited, not
+ *     given back twice.
  *  4) KEYS and RULES: per task, the default for a task with no rule, an unlimited
  *     default takes no bucket; per tag; KEY_FN with an exemption.
  *  5) BOUNDED: max_keys 2 - a third key is deferred until the soonest bucket fills
@@ -167,6 +169,30 @@ int main(void)
     CHECK(s.admitted == 2 && s.refunded == 1 && s.charges == 0 && s.keys == 1);
     ev(r, GPTPS_EV_FAILED, 100);                                     /* nothing held: a no-op */
     CHECK(adm(r, "t", 0, 103, 8, NULL) == GPTPS_DEFER);
+    gptps_ratelimit_close(r);
+
+    /* a token the capped refill already gave back is not given back again: 1/s,
+     * burst 1 - A takes one at 0 and is held back; B takes the next at 1000 and starts;
+     * A ends at 1500 without starting. Refunding it would let C start at 1500, two
+     * starts inside 500 ms. */
+    r = mk(GPTPS_RATELIMIT_KEY_GLOBAL, 0, 8, 64);
+    CHECK(gptps_ratelimit_set(r, NULL, 1, 1000, 1) == GPTPS_OK);
+    CHECK(adm(r, "t", 0, 110, 0, NULL) == GPTPS_ADMIT);              /* A: held, not started */
+    CHECK(run(r, "t", 0, 111, 1000, NULL) == GPTPS_ADMIT);           /* B: the bucket refilled */
+    ev(r, GPTPS_EV_FAILED, 110);                                     /* A cancelled while waiting */
+    CHECK(adm(r, "t", 0, 112, 1500, &after) == GPTPS_DEFER && after == 500);
+    memset(&s, 0, sizeof s); s.struct_size = sizeof s;
+    CHECK(gptps_ratelimit_get_stats(r, &s) == GPTPS_OK);
+    CHECK(s.forfeited == 1 && s.refunded == 0);
+    CHECK(run(r, "t", 0, 112, 2000, NULL) == GPTPS_ADMIT);           /* on time, not early */
+    /* ... while a token whose bucket stayed short of full is still given back: burst 2,
+     * two taken at 3000, one given back at 3100 - the next is admitted at once */
+    CHECK(gptps_ratelimit_set(r, NULL, 1, 1000, 2) == GPTPS_OK);
+    CHECK(run(r, "t", 0, 113, 3000, NULL) == GPTPS_ADMIT);
+    CHECK(adm(r, "t", 0, 114, 3000, NULL) == GPTPS_ADMIT);
+    CHECK(adm(r, "t", 0, 115, 3000, NULL) == GPTPS_DEFER);
+    ev(r, GPTPS_EV_DROPPED, 114);
+    CHECK(adm(r, "t", 0, 115, 3100, NULL) == GPTPS_ADMIT);
     gptps_ratelimit_close(r);
 
     /* 4) keys and rules */
