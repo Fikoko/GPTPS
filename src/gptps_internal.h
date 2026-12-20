@@ -111,6 +111,12 @@ gptps_status gptps_config_resolve(const gptps_limits *in, gptps_limits *out);
  * immediately after writing the bytes to its pipe. */
 gptps_status gptps_run_capture(const gptps_task_def *def, const void *payload, size_t plen,
                                void **out_result, size_t *out_len);
+/* ABI 2.12: the same, as the item `handle` with `tag` - what gptps_ctx_handle and
+ * gptps_ctx_tag answer in the child. gptps_run_capture is this with 0, 0, kept with its
+ * signature for an external executor (GPTPS_EXEC_SOURCE) that calls it. */
+gptps_status gptps_run_capture_item(const gptps_task_def *def, const void *payload, size_t plen,
+                                    gptps_handle handle, uint64_t tag,
+                                    void **out_result, size_t *out_len);
 
 /* Out-of-process executor (POSIX): fork, apply an OS memory cap in the child,
  * run the task there, and stream the result back. The parent hard-kills the
@@ -180,6 +186,9 @@ typedef struct {
     uint32_t out_capped;       /* OUT: 0, or the result cap (bytes) the program's stdout
                                 * ran past - the job was stopped, the attempt is E_IO */
     unsigned applied;          /* OUT: GPTPS_CAP_*; the engine sets it 0 */
+    gptps_handle handle;       /* ABI 2.12: the item - its handle and GPTPS_SUBMIT_TAG - for */
+    uint64_t     tag;          /* the OOP child's ctx (gptps_ctx_handle / gptps_ctx_tag). Not a
+                                * cap: here because both executors already take this struct */
 } gptps_exec_caps;
 
 gptps_status gptps_oop_execute(const gptps_task_def *def, const void *payload, size_t plen,

@@ -105,7 +105,8 @@ Every field appended since is guarded the same way, against `offsetof` of the fi
 plus its size: `stderr_tail` / `stderr_tail_len` on the event and the dead letter
 (2.7), the dead letter's `options` (2.6) and `measures` / `n_measures` (2.8), and
 `deadline_ms` / `now_ms` on the seam inputs (2.6), and the dead letter's
-`not_before_in_ms` (2.12). Each such block is guaranteed to
+`not_before_in_ms` (2.12), and the 2.12 `tag` on the event (with its `deadline_ms`),
+the dead letter and both seam inputs. Each such block is guaranteed to
 start past the end of the struct as it was before - never in its tail padding, where
 an older host's `struct_size` would already cover it - and `tests/test_abi.c` holds
 every one of those layouts to that on every ABI CI builds, along with the rule that
@@ -118,7 +119,17 @@ A plug-in that submits or forwards work reaches the 2.12 start time
 embeds it by value - so a plug-in that copies a caller's options into a
 `gptps_submit_options` of its own keeps only what that struct holds; to forward a start,
 copy into a `gptps_submit_ext` and compare `struct_size` against
-`offsetof(gptps_submit_ext, not_before_in_ms) + sizeof(uint64_t)`.
+`offsetof(gptps_submit_ext, not_before_in_ms) + sizeof(uint64_t)`. The 2.12 tag
+(`GPTPS_SUBMIT_TAG`) is forwarded the same way, guarded by
+`offsetof(gptps_submit_ext, tag) + sizeof(uint64_t)`; clear the flag when the caller's
+struct is too short, as the engine itself ignores it then.
+
+A task body in a plug-in reads its item's handle and tag through the host-table slots
+`ctx_handle` and `ctx_tag` (2.12). They sit past `settings_hold`, so check
+`api->struct_size >= offsetof(gptps_api_routines, ctx_tag) + sizeof api->ctx_tag` in
+`setup` and decline with `GPTPS_E_ABI` (or do without) on an older host;
+`tests/addon_tag.c` is a minimal example, and `tools/gptps_conformance` has a 2.12 rung
+that hands a plug-in a table ending exactly there.
 
 A plug-in that measures something of its own names it under its namespace
 (`mytool.queue_depth`) and gives every value its method; MEASUREMENTS.md has the rules.

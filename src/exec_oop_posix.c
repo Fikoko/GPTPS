@@ -1359,7 +1359,7 @@ gptps_status gptps_oop_execute(const gptps_task_def *def, const void *payload, s
         report_send(rp[1], REPORT_STARTED, joined, GPTPS_HWM_UNKNOWN);
         close(rp[1]);                                          /* nothing more to report */
         if (def->child_setup) def->child_setup(def->user_data); /* host hardening hook */
-        st = gptps_run_capture(def, payload, plen, &res, &rlen);
+        st = gptps_run_capture_item(def, payload, plen, caps->handle, caps->tag, &res, &rlen);
         st32 = (int32_t)st;
         /* Never let a child declare more than the parent will accept - the parent
          * rejects an oversize record, so sending it would just desynchronise. */

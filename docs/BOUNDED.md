@@ -78,11 +78,11 @@ resources:
 
 | Configuration | The seal allocates | Per item |
 |---|---|---|
-| MANUAL, 256 items | 86,704 bytes | 339 bytes |
-| THREADED, 4 workers, 256 items | 87,408 bytes | 341 bytes |
-| THREADED, 4 workers, 4,096 items | 1,316,208 bytes | 321 bytes |
+| MANUAL, 256 items | 117,424 bytes | 458 bytes |
+| THREADED, 4 workers, 256 items | 118,128 bytes | 461 bytes |
+| THREADED, 4 workers, 4,096 items | 1,807,728 bytes | 441 bytes |
 
-Per item that is roughly the item itself (208 bytes), its payload slot, 8 bytes per
+Per item that is roughly the item itself (328 bytes, 8 of them the ABI 2.12 tag), its payload slot, 8 bytes per
 named resource, and two to four 16-byte index slots. The workers' result buffers and
 the callback records are a fixed cost on top. Open and setup allocate a few kilobytes
 before the seal. To size a static arena exactly, measure your own configuration the

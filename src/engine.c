@@ -47,7 +47,8 @@ struct gptps_reg;   /* forward: ctx carries the running item's registry slot */
 struct gptps_ctx {
     gptps            *engine;
     struct gptps_reg *reg;           /* registry slot of the running task (for per-task setting reads) */
-    gptps_handle      handle;
+    gptps_handle      handle;        /* gptps_ctx_handle */
+    uint64_t          tag;           /* gptps_ctx_tag: the item's GPTPS_SUBMIT_TAG */
     const char       *task_name;
     const void       *payload;
     size_t            payload_len;
@@ -111,6 +112,10 @@ typedef struct gptps_item {
                                       * ordering INPUT for the scheduler / constraint seams, never acted
                                       * on here - `deadline_ms` above is the attempt's timeout, a
                                       * different thing that the watchdog does enforce */
+    uint64_t              tag;       /* ABI 2.12, GPTPS_SUBMIT_TAG: opaque, never read here - echoed
+                                      * on every event, both seams, the dead letter and the ctx;
+                                      * 0 = none given. Set once at submit and never changed, so
+                                      * it survives every retry, REQUEUE cycle and restart */
     uint64_t             *res_reserved; /* named-resource amounts reserved at admit (length res_n); freed+NULLed at release (done-drain), else at item_free */
     size_t                res_n;
     struct gptps_item    *next;
@@ -282,6 +287,8 @@ typedef struct {
     uint32_t         flags;         /* GPTPS_EV_FLAG_* */
     const char      *err;           /* ABI 2.7: stderr tail on FAILED (borrowed for the emit) */
     size_t           err_len;
+    uint64_t         tag;           /* ABI 2.12: the item's tag and due time (gptps_event.tag / */
+    uint64_t         due;           /* .deadline_ms), copied: the item may be freed before the emit */
 } gptps_pending_ev;
 
 static void ev_set_name(char *dst, const char *src)
@@ -997,6 +1004,7 @@ static int64_t sched_key(gptps *e, const gptps_item *it)
     si.attempt = it->attempt;       si.enqueue_ms = it->enqueue_ms;
     si.payload = it->payload;       si.payload_len = it->payload_len;
     si.deadline_ms = it->due_ms;
+    si.tag = it->tag;
     return e->sched_fn(&si, e->sched_ud);
 }
 
@@ -1155,6 +1163,7 @@ static void emit_with(gptps *e, gptps_event_cb cb, void *ud, const gptps_pending
     ev.flags = p->flags;
     ev.measures = nm ? m : NULL; ev.n_measures = nm;
     ev.stderr_tail = p->err_len ? p->err : NULL; ev.stderr_tail_len = p->err_len;
+    ev.tag = p->tag; ev.deadline_ms = p->due;
     if (cb) cb(&ev, ud);
     for (o = e->observers; o; o = o->next) o->fn(&ev, o->ud); /* extra sinks */
 }
@@ -1210,6 +1219,8 @@ bool gptps_is_cancelled(const gptps_ctx *ctx)
 }
 uint64_t    gptps_deadline_ms(const gptps_ctx *ctx)  { return ctx ? ctx->deadline_ms : 0; }
 uint64_t    gptps_now_ms(const gptps_ctx *ctx)       { (void)ctx; return gptps_hal_monotonic_ms(); }
+gptps_handle gptps_ctx_handle(const gptps_ctx *ctx)  { return ctx ? ctx->handle : 0; }
+uint64_t    gptps_ctx_tag(const gptps_ctx *ctx)      { return ctx ? ctx->tag : 0; }
 
 const void *gptps_payload(const gptps_ctx *ctx, size_t *out_len)
 {
@@ -1283,12 +1294,20 @@ gptps_status gptps_result_set_nocopy(gptps_ctx *ctx, void *bytes, size_t len, vo
 gptps_status gptps_run_capture(const gptps_task_def *def, const void *payload, size_t plen,
                                void **out_result, size_t *out_len)
 {
+    return gptps_run_capture_item(def, payload, plen, 0, 0, out_result, out_len);
+}
+
+gptps_status gptps_run_capture_item(const gptps_task_def *def, const void *payload, size_t plen,
+                                    gptps_handle handle, uint64_t tag,
+                                    void **out_result, size_t *out_len)
+{
     struct gptps_ctx ctx;
     gptps_status st;
 
     *out_result = NULL; *out_len = 0;
     memset(&ctx, 0, sizeof ctx);
     ctx.payload = payload; ctx.payload_len = plen;
+    ctx.handle = handle; ctx.tag = tag;   /* the body is the same item in the child */
     ctx.cancel = NULL; /* OOP enforcement is hard-kill, not the cooperative flag */
 
     st = def->run(&ctx, def->user_data);
@@ -1461,6 +1480,7 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
     gptps_exec_caps caps;          /* what a process job may use; the executor says what held */
 
     p.handle = it->handle; ev_set_name(p.name, item_name(it)); p.attempt = it->attempt; p.mem = it->cost.mem_bytes;
+    p.tag = it->tag; p.due = it->due_ms;
     p.result = NULL; p.result_len = 0; p.err = NULL; p.err_len = 0; p.flags = 0;
     p.kind = GPTPS_EV_STARTED; p.status = GPTPS_OK; emit_now(e, cb, ud, &p);
 
@@ -1471,6 +1491,7 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
     memset(&caps, 0, sizeof caps);
     caps.mem = it->cost.mem_bytes;
     caps.cpu_millicpus = it->cpu_cap; caps.io_rbps = it->io_rcap; caps.io_wbps = it->io_wcap;
+    caps.handle = it->handle; caps.tag = it->tag;   /* the OOP child's ctx: gptps_ctx_handle / _tag */
     if (it->def->exec == GPTPS_EXEC_PROGRAM) {   /* ABI 2.7; the def is the registry's full copy */
         /* the values read at submit: tasks.<t>.stop_grace_ms / stderr_tail_bytes are
          * live settings, and this runs with e->m released */
@@ -1482,6 +1503,7 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
         /* in-process path: cooperative cancel via the deadline flag */
         memset(&ctx, 0, sizeof ctx);
         ctx.engine = e; ctx.reg = it->reg; ctx.handle = it->handle; ctx.task_name = it->def->name;
+        ctx.tag = it->tag;
         ctx.payload = it->payload; ctx.payload_len = it->payload_len;
         ctx.deadline_ms = it->deadline_ms; ctx.cancel = &it->cancel;
         if (e->max_items) {                /* bounded: results go into this thread's buffer */
@@ -1853,6 +1875,7 @@ static gptps_admit_decision run_constraints(gptps *e, gptps_item *it, uint32_t *
     in.payload_len = it->payload_len;
     in.deadline_ms = it->due_ms;
     in.now_ms      = gptps_hal_monotonic_ms();
+    in.tag         = it->tag;
     for (c = e->constraints; c; c = c->next) {
         uint32_t ra = 0;
         gptps_admit_decision d = c->fn(&in, &ra, c->ud);
@@ -2031,6 +2054,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                         pend[npend].kind = GPTPS_EV_FAILED; pend[npend].handle = it->handle;
                         ev_set_name(pend[npend].name, item_name(it)); pend[npend].status = GPTPS_E_CANCELLED;
                         pend[npend].attempt = it->attempt; pend[npend].mem = it->cost.mem_bytes;
+                        pend[npend].tag = it->tag; pend[npend].due = it->due_ms;
                         pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0; pend[npend].flags = 0; ++npend;
                     }
                     item_drop(e, it);
@@ -2050,6 +2074,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                     pend[npend].kind = GPTPS_EV_FAILED; pend[npend].handle = it->handle;
                     ev_set_name(pend[npend].name, item_name(it)); pend[npend].status = GPTPS_E_CANCELLED;
                     pend[npend].attempt = it->attempt; pend[npend].mem = it->cost.mem_bytes;
+                    pend[npend].tag = it->tag; pend[npend].due = it->due_ms;
                     pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0; pend[npend].flags = 0; ++npend;
                 }
                 item_drop(e, it);
@@ -2091,6 +2116,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                         ev_set_name(pend[npend].name, item_name(it));
                         pend[npend].status = it->reg->cancelling ? GPTPS_E_CANCELLED : it->outcome;
                         pend[npend].attempt = it->attempt; pend[npend].mem = it->cost.mem_bytes;
+                        pend[npend].tag = it->tag; pend[npend].due = it->due_ms;
                         pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0; pend[npend].flags = 0; ++npend;
                     }
                     item_drop(e, it);
@@ -2099,6 +2125,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                         pend[npend].kind = GPTPS_EV_DEAD_LETTERED; pend[npend].handle = it->handle;
                         ev_set_name(pend[npend].name, item_name(it)); pend[npend].status = it->outcome;
                         pend[npend].attempt = it->attempt; pend[npend].mem = it->cost.mem_bytes;
+                        pend[npend].tag = it->tag; pend[npend].due = it->due_ms;
                         pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0; pend[npend].flags = 0; ++npend;
                     }
                     dead_letter_push(e, it);
@@ -2113,6 +2140,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                     pend[npend].kind = GPTPS_EV_RETRIED; pend[npend].handle = it->handle;
                     ev_set_name(pend[npend].name, item_name(it)); pend[npend].status = it->outcome;
                     pend[npend].attempt = it->attempt; pend[npend].mem = it->cost.mem_bytes;
+                    pend[npend].tag = it->tag; pend[npend].due = it->due_ms;
                     pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0; pend[npend].flags = 0; ++npend;
                 }
                 fifo_push(&announced, it);   /* joins `delayed` after step 2's scan */
@@ -2149,6 +2177,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                                 pend[npend].kind = GPTPS_EV_DEAD_LETTERED; pend[npend].handle = it->handle;
                                 ev_set_name(pend[npend].name, item_name(it)); pend[npend].status = GPTPS_E_SHUTDOWN;
                                 pend[npend].attempt = it->attempt; pend[npend].mem = it->cost.mem_bytes;
+                                pend[npend].tag = it->tag; pend[npend].due = it->due_ms;
                                 pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0;
                                 pend[npend].flags = GPTPS_EV_FLAG_SHUTDOWN; ++npend;
                             }
@@ -2169,6 +2198,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                             pend[npend].kind = GPTPS_EV_DROPPED; pend[npend].handle = it->handle;
                             ev_set_name(pend[npend].name, item_name(it)); pend[npend].status = it->outcome;
                             pend[npend].attempt = it->attempt; pend[npend].mem = it->cost.mem_bytes;
+                            pend[npend].tag = it->tag; pend[npend].due = it->due_ms;
                             pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0; pend[npend].flags = 0; ++npend;
                         }
                         item_drop(e, it);
@@ -2179,6 +2209,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                             pend[npend].kind = GPTPS_EV_DEAD_LETTERED; pend[npend].handle = it->handle;
                             ev_set_name(pend[npend].name, item_name(it)); pend[npend].status = it->outcome;
                             pend[npend].attempt = it->attempt; pend[npend].mem = it->cost.mem_bytes;
+                            pend[npend].tag = it->tag; pend[npend].due = it->due_ms;
                     pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0; pend[npend].flags = 0; ++npend;
                         }
                         dead_letter_push(e, it);
@@ -2278,6 +2309,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                     ev_set_name(pend[npend].name, item_name(it));
                     pend[npend].status = GPTPS_E_SHUTDOWN;
                     pend[npend].attempt = it->attempt; pend[npend].mem = it->cost.mem_bytes;
+                    pend[npend].tag = it->tag; pend[npend].due = it->due_ms;
                     pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0;
                     pend[npend].flags = GPTPS_EV_FLAG_SHUTDOWN; ++npend;
                     if (drop) item_drop(e, it); else dead_letter_push(e, it);
@@ -2313,6 +2345,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                     ev_set_name(pend[npend].name, item_name(it));
                     pend[npend].status = GPTPS_E_SHUTDOWN;
                     pend[npend].attempt = it->attempt; pend[npend].mem = it->cost.mem_bytes;
+                    pend[npend].tag = it->tag; pend[npend].due = it->due_ms;
                     pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0;
                     pend[npend].flags = GPTPS_EV_FLAG_SHUTDOWN; ++npend;
                     if (drop) item_drop(e, it); else dead_letter_push(e, it);
@@ -2376,6 +2409,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                     pend[npend].kind = GPTPS_EV_DEAD_LETTERED; pend[npend].handle = stranded->handle;
                     ev_set_name(pend[npend].name, item_name(stranded)); pend[npend].status = GPTPS_E_BUDGET;
                     pend[npend].attempt = stranded->attempt; pend[npend].mem = stranded->cost.mem_bytes;
+                    pend[npend].tag = stranded->tag; pend[npend].due = stranded->due_ms;
                     pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0; pend[npend].flags = 0; ++npend;
                     dead_letter_push(e, stranded);
                     continue;                            /* rescan: the head may have changed */
@@ -2455,6 +2489,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                     pend[npend].kind = GPTPS_EV_DEAD_LETTERED; pend[npend].handle = best->handle;
                     ev_set_name(pend[npend].name, item_name(best)); pend[npend].status = GPTPS_E_DENIED;
                     pend[npend].attempt = best->attempt; pend[npend].mem = best->cost.mem_bytes;
+                    pend[npend].tag = best->tag; pend[npend].due = best->due_ms;
                     pend[npend].result = NULL; pend[npend].result_len = 0; pend[npend].err = NULL; pend[npend].err_len = 0; pend[npend].flags = 0; ++npend;
                 }
                 dead_letter_push(e, best);               /* denied -> retained */
@@ -4983,6 +5018,7 @@ static void drain_cancelled(gptps *e, gptps_fifo *q, gptps_event_cb cb, void *ud
         p.kind = GPTPS_EV_FAILED; p.handle = it->handle;
         ev_set_name(p.name, item_name(it));
         p.status = GPTPS_E_CANCELLED; p.attempt = it->attempt; p.mem = it->cost.mem_bytes;
+        p.tag = it->tag; p.due = it->due_ms;
         p.result = NULL; p.result_len = 0; p.err = NULL; p.err_len = 0; p.flags = 0;
         emit_now(e, cb, ud, &p);
         item_free(e, it);
@@ -6014,7 +6050,10 @@ static const gptps_api_routines G_API = {
     /* --- ABI 2.10: a config file's value tried provisionally (a write accessor asks);
      * settings defined together, outside a setup */
     gptps_settings_provisional,
-    gptps_settings_hold
+    gptps_settings_hold,
+    /* --- ABI 2.12: which item a dlopen'd body is running as */
+    gptps_ctx_handle,
+    gptps_ctx_tag
 };
 
 /* Undo whatever a FAILED addon setup() managed to register before it gave up.
@@ -6523,6 +6562,8 @@ static gptps_status submit_internal(gptps *e, const char *task_name,
     void *pcopy = NULL;
     int nb = 0;                 /* GPTPS_SUBMIT_NOT_BEFORE applies */
     uint64_t nb_in = 0;         /* ... its not_before_in_ms */
+    int tg = 0;                 /* GPTPS_SUBMIT_TAG applies */
+    uint64_t tag = 0;           /* ... its tag */
 
     if (!e || !task_name) return GPTPS_E_INVAL;
     if (opts && opts->struct_size < GPTPS_SUBMIT_OPTIONS_MIN_SIZE) return GPTPS_E_INVAL; /* ABI: append-safe floor */
@@ -6532,6 +6573,11 @@ static gptps_status submit_internal(gptps *e, const char *task_name,
         opts->struct_size >= offsetof(gptps_submit_ext, not_before_in_ms) + sizeof(uint64_t)) {
         nb = 1;
         nb_in = ((const gptps_submit_ext *)(const void *)opts)->not_before_in_ms;
+    }
+    if (opts && (opts->flags & GPTPS_SUBMIT_TAG) &&
+        opts->struct_size >= offsetof(gptps_submit_ext, tag) + sizeof(uint64_t)) {
+        tg = 1;
+        tag = ((const gptps_submit_ext *)(const void *)opts)->tag;
     }
     /* An engine INHERITED across a fork may have its mutex held by a thread that
      * did not survive, so taking it below would block forever. Fail instead of
@@ -6649,6 +6695,10 @@ static gptps_status submit_internal(gptps *e, const char *task_name,
             it->to_start = (it->not_before_ms > it->enqueue_ms);
             it->submit_flags |= GPTPS_SUBMIT_NOT_BEFORE;
         }
+        if (tg) {
+            it->tag = tag;
+            it->submit_flags |= GPTPS_SUBMIT_TAG;   /* a tag of 0 given is still given */
+        }
     }
     /* default ordering key - or a stable hook's, asked now and only now; a hook that is
      * not stable re-scores every pass */
@@ -6688,6 +6738,7 @@ static gptps_status submit_internal(gptps *e, const char *task_name,
         gptps_cb_thread *in = NULL;
         p.kind = GPTPS_EV_QUEUED; p.handle = h; ev_set_name(p.name, r->def.name);
         p.status = GPTPS_OK; p.attempt = 0; p.mem = mem;
+        p.tag = it->tag; p.due = it->due_ms;   /* read under e->m: once unlocked it may be gone */
         p.result = NULL; p.result_len = 0; p.err = NULL; p.err_len = 0; p.flags = 0;
         /* Once: see "the config file" - and not while the open is still reading it, as
          * when an add-on submits as it loads, since its keys are not claimed yet. The
@@ -6774,6 +6825,7 @@ gptps_status gptps_cancel(gptps *e, gptps_handle h)
      * removed above; free it and emit a terminal cancelled event with the lock released. */
     p.kind = GPTPS_EV_FAILED; p.handle = h; ev_set_name(p.name, item_name(it));
     p.status = GPTPS_E_CANCELLED; p.attempt = it->attempt; p.mem = it->cost.mem_bytes;
+    p.tag = it->tag; p.due = it->due_ms;
     p.result = NULL; p.result_len = 0; p.err = NULL; p.err_len = 0; p.flags = 0;
     cb = e->ev_cb; ud = e->ev_ud;
     item_drop(e, it);
@@ -7016,6 +7068,7 @@ size_t gptps_dead_letter_drain(gptps *e, gptps_dead_letter_cb cb, void *user_dat
                 uint64_t now = gptps_hal_monotonic_ms();
                 dl.not_before_in_ms = it->not_before_ms > now ? it->not_before_ms - now : 0u;
             }
+            dl.tag = it->tag;
             cb(&dl, user_data);
         }
         item_free(e, it);
@@ -7278,6 +7331,7 @@ gptps_status gptps_shutdown_ex(gptps *e, const gptps_shutdown_options *opt)
         ev_set_name(p.name, item_name(it));
         p.status = GPTPS_E_SHUTDOWN;
         p.attempt = it->attempt; p.mem = it->cost.mem_bytes;
+        p.tag = it->tag; p.due = it->due_ms;
         p.result = NULL; p.result_len = 0; p.err = NULL; p.err_len = 0;
         p.flags = GPTPS_EV_FLAG_SHUTDOWN;
         if (drop) item_drop(e, it); else dead_letter_push(e, it);

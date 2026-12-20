@@ -521,6 +521,15 @@ target_link_libraries(test_not_before PRIVATE gptps)
 add_test(NAME not_before COMMAND test_not_before)
 set_tests_properties(not_before PROPERTIES TIMEOUT 60)
 
+# The per-item tag (ABI 2.12, GPTPS_SUBMIT_TAG): on every event, both seams, the dead
+# letter and the ctx, through retries, REQUEUE, re-drive, shutdown_ex and a service's
+# restarts; gptps_ctx_handle.
+add_executable(test_tag tests/test_tag.c)
+target_include_directories(test_tag PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_tag PRIVATE gptps)
+add_test(NAME tag COMMAND test_tag)
+set_tests_properties(tag PROPERTIES TIMEOUT 60)
+
 add_executable(test_deadletter tests/test_deadletter.c) # dead-letter drain API
 target_include_directories(test_deadletter
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -767,6 +776,20 @@ if(UNIX)
     target_link_libraries(test_fork PRIVATE gptps)
     add_test(NAME fork COMMAND test_fork)
     set_tests_properties(fork PROPERTIES TIMEOUT 30)
+
+    # gptps_ctx_handle / gptps_ctx_tag in a forked OOP child and through the host table
+    add_library(addon_tag MODULE tests/addon_tag.c)
+    target_include_directories(addon_tag PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(addon_tag PROPERTIES PREFIX "")
+    add_executable(test_tag_proc tests/test_tag_proc.c)
+    target_include_directories(test_tag_proc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_tag_proc PRIVATE gptps)
+    target_compile_definitions(test_tag_proc PRIVATE ADDON_TAG_PATH="$<TARGET_FILE:addon_tag>")
+    add_dependencies(test_tag_proc addon_tag)
+    add_test(NAME tag_proc COMMAND test_tag_proc)
+    set_tests_properties(tag_proc PROPERTIES TIMEOUT 60)
+    add_test(NAME conformance_tag COMMAND gptps_conformance $<TARGET_FILE:addon_tag>)
+    set_tests_properties(conformance_tag PROPERTIES TIMEOUT 60)
 
     add_executable(test_oop tests/test_oop.c)
     target_include_directories(test_oop

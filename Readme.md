@@ -209,7 +209,8 @@ calls `dlopen`, so it needs `-ldl`). Pick which add-ons get built with
 | `gptps_shutdown_ex(e, &opt)` | the same, handing every dead letter left (those it made included) to `opt.dead_letter` first |
 
 Inside a task you get a `gptps_ctx *`: `gptps_payload()`, `gptps_is_cancelled()` (poll it
-for cooperative timeout), `gptps_result_set()` / `gptps_result_set_nocopy()`.
+for cooperative timeout), `gptps_result_set()` / `gptps_result_set_nocopy()`, and (ABI 2.12)
+`gptps_ctx_handle()` / `gptps_ctx_tag()` for the item's own handle and tag.
 
 ## Common tasks
 
@@ -248,6 +249,22 @@ gptps_submit_ex(e, "report", buf, len, &x.base, &h);
 It waits in the same due-ordered queue as retries in backoff, so a backlog of parked
 work costs a dispatcher pass nothing per item ([`tests/test_delayed_perf.c`](tests/test_delayed_perf.c)).
 `gptps_durable_queue` journals the start, so recovered work keeps it.
+
+**Tag an item.** `GPTPS_SUBMIT_TAG` (ABI 2.12) attaches an opaque 64-bit value - a request
+id, a trace id, an index into your own table - that the engine never reads but hands back
+everywhere the item shows up: on each event (`ev->tag`), to the scheduler and constraint
+seams, on its dead letter, and to the running body through `gptps_ctx_tag(ctx)`:
+
+```c
+gptps_submit_ext x = { { sizeof x } };
+x.base.flags = GPTPS_SUBMIT_TAG; x.tag = request_id;
+gptps_submit_ex(e, "report", buf, len, &x.base, &h);
+```
+
+The tag survives retries, `REQUEUE`, a dead-letter re-drive (copy `dl->tag` back with the
+flag) and the out-of-process child; `gptps_durable_queue`, `gptps_balance`, `gptps_orch`,
+`gptps_xport` and the TUI's re-run carry it. Events also carry the item's due time,
+`ev->deadline_ms` (0 for none).
 
 **3. Cap how much runs at once (the budget).** Open with explicit limits (or a
 [config file](#configuration-file-optional), so you can re-tune without recompiling):
@@ -1028,7 +1045,7 @@ amalgamation.
 Each add-on is its own installable library (`gptps::pool`, …) with a header, a `.pc` file
 and an amalgamation pair, so you can take a subset without cloning.
 
-At a glance: **63** public functions · **ABI 2.12** (append-only; 2.0 was the first
+At a glance: **65** public functions · **ABI 2.12** (append-only; 2.0 was the first
 and, by design, the last breaking change) · **15** add-on modules + 1 example binary
 plug-in · **129** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
 matrix), every one required to pass - and a release tag publishes nothing until all of

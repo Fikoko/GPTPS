@@ -630,7 +630,13 @@ and appends `not_before_in_ms` to `gptps_dead_letter`. It also adds `gptps_submi
 because `gptps_submit_options` had stopped being growable: `gptps_dead_letter` embeds it
 by value with fields after it, so appending to it would have been a reshape after all.
 `gptps_submit_ext` begins with one, `gptps_submit_ex` takes `&x.base` unchanged, and
-struct_size tells the engine which it was given.
+struct_size tells the engine which it was given. 2.12 also adds a per-item tag
+(`GPTPS_SUBMIT_TAG`, `gptps_submit_ext.tag`): an opaque value the engine stores in the
+item and only echoes - in `gptps_event`, the seam inputs and `gptps_dead_letter` (each
+appends `tag`; the event also appends `deadline_ms`) and through `gptps_ctx_tag` /
+`gptps_ctx_handle`, which the host table appends as `ctx_handle` and `ctx_tag`. It is
+copied with the item through every retry, REQUEUE and hand-back, and passed to the
+out-of-process child in `gptps_exec_caps`, so nothing has to look it up.
 
 ---
 

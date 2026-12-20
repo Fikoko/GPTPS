@@ -101,7 +101,11 @@ extern "C" {
  * host before the engine is freed) and appends `attempts_run` to gptps_dead_letter;
  * 2.12 adds a start time, GPTPS_SUBMIT_NOT_BEFORE, carried by gptps_submit_ext (the
  * growable successor of gptps_submit_options, which gptps_dead_letter's embedding of it
- * froze), and appends `not_before_in_ms` to gptps_dead_letter.
+ * froze), and appends `not_before_in_ms` to gptps_dead_letter; and, also 2.12, a
+ * per-item opaque tag, GPTPS_SUBMIT_TAG (gptps_submit_ext.tag), echoed as `tag` on
+ * gptps_event, gptps_sched_input, gptps_constraint_input and gptps_dead_letter, the
+ * item's due time appended to gptps_event as `deadline_ms`, gptps_ctx_handle and
+ * gptps_ctx_tag, and `ctx_handle` / `ctx_tag` appended to the host table.
  * Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
 #define GPTPS_ABI_VERSION_MAJOR 2u
 #define GPTPS_ABI_VERSION_MINOR 12u
@@ -235,6 +239,14 @@ GPTPS_API bool        gptps_is_cancelled(const gptps_ctx *ctx);
 GPTPS_API uint64_t    gptps_deadline_ms(const gptps_ctx *ctx);  /* monotonic; 0 = none */
 GPTPS_API uint64_t    gptps_now_ms(const gptps_ctx *ctx);       /* monotonic */
 GPTPS_API const void *gptps_payload(const gptps_ctx *ctx, size_t *out_len); /* input bytes */
+/* ABI 2.12: which item this run is - the handle gptps_submit returned for it, the same
+ * on every attempt, retry and REQUEUE cycle, and a service's restarts - and the tag its
+ * submit gave it (GPTPS_SUBMIT_TAG; 0 when none was given). So a body can name itself
+ * to the host's own tables, report progress against the handle, or cancel siblings,
+ * without the host having to smuggle either into the payload. Work in a
+ * GPTPS_EXEC_OOP body too, in the forked child. 0 for a NULL ctx. */
+GPTPS_API gptps_handle gptps_ctx_handle(const gptps_ctx *ctx);
+GPTPS_API uint64_t     gptps_ctx_tag(const gptps_ctx *ctx);
 GPTPS_API void        gptps_log(gptps_ctx *ctx, gptps_log_level lvl, const char *msg);
 
 /* Result delivery goes through the ctx so ownership is UNIFORM across the
@@ -1056,10 +1068,24 @@ typedef struct {
  * whose struct_size is sizeof(gptps_submit_options) is still valid, and simply sets
  * nothing this struct adds. An add-on that copies a caller's options into a
  * gptps_submit_options of its own keeps only what that holds. */
+/* ABI 2.12: apply gptps_submit_ext.tag - an opaque 64-bit value the engine never
+ * interprets and keeps with the item for its whole life: every attempt, retry, REQUEUE
+ * cycle and service restart. It is echoed back as `tag` on every gptps_event of the
+ * item, on gptps_sched_input and gptps_constraint_input, on its gptps_dead_letter (so a
+ * gptps_shutdown_ex hand-back or a dead-letter drain can re-submit it with the same
+ * tag), and to the body through gptps_ctx_tag. What it means is the host's: a tenant
+ * or account id, a trace or correlation id, a dedup key's hash, an index into the
+ * host's own table of items - what a host otherwise had to parse back out of payloads,
+ * or record under a lock held across gptps_submit to learn the handle first. Not
+ * unique and not checked: two items may carry the same tag. Without the flag (or with
+ * a struct_size that does not cover `tag`) the item's tag is 0. */
+#define GPTPS_SUBMIT_TAG         0x20u /* apply gptps_submit_ext.tag (ABI 2.12) */
+
 typedef struct {
     gptps_submit_options base;         /* base.struct_size = sizeof(gptps_submit_ext) */
     uint64_t             not_before_in_ms;  /* GPTPS_SUBMIT_NOT_BEFORE: ms from this submit
                                         * until it may be admitted */
+    uint64_t             tag;          /* GPTPS_SUBMIT_TAG: the item's opaque tag (2.12) */
 } gptps_submit_ext;
 
 /* Like gptps_submit, but applies the per-item overrides in `opts` (NULL =>
@@ -1336,6 +1362,16 @@ typedef struct {
      * only for the duration of the callback. Read only if struct_size covers it. */
     const char          *stderr_tail;
     size_t               stderr_tail_len;
+    /* ABI 2.12: the item's tag (GPTPS_SUBMIT_TAG), on every kind of event an item has,
+     * from QUEUED to its terminal one; 0 when its submit gave none. And its due time
+     * (GPTPS_SUBMIT_DEADLINE) on the engine's monotonic clock, the clock of ts_ms -
+     * the value the scheduler and constraint seams see as their deadline_ms; 0 = none.
+     * So an observer alone can tell work that finished late (ts_ms > deadline_ms on a
+     * FINISHED) without a table of its own filled at submit. An event an add-on emits
+     * itself (the host table's emit_event) holds what that add-on put in it. Read only
+     * if struct_size covers them. */
+    uint64_t             tag;
+    uint64_t             deadline_ms;
 } gptps_event;
 
 /* On a GPTPS_EV_DEAD_LETTERED or GPTPS_EV_DROPPED: teardown imposed this disposition
@@ -1427,6 +1463,11 @@ typedef struct {
      * sizeof(gptps_submit_ext) and not_before_in_ms to this. &options alone re-drives
      * with the flag ignored: start now. Read only if struct_size covers it. */
     uint64_t             not_before_in_ms;
+    /* ABI 2.12: the item's tag (GPTPS_SUBMIT_TAG: options.flags has the flag when its
+     * submit gave one). options cannot carry it either: to re-drive with it, copy
+     * options into a gptps_submit_ext's base as for not_before_in_ms and set its tag to
+     * this. Read only if struct_size covers it. */
+    uint64_t             tag;
 } gptps_dead_letter;
 
 /* Current number of retained dead-lettered tasks (does not drain). */
@@ -1843,6 +1884,10 @@ typedef struct {
      * the engine's. Check struct_size before reading either. */
     uint64_t          deadline_ms;
     uint64_t          now_ms;
+    /* ABI 2.12: the item's tag (GPTPS_SUBMIT_TAG); 0 = none given. What a per-tenant or
+     * per-key admission rule keys on without parsing the payload. Check struct_size
+     * before reading it. */
+    uint64_t          tag;
 } gptps_constraint_input;
 
 /* A constraint hook is consulted at admission time (in the dispatcher, so it
@@ -1873,6 +1918,10 @@ typedef struct {
      * is the stable key the NOTE on the scheduler seam asks for. Check struct_size
      * before reading it. */
     uint64_t          deadline_ms;
+    /* ABI 2.12: the item's tag (GPTPS_SUBMIT_TAG); 0 = none given. It does not move
+     * while the item waits, so a score built from it is stable. Check struct_size
+     * before reading it. */
+    uint64_t          tag;
 } gptps_sched_input;
 typedef int64_t (*gptps_sched_fn)(const gptps_sched_input *in, void *user_data);
 
@@ -1981,6 +2030,11 @@ typedef struct {
      * checked against each other OUTSIDE its setup (a setup already holds). Check
      * struct_size first. */
     gptps_status         (*settings_hold)(gptps *e, int hold);
+    /* --- ABI 2.12: gptps_ctx_handle and gptps_ctx_tag, so a dlopen'd body can learn
+     * which item it is running as. Check struct_size first: an older core's table ends
+     * before them. */
+    gptps_handle         (*ctx_handle)(const gptps_ctx *ctx);
+    uint64_t             (*ctx_tag)(const gptps_ctx *ctx);
 
     /* DELIBERATELY ABSENT, so the omissions read as decisions rather than oversights:
      *   open / open_ex / shutdown / step - engine LIFECYCLE is the host's. A module

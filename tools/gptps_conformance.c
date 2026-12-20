@@ -106,6 +106,12 @@ static gptps_status p_set_task_priority(gptps *e, const char *t, int p) { (void)
 static const char  *p_strerror(gptps_status s) { (void)s; if(!g_poisoned) g_poisoned="strerror"; return "?"; }
 static const char  *p_version(void) { if(!g_poisoned) g_poisoned="version"; return "?"; }
 static gptps_status p_set_scheduler_ex(gptps *e, gptps_sched_fn f, void *u, const char *o, unsigned fl) { (void)e;(void)f;(void)u;(void)o;(void)fl; if(!g_poisoned) g_poisoned="set_scheduler_ex"; return GPTPS_E_ABI; }
+static gptps_status p_task_flags(gptps *e, const char *n, uint64_t *o) { (void)e;(void)n;(void)o; if(!g_poisoned) g_poisoned="task_flags"; return GPTPS_E_ABI; }
+static const gptps_measure *p_event_measure(const gptps_event *ev, const char *n) { (void)ev;(void)n; if(!g_poisoned) g_poisoned="event_measure"; return NULL; }
+static int          p_settings_provisional(gptps *e, const char *k) { (void)e;(void)k; if(!g_poisoned) g_poisoned="settings_provisional"; return 0; }
+static gptps_status p_settings_hold(gptps *e, int h) { (void)e;(void)h; if(!g_poisoned) g_poisoned="settings_hold"; return GPTPS_E_ABI; }
+static gptps_handle p_ctx_handle(const gptps_ctx *c) { (void)c; if(!g_poisoned) g_poisoned="ctx_handle"; return 0; }
+static uint64_t     p_ctx_tag(const gptps_ctx *c) { (void)c; if(!g_poisoned) g_poisoned="ctx_tag"; return 0; }
 
 /* emit_event has no public symbol (it is internal to the engine), so the harness
  * supplies a benign stand-in rather than the real thing. A plug-in that emits an
@@ -161,6 +167,12 @@ static void build_table(gptps_api_routines *t, size_t rung_size)
     SLOT(strerror_fn,             gptps_strerror,                p_strerror);
     SLOT(version,                 gptps_version,                 p_version);
     SLOT(set_scheduler_ex,        gptps_set_scheduler_ex,        p_set_scheduler_ex);
+    SLOT(task_flags,              gptps_task_flags,              p_task_flags);
+    SLOT(event_measure,           gptps_event_measure,           p_event_measure);
+    SLOT(settings_provisional,    gptps_settings_provisional,    p_settings_provisional);
+    SLOT(settings_hold,           gptps_settings_hold,           p_settings_hold);
+    SLOT(ctx_handle,              gptps_ctx_handle,              p_ctx_handle);
+    SLOT(ctx_tag,                 gptps_ctx_tag,                 p_ctx_tag);
 #undef SLOT
 }
 
@@ -280,7 +292,14 @@ int main(int argc, char **argv)
             { "v1.9",  offsetof(gptps_api_routines, define_resource) },
             { "v1.10", offsetof(gptps_api_routines, set_scheduler) },
             { "v1.12", offsetof(gptps_api_routines, is_cancelled) },
-            { "2.1",   sizeof(gptps_api_routines) },
+            /* 2.1 ended at set_scheduler_ex; 2.8, 2.10 and 2.12 each appended. Until
+             * 2.12 the ladder stopped at "2.1" = the whole table, whose later slots it
+             * left NULL - so a plug-in that guarded task_flags correctly was handed a
+             * NULL to call on the top rung. */
+            { "2.1",   offsetof(gptps_api_routines, task_flags) },
+            { "2.8",   offsetof(gptps_api_routines, settings_provisional) },
+            { "2.10",  offsetof(gptps_api_routines, ctx_handle) },
+            { "2.12",  sizeof(gptps_api_routines) },
         };
         size_t n = sizeof rungs / sizeof rungs[0];
         for (i = 0; i < (int)n; ++i) {

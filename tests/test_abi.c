@@ -387,7 +387,7 @@ int main(void)
                                    offsetof(gptps_api_routines, event_measure) + sizeof(void (*)(void))) ? 1 : -1];
             typedef char hh_after[(offsetof(gptps_api_routines, settings_hold) ==
                                    offsetof(gptps_api_routines, settings_provisional) + sizeof(void (*)(void))) ? 1 : -1];
-            typedef char hp_last[(offsetof(gptps_api_routines, settings_hold) + sizeof(void (*)(void)) ==
+            typedef char hp_last[(offsetof(gptps_api_routines, settings_hold) + sizeof(void (*)(void)) <=
                                   sizeof(gptps_api_routines)) ? 1 : -1];
             int (*fp)(gptps *, const char *) = gptps_settings_provisional;
             gptps_status (*fh)(gptps *, int) = gptps_settings_hold;
@@ -431,6 +431,42 @@ int main(void)
             (void)sizeof(dl_nb_after); (void)sizeof(dl_nb_last); (void)sizeof(se_base);
             (void)sizeof(se_past); (void)sizeof(dl_opts_kept);
         }
+        /* 2.12, the per-item tag: gptps_submit_ext appends `tag` after not_before_in_ms;
+         * gptps_event appends tag then deadline_ms after stderr_tail_len, its last 2.7
+         * member, starting past the end of the 2.11 event on every ABI (the struct holds
+         * uint64_t members, so its size is already a multiple of their alignment);
+         * gptps_dead_letter, gptps_sched_input and gptps_constraint_input append `tag`;
+         * the host table appends ctx_handle right after settings_hold, then ctx_tag, the
+         * last member. */
+        {
+            typedef char se_tag[(offsetof(gptps_submit_ext, tag) ==
+                                 offsetof(gptps_submit_ext, not_before_in_ms) + sizeof(uint64_t) &&
+                                 offsetof(gptps_submit_ext, tag) + sizeof(uint64_t) == sizeof(gptps_submit_ext)) ? 1 : -1];
+            typedef char ev_tag[(offsetof(gptps_event, tag) >=
+                                 offsetof(gptps_event, stderr_tail_len) + sizeof(size_t) &&
+                                 offsetof(gptps_event, deadline_ms) == offsetof(gptps_event, tag) + sizeof(uint64_t) &&
+                                 offsetof(gptps_event, deadline_ms) + sizeof(uint64_t) == sizeof(gptps_event)) ? 1 : -1];
+            typedef char dl_tag[(offsetof(gptps_dead_letter, tag) >=
+                                 offsetof(gptps_dead_letter, not_before_in_ms) + sizeof(uint64_t) &&
+                                 offsetof(gptps_dead_letter, tag) + sizeof(uint64_t) <= sizeof(gptps_dead_letter)) ? 1 : -1];
+            typedef char si_tag[(offsetof(gptps_sched_input, tag) >=
+                                 offsetof(gptps_sched_input, deadline_ms) + sizeof(uint64_t) &&
+                                 offsetof(gptps_sched_input, tag) + sizeof(uint64_t) <= sizeof(gptps_sched_input)) ? 1 : -1];
+            typedef char ci_tag[(offsetof(gptps_constraint_input, tag) >=
+                                 offsetof(gptps_constraint_input, now_ms) + sizeof(uint64_t) &&
+                                 offsetof(gptps_constraint_input, tag) + sizeof(uint64_t) <= sizeof(gptps_constraint_input)) ? 1 : -1];
+            typedef char hc_after[(offsetof(gptps_api_routines, ctx_handle) ==
+                                   offsetof(gptps_api_routines, settings_hold) + sizeof(void (*)(void))) ? 1 : -1];
+            typedef char ht_last[(offsetof(gptps_api_routines, ctx_tag) ==
+                                  offsetof(gptps_api_routines, ctx_handle) + sizeof(void (*)(void)) &&
+                                  offsetof(gptps_api_routines, ctx_tag) + sizeof(void (*)(void)) ==
+                                  sizeof(gptps_api_routines)) ? 1 : -1];
+            gptps_handle (*fh)(const gptps_ctx *) = gptps_ctx_handle;
+            uint64_t (*ft)(const gptps_ctx *) = gptps_ctx_tag;
+            (void)sizeof(se_tag); (void)sizeof(ev_tag); (void)sizeof(dl_tag); (void)sizeof(si_tag);
+            (void)sizeof(ci_tag); (void)sizeof(hc_after); (void)sizeof(ht_last);
+            CHECK(fh != NULL && ft != NULL && fh(NULL) == 0 && ft(NULL) == 0);
+        }
         /* The ABI this file guards. A new minor appends something: add its guards
          * above, then move this. */
         CHECK(GPTPS_ABI_VERSION_MAJOR == 2u && GPTPS_ABI_VERSION_MINOR == 12u);
@@ -444,7 +480,8 @@ int main(void)
         static const char *const task_skip[] = { "GPTPS_TASK_NAME_MAX", NULL };
         static const flag_def submit[] = {
             FLAG(GPTPS_SUBMIT_PRIORITY), FLAG(GPTPS_SUBMIT_POLICY),
-            FLAG(GPTPS_SUBMIT_TIMEOUT_MS), FLAG(GPTPS_SUBMIT_DEADLINE), FLAG(GPTPS_SUBMIT_NOT_BEFORE)
+            FLAG(GPTPS_SUBMIT_TIMEOUT_MS), FLAG(GPTPS_SUBMIT_DEADLINE), FLAG(GPTPS_SUBMIT_NOT_BEFORE),
+            FLAG(GPTPS_SUBMIT_TAG)
         };
         static const flag_def evflag[] = {
             FLAG(GPTPS_EV_FLAG_SHUTDOWN), FLAG(GPTPS_EV_FLAG_SELF_CANCELLED)
@@ -462,7 +499,7 @@ int main(void)
         check_bits("GPTPS_CAP_*", cap, NELEM(cap));
         /* The task flags live in a uint64_t; the others in 32-bit words. */
         CHECK((GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_POLICY | GPTPS_SUBMIT_TIMEOUT_MS |
-               GPTPS_SUBMIT_DEADLINE | GPTPS_SUBMIT_NOT_BEFORE) <= 0xFFFFFFFFu);
+               GPTPS_SUBMIT_DEADLINE | GPTPS_SUBMIT_NOT_BEFORE | GPTPS_SUBMIT_TAG) <= 0xFFFFFFFFu);
 #if defined(GPTPS_PUBLIC_HEADER)
         check_family_complete(GPTPS_PUBLIC_HEADER, "GPTPS_TASK_", task_skip, task, NELEM(task));
         check_family_complete(GPTPS_PUBLIC_HEADER, "GPTPS_SUBMIT_", NULL, submit, NELEM(submit));
