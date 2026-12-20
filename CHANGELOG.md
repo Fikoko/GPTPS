@@ -200,6 +200,25 @@ the release version and is documented in `include/gptps.h`.
   the same; `gptps_durable_queue` skips SAMPLE and PROGRESS without its lock.
   `tests/test_stats_unit.c` holds stats to it.
 
+- **`gptps_orch` graphs: gate ids, trigger rules, data passing.** A held gate had no
+  handle until released, so A -> B -> C could not be declared up front.
+  `gptps_orch_gate(o, &spec, &id)` gives a gate an id at once (`GPTPS_ORCH_ID_BIT`
+  set, so it never collides with an engine handle), and an id is accepted as a
+  dependency by `gptps_orch_gate` and `gptps_orch_after` alike, so a graph of any depth
+  is declared before any of it runs. A dependency must name an id already issued, so a
+  cycle cannot be declared; an id no longer remembered is refused with
+  `GPTPS_E_NOTFOUND` instead of waiting forever. `spec.trigger` picks the rule -
+  `ALL_DONE` (the old one), `ALL_SUCCESS`, `ANY_FAILED`, `ANY_DONE`, `ANY_SUCCESS`,
+  `NONE_FAILED`, `ALL_FAILED` - each deciding as early as it can; a gate that can no
+  longer fire is SKIPPED, which its dependents see, so a failure propagates down the
+  graph. `spec.combine` builds the child payload from the parents' captured `FINISHED`
+  results, with bounded copies (`capture_max` per parent, `combine_cap` out). Also new:
+  `gptps_orch_latch` / `gptps_orch_open` (a host-opened gate, to declare a graph behind
+  or wait on something outside the engine), `gptps_orch_cancel` (a waiting gate
+  resolves FAILED/`GPTPS_E_CANCELLED`, a submitted one is cancelled in the engine),
+  `gptps_orch_gate_state`, and RELEASED / RESOLVED notes through `spec.notify`, which
+  carry the item's handle. Add-on only; no core change. `tests/test_orch_dag.c`.
+
 ### Changed
 
 - **perf(settings): the settings registry and the config file stop being quadratic.**
@@ -296,6 +315,19 @@ the release version and is documented in `include/gptps.h`.
   with no PR runs from the Actions tab (`workflow_dispatch`). A newer push to a PR cancels
   the run it makes obsolete; `main`, tags (and so the release gate), the weekly run and
   manual runs are never cancelled.
+
+- **`gptps_orch`: a terminal event costs O(1 + k), not O(every gate held).** The
+  observer walked every gate and every dependency of each on every terminal event in
+  the engine, including the ones no gate named: O(G x d) on the emit path. A reverse
+  index (awaited handle or gate id -> its waiting gates) makes it one expected-O(1)
+  lookup plus the k gates touched; gates whose submit was refused transiently are
+  retried from an explicit READY list, in creation order, as before. Gates are freed
+  one by one instead of compacting an array, and `gptps_orch_pending()` /
+  `gptps_orch_stalled()` are O(1) counters. The remembered-handle set now also keeps
+  how each handle ended (a trigger rule needs it), and stays bounded as before
+  (`done_cap`, `gptps_orch_prune`): the smaller "high-water mark plus in-flight handles"
+  form would forget exactly that. `tests/test_orch_perf.c` (n gates, 2n events: the
+  old walk measured ~8.9x per doubling, now ~2.4x).
 
 ### Fixed
 
