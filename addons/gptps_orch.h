@@ -107,7 +107,10 @@ gptps_status gptps_orch_after(gptps_orch *o, const char *task,
  * the release: it is held as an absolute time and handed over as what is left of it,
  * so work that waited for its dependencies past its due time is submitted due now -
  * where a deadline-first scheduler puts it first, and a shed-late constraint
- * (addons/gptps_sched) may refuse it. GPTPS_E_INVAL for an `opts` smaller than
+ * (addons/gptps_sched) may refuse it. A tag (GPTPS_SUBMIT_TAG, ABI 2.12: pass a
+ * gptps_submit_ext's &base) is held with the gate and given to the item it releases.
+ * A start time (GPTPS_SUBMIT_NOT_BEFORE) applies only to work submitted at once: a
+ * held gate's item starts as it is released. GPTPS_E_INVAL for an `opts` smaller than
  * gptps_submit_ex accepts. */
 gptps_status gptps_orch_after_ex(gptps_orch *o, const char *task,
                                  const void *payload, size_t len,

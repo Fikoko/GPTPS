@@ -114,8 +114,12 @@ gptps_status gptps_balance_submit_ex(gptps_balance *b, const char *task,
  * the item is dispatched to. A due time counts from THIS call: it is held as an
  * absolute time while the item waits here, and the shard gets what is left of it (0,
  * "due now", once it has passed). To have the router order by it too, open with
- * GPTPS_BALANCE_BY_DEADLINE. GPTPS_E_INVAL for an `opts` smaller than gptps_submit_ex
- * accepts. */
+ * GPTPS_BALANCE_BY_DEADLINE. A tag (GPTPS_SUBMIT_TAG, ABI 2.12: pass a
+ * gptps_submit_ext's &base) goes to the shard's item as well, and the events this
+ * module emits itself for the item - its QUEUED, a cancel while it waits here, a
+ * refusal - carry it as the shard's do. A start time (GPTPS_SUBMIT_NOT_BEFORE) is not
+ * forwarded: the item is handed over to start at once. GPTPS_E_INVAL for an `opts`
+ * smaller than gptps_submit_ex accepts. */
 gptps_status gptps_balance_submit_opts(gptps_balance *b, const char *task,
                                        const void *payload, size_t len,
                                        const gptps_submit_options *opts,

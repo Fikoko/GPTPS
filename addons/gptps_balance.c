@@ -43,6 +43,8 @@ typedef struct bitem {
     int          has_o;       /* gptps_balance_submit_opts: options for the shard */
     gptps_submit_options o;   /* ... as given, except a due time, held in `due` */
     uint64_t     due;         /* GPTPS_SUBMIT_DEADLINE: absolute, gptps_now_ms clock */
+    uint64_t     tag;         /* GPTPS_SUBMIT_TAG (o.flags has it): the shard's item gets it, and
+                               * this module's own events carry it */
     char        *task;
     void        *payload;
     size_t       len;
@@ -167,13 +169,14 @@ static void item_free(bitem *it)
 { if (it) { free(it->task); free(it->payload); free(it); } }
 
 static void emit_as(gptps_balance *b, gptps_balance_handle bh, const char *task,
-                    gptps_event_kind kind, gptps_status st)
+                    gptps_event_kind kind, gptps_status st, uint64_t tag)
 {
     gptps_event ev;
     if (!b->cb) return;
     memset(&ev, 0, sizeof ev);
     ev.struct_size = sizeof ev; ev.kind = kind; ev.handle = bh;
     ev.task_name = task; ev.ts_ms = gptps_now_ms(NULL); ev.status = st;
+    ev.tag = tag;   /* as the engine's own events carry it (ABI 2.12) */
     /* This module's own DEAD_LETTERED / DROPPED with E_SHUTDOWN are always teardown's:
      * a stopping shard refused the dispatch, or close found the item still queued. A
      * body's own E_SHUTDOWN arrives forwarded, with the shard's flags. */
@@ -189,7 +192,7 @@ static void emit_as(gptps_balance *b, gptps_balance_handle bh, const char *task,
  * need under the lock and use emit_as. */
 static void emit_own(gptps_balance *b, const bitem *it, gptps_event_kind kind, gptps_status st)
 {
-    emit_as(b, it->bh, it->task, kind, st);
+    emit_as(b, it->bh, it->task, kind, st, it->tag);
 }
 
 /* Hand queued work to shards with room. b->mu HELD. Items that could not be
@@ -201,7 +204,8 @@ static bitem *dispatch_locked(gptps_balance *b)
     for (;;) {
         size_t i, best = (size_t)-1; uint32_t bestload = 0;
         bitem *it;
-        gptps_submit_options o;
+        gptps_submit_ext x;       /* gptps_submit_ext so a tag (2.12) reaches the shard */
+        gptps_submit_options *o = &x.base;
         gptps_status st;
 
         if (!b->queued) break;
@@ -222,17 +226,23 @@ static bitem *dispatch_locked(gptps_balance *b)
 
         it->state = IT_DISPATCHED; it->shard = best;
         b->sh[best].load += 1;
-        memset(&o, 0, sizeof o); o.struct_size = sizeof o;
+        memset(&x, 0, sizeof x);
         if (it->has_o) {                                /* the caller's, due time as what is left */
-            o = it->o;
-            if (o.flags & GPTPS_SUBMIT_DEADLINE) {
+            *o = it->o;
+            if (o->flags & GPTPS_SUBMIT_DEADLINE) {
                 uint64_t now = gptps_now_ms(NULL);
-                o.deadline_in_ms = it->due > now ? it->due - now : 0u;
+                o->deadline_in_ms = it->due > now ? it->due - now : 0u;
             }
         }
-        o.flags |= GPTPS_SUBMIT_PRIORITY; o.priority = it->prio;
+        o->struct_size = sizeof x;
+        /* A start time is not forwarded: it->o kept the flag but never the value (the
+         * struct it copies into cannot hold it), and the router has no parking of its
+         * own, so it is dropped as before rather than re-armed at hand-over. */
+        o->flags &= ~(unsigned)GPTPS_SUBMIT_NOT_BEFORE;
+        x.tag = it->tag;
+        o->flags |= GPTPS_SUBMIT_PRIORITY; o->priority = it->prio;
         /* Emits the engine's QUEUED on THIS thread; the observer ignores QUEUED. */
-        st = gptps_submit_ex(b->sh[best].e, it->task, it->payload, it->len, &o, &it->eh);
+        st = gptps_submit_ex(b->sh[best].e, it->task, it->payload, it->len, o, &it->eh);
         if (st == GPTPS_OK && hm_put(&b->sh[best].by_eh, it->eh, it) == 0) {
             free(it->payload); it->payload = NULL; it->len = 0;   /* the engine copied it */
             continue;
@@ -406,6 +416,7 @@ gptps_status gptps_balance_submit_opts(gptps_balance *b, const char *task,
 {
     bitem *it, *fails;
     gptps_balance_handle bh;
+    uint64_t tag;
     int32_t priority = 0;
     if (out) *out = 0;
     if (!b || !task || !*task) return GPTPS_E_INVAL;
@@ -439,6 +450,12 @@ gptps_status gptps_balance_submit_opts(gptps_balance *b, const char *task,
         } else {
             it->o.flags &= ~(unsigned)GPTPS_SUBMIT_DEADLINE;
         }
+        /* A 2.12 tag lives in gptps_submit_ext, past what it->o holds. */
+        if ((it->o.flags & GPTPS_SUBMIT_TAG) &&
+            opts->struct_size >= offsetof(gptps_submit_ext, tag) + sizeof(uint64_t))
+            it->tag = ((const gptps_submit_ext *)(const void *)opts)->tag;
+        else
+            it->o.flags &= ~(unsigned)GPTPS_SUBMIT_TAG;
     }
     /* UINT64_MAX - 1 at most for a due item, so it still sorts ahead of the
      * UINT64_MAX that marks "no due time" */
@@ -453,6 +470,7 @@ gptps_status gptps_balance_submit_opts(gptps_balance *b, const char *task,
     }
     b->queued += 1;
     bh = it->bh;             /* `it` is reachable by other threads from here on */
+    tag = it->tag;
     apx_mutex_unlock(&b->mu);
 
     /* Not `it` from here: a shard worker finishing earlier work runs dispatch_locked,
@@ -461,7 +479,7 @@ gptps_status gptps_balance_submit_opts(gptps_balance *b, const char *task,
      * name, and may arrive after the item's STARTED or FINISHED, as the engine's own
      * off-lock QUEUED may (see gptps.h, EVENT ORDER). */
     if (out) *out = bh;
-    emit_as(b, bh, task, GPTPS_EV_QUEUED, GPTPS_OK);
+    emit_as(b, bh, task, GPTPS_EV_QUEUED, GPTPS_OK, tag);
 
     apx_mutex_lock(&b->mu);
     fails = dispatch_locked(b);
@@ -488,11 +506,12 @@ gptps_status gptps_balance_cancel(gptps_balance *b, gptps_balance_handle h)
          * is handed to this thread first: nothing reads a cancelled item's `task`, and
          * item_free's free(NULL) is a no-op. */
         char *name = it->task;
+        uint64_t tag = it->tag;
         it->state = IT_CANCELLED; it->task = NULL;
         b->queued -= 1;
         hm_del(&b->by_bh, h);
         apx_mutex_unlock(&b->mu);
-        emit_as(b, h, name, GPTPS_EV_FAILED, GPTPS_E_CANCELLED);
+        emit_as(b, h, name, GPTPS_EV_FAILED, GPTPS_E_CANCELLED, tag);
         free(name);
         return GPTPS_OK;
     }

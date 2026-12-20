@@ -226,7 +226,10 @@ gptps_status gptps_xport_submit_ex(gptps_xport *xp, const char *task,
  * timeout, and a due time (GPTPS_SUBMIT_DEADLINE) for the worker's scheduler - an EDF
  * installed from child_init, for instance. They cross the link with the request and
  * the worker submits at once on reading it, so a due time counts from about this
- * call; parent and worker share the machine's monotonic clock. HANDLER MODE has no
+ * call; parent and worker share the machine's monotonic clock. A gptps_submit_ext's
+ * &base (ABI 2.12) carries its start time (GPTPS_SUBMIT_NOT_BEFORE, counted from about
+ * this call likewise) and its tag (GPTPS_SUBMIT_TAG: the worker's events, seams and
+ * the body's gptps_ctx_tag see it) across too. HANDLER MODE has no
  * engine to apply them to and ignores them. GPTPS_E_INVAL for an `opts` smaller than
  * gptps_submit_ex accepts; the rest as gptps_xport_submit_ex. */
 gptps_status gptps_xport_submit_opts(gptps_xport *xp, const char *task,

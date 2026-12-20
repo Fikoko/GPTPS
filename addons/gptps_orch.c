@@ -30,6 +30,8 @@ typedef struct {
     int                  has;
     gptps_submit_options o;
     uint64_t             due;     /* GPTPS_SUBMIT_DEADLINE: when it is due, gptps_now_ms clock */
+    uint64_t             tag;     /* GPTPS_SUBMIT_TAG (ABI 2.12; o.flags has it): past what `o`
+                                   * holds, so kept beside it and handed over in a gptps_submit_ext */
 } held_opts;
 
 #define ORCH_OPTS_MIN_SIZE (offsetof(gptps_submit_options, timeout_ms) + sizeof(uint32_t))
@@ -52,19 +54,31 @@ static gptps_status hold_opts(held_opts *h, const gptps_submit_options *in)
     } else {
         h->o.flags &= ~(unsigned)GPTPS_SUBMIT_DEADLINE;   /* nothing the caller's struct can back */
     }
+    if ((h->o.flags & GPTPS_SUBMIT_TAG) &&
+        in->struct_size >= offsetof(gptps_submit_ext, tag) + sizeof(uint64_t))
+        h->tag = ((const gptps_submit_ext *)(const void *)in)->tag;
+    else
+        h->o.flags &= ~(unsigned)GPTPS_SUBMIT_TAG;
+    /* A start time is not held: what `o` copies cannot carry its value, so the flag
+     * alone would hand the engine a gptps_submit_ext whose not_before_in_ms is 0 - the
+     * same "start now" a held gate always had. Cleared so it does not say otherwise. */
+    h->o.flags &= ~(unsigned)GPTPS_SUBMIT_NOT_BEFORE;
     return GPTPS_OK;
 }
 
 /* The options to submit with now, in *tmp; NULL when there are none. */
-static const gptps_submit_options *give_opts(const held_opts *h, gptps_submit_options *tmp)
+static const gptps_submit_options *give_opts(const held_opts *h, gptps_submit_ext *tmp)
 {
     if (!h->has) return NULL;
-    *tmp = h->o;
-    if (tmp->flags & GPTPS_SUBMIT_DEADLINE) {
+    memset(tmp, 0, sizeof *tmp);
+    tmp->base = h->o;
+    tmp->base.struct_size = sizeof *tmp;
+    tmp->tag = h->tag;
+    if (tmp->base.flags & GPTPS_SUBMIT_DEADLINE) {
         uint64_t now = gptps_now_ms(NULL);
-        tmp->deadline_in_ms = h->due > now ? h->due - now : 0u;
+        tmp->base.deadline_in_ms = h->due > now ? h->due - now : 0u;
     }
-    return tmp;
+    return &tmp->base;
 }
 
 typedef struct {
@@ -245,7 +259,7 @@ static int mark_done(gptps_orch *o, gptps_handle h)
 static void release_gate(gptps_orch *o, gate *g)
 {
     gptps_handle h = 0;
-    gptps_submit_options tmp;
+    gptps_submit_ext tmp;
     gptps_status st = gptps_submit_ex(o->e, g->task, g->payload, g->len, give_opts(&g->opts, &tmp), &h);
 
     g->last_status = st;

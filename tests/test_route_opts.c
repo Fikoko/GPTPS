@@ -8,6 +8,8 @@
  *  2) orch: a held gate keeps its options, and its due time counts from the
  *     gptps_orch_after_ex call, not from the release - one that waited past it is
  *     released due now. The fast path (deps already terminal) applies them at once.
+ *     A tag (GPTPS_SUBMIT_TAG, ABI 2.12, from a gptps_submit_ext) is held with the
+ *     gate and given to the item it releases; the fast path passes it on as given.
  *  3) balance: the shard gets the options, with the due time as what is left of it
  *     after waiting in the router; GPTPS_BALANCE_BY_DEADLINE orders the router's own
  *     queue earliest-due first, where the default orders by priority; and a config
@@ -31,6 +33,7 @@ static int fails = 0;
 static uint64_t g_dl[256], g_enq[256];
 static int32_t  g_prio[256];
 static int      g_seen[256];
+static uint64_t g_tagv[256];   /* gptps_sched_input.tag, by the payload's tag byte */
 static char     g_order[64];
 static int      g_n;
 
@@ -38,7 +41,7 @@ static void reset(void)
 {
     memset(g_dl, 0, sizeof g_dl); memset(g_enq, 0, sizeof g_enq);
     memset(g_prio, 0, sizeof g_prio); memset(g_seen, 0, sizeof g_seen);
-    memset(g_order, 0, sizeof g_order); g_n = 0;
+    memset(g_order, 0, sizeof g_order); g_n = 0; memset(g_tagv, 0, sizeof g_tagv);
 }
 
 static int64_t spy(const gptps_sched_input *in, void *ud)
@@ -50,6 +53,7 @@ static int64_t spy(const gptps_sched_input *in, void *ud)
     if (!g_seen[t] && g_n < (int)sizeof g_order - 1) g_order[g_n++] = (char)t;
     g_seen[t] = 1;
     g_dl[t] = in->deadline_ms; g_enq[t] = in->enqueue_ms; g_prio[t] = in->priority;
+    g_tagv[t] = in->tag;
     return in->priority;
 }
 
@@ -167,6 +171,27 @@ int main(void)
         drain(e);
         CHECK(g_seen['f'] && g_dl['f'] - g_enq['f'] == 3000 && g_prio['f'] == 1);
         CHECK(t1 >= t0);
+        {   /* the tag: held with a gate, and on the fast path */
+            gptps_submit_ext x;
+            gptps_handle dep2 = 0;
+            memset(&x, 0, sizeof x);
+            x.base.struct_size = sizeof x;
+            x.base.flags = GPTPS_SUBMIT_TAG | GPTPS_SUBMIT_PRIORITY; x.base.priority = 2;
+            x.tag = 0x7A6;
+            tag = 'E';
+            CHECK(gptps_submit(e, "t", &tag, 1, &dep2) == GPTPS_OK);
+            tag = 'T';
+            CHECK(gptps_orch_after_ex(orch, "t", &tag, 1, &dep2, 1, &x.base, &h) == GPTPS_OK && h == 0);
+            CHECK(gptps_orch_pending(orch) == 1);
+            x.tag = 0;                                      /* the gate holds its own copy */
+            drain(e);                                       /* E runs; the gate releases */
+            CHECK(g_seen['T'] && g_tagv['T'] == 0x7A6 && g_prio['T'] == 2);
+            CHECK(g_tagv['E'] == 0);
+            x.tag = 0x7A7; tag = 'U';
+            CHECK(gptps_orch_after_ex(orch, "t", &tag, 1, &dep2, 1, &x.base, &h) == GPTPS_OK && h != 0);
+            drain(e);
+            CHECK(g_seen['U'] && g_tagv['U'] == 0x7A7);
+        }
         CHECK(gptps_shutdown(e) == GPTPS_OK);
         gptps_orch_close(orch);
     }

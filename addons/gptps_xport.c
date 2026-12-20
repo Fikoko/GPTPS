@@ -9,8 +9,9 @@
  *
  * Wire (native-endian, unversioned: both ends are the same forked binary):
  *   request  [u64 id][u32 tlen][task][u64 plen][payload][u32 olen][options]
- *            olen is 0, or sizeof(gptps_submit_options): the same binary's struct, as
- *            gptps_xport_submit_opts was given it (see there).
+ *            olen is 0, or sizeof(gptps_submit_ext): the same binary's struct, as
+ *            gptps_xport_submit_opts was given it (see there) - the 2.12 struct, so a
+ *            start time and a tag cross as well.
  *   reply    [u64 id][i32 status][u64 rlen][result][u32 mlen][measurements]
  *            [u32 tlen][stderr tail]
  * The measurements (docs/MEASUREMENTS.md) are those of the item's last attempt, as
@@ -285,7 +286,7 @@ static int read_hello(int fd, size_t i, const gptps_xport_config *cfg, char *msg
 /* Read one request. Returns 0 with malloc'd task and payload, -1 on EOF/error/bad
  * length (the caller drops the link: a stream cannot resynchronise mid-frame). */
 static int read_request(int fd, uint64_t *id, char **task, void **payload, uint64_t *plen,
-                        gptps_submit_options *opts, int *has_opts)
+                        gptps_submit_ext *opts, int *has_opts)
 {
     uint32_t tlen = 0, olen = 0;
     *task = NULL; *payload = NULL; *plen = 0; *has_opts = 0;
@@ -321,7 +322,7 @@ static void worker_handler_main(int fd, gptps_xport_run_fn run, void *ud)
         uint64_t id, plen, rl;
         char *task; void *payload, *res = NULL; size_t rlen = 0;
         int32_t st32;
-        gptps_submit_options opts;   /* handler mode has no engine to apply them: unused */
+        gptps_submit_ext opts;       /* handler mode has no engine to apply them: unused */
         int has_opts;
 
         if (read_request(fd, &id, &task, &payload, &plen, &opts, &has_opts) != 0) break;   /* EOF => shut down */
@@ -497,7 +498,7 @@ static void worker_engine_main(int fd, const gptps_xport_config *cfg)
         char *task; void *payload;
         gptps_handle h = 0;
         gptps_status st;
-        gptps_submit_options opts;
+        gptps_submit_ext opts;
         int has_opts;
 
         if (read_request(fd, &id, &task, &payload, &plen, &opts, &has_opts) != 0) break;   /* EOF => drain + exit */
@@ -514,7 +515,7 @@ static void worker_engine_main(int fd, const gptps_xport_config *cfg)
             if (nt) { c.tab = nt; c.cap = nc; }
         }
         if (c.n < c.cap) {
-            st = gptps_submit_ex(e, task, payload, (size_t)plen, has_opts ? &opts : NULL, &h);
+            st = gptps_submit_ex(e, task, payload, (size_t)plen, has_opts ? &opts.base : NULL, &h);
             if (st == GPTPS_OK) {
                 c.tab[c.n].h = h; c.tab[c.n].id = id; c.tab[c.n].meas = NULL; c.tab[c.n].mlen = 0; c.tab[c.n].tail = NULL; c.tab[c.n].tlen = 0;
                 c.n += 1;
@@ -887,7 +888,7 @@ static gptps_status send_request(gptps_xport *xp, const char *task, const void *
     xport_worker *w;
     size_t tl, wi;
     uint32_t tlen, olen = 0;
-    gptps_submit_options o;
+    gptps_submit_ext o;
     uint64_t plen, id;
     int ok, is_async;
 
@@ -902,13 +903,20 @@ static gptps_status send_request(gptps_xport *xp, const char *task, const void *
     plen = (uint64_t)len;
     if (opts) {
         /* A caller's struct, of whatever version, sent as this binary's full one: the
-         * worker is this binary too, and reads exactly that. */
+         * worker is this binary too, and reads exactly that. A gptps_submit_ext (2.12)
+         * rather than gptps_submit_options, so a tag or a start time is not cut off;
+         * an older caller's shorter struct leaves the rest 0, and its flags for them
+         * are cleared so the worker does not read 0 as a value given. */
         size_t n;
         if (opts->struct_size < offsetof(gptps_submit_options, timeout_ms) + sizeof(uint32_t)) return GPTPS_E_INVAL;
         memset(&o, 0, sizeof o);
         n = opts->struct_size < sizeof o ? opts->struct_size : sizeof o;
         memcpy(&o, opts, n);
-        o.struct_size = sizeof o;
+        if (opts->struct_size < offsetof(gptps_submit_ext, not_before_in_ms) + sizeof(uint64_t))
+            o.base.flags &= ~(unsigned)GPTPS_SUBMIT_NOT_BEFORE;
+        if (opts->struct_size < offsetof(gptps_submit_ext, tag) + sizeof(uint64_t))
+            o.base.flags &= ~(unsigned)GPTPS_SUBMIT_TAG;
+        o.base.struct_size = sizeof o;
         olen = (uint32_t)sizeof o;
     }
 

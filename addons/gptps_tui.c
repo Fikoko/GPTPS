@@ -715,6 +715,7 @@ typedef struct {
     void                *payload;
     size_t               plen;
     gptps_submit_options opts;     /* as it was submitted; flags 0: the type's defaults */
+    uint64_t             tag;      /* GPTPS_SUBMIT_TAG (opts.flags has it): re-driven with it */
     gptps_handle         handle;   /* its original handle */
     gptps_status         status;   /* why it was dead-lettered */
     gptps_status         refused;  /* GPTPS_OK, or what the last re-submit was refused with */
@@ -4505,6 +4506,8 @@ static void tui_take(const gptps_dead_letter *dl, void *ud)
     if (dl->payload_len) memcpy(h->payload, dl->payload, dl->payload_len);
     h->plen = dl->payload_len; h->handle = dl->handle; h->status = dl->status; h->refused = GPTPS_OK;
     if (dl->struct_size >= offsetof(gptps_dead_letter, options) + sizeof dl->options) h->opts = dl->options;
+    if (dl->struct_size >= offsetof(gptps_dead_letter, tag) + sizeof dl->tag) h->tag = dl->tag;
+    else h->opts.flags &= ~(unsigned)GPTPS_SUBMIT_TAG;   /* an older engine's: no tag to vouch for */
     has_tail = dl->struct_size >= offsetof(gptps_dead_letter, stderr_tail_len) + sizeof dl->stderr_tail_len;
     why_line(dl_measure(dl, GPTPS_M_START_ERROR), dl_measure(dl, GPTPS_M_EXIT_CODE),
              dl_measure(dl, GPTPS_M_EXIT_SIGNAL), dl->status,
@@ -4537,18 +4540,24 @@ static void held_remove(gptps_tui *t, size_t i)
     if (t->dl_sel > 0 && (size_t)t->dl_sel >= t->nheld) t->dl_sel = (int)t->nheld - 1;
 }
 
-/* Re-submit held item i as it was submitted - its own priority, policy and timeout
- * (gptps_dead_letter.options), but not a due time that has passed: the operator asked
- * for it to run, and a shed-late constraint would only refuse it again. On success it
- * leaves the dashboard; refused, it stays, with the reason. */
+/* Re-submit held item i as it was submitted - its own priority, policy, timeout and
+ * tag (gptps_dead_letter.options and .tag), but not a due time that has passed: the
+ * operator asked for it to run, and a shed-late constraint would only refuse it again;
+ * nor a start time, for the same reason. On success it leaves the dashboard; refused,
+ * it stays, with the reason. */
 static gptps_status held_resubmit(gptps_tui *t, size_t i)
 {
     tui_held *h = &t->held[i];
-    gptps_submit_options o = h->opts;
+    gptps_submit_ext x;            /* gptps_submit_ext: the tag lives past the options */
     gptps_handle hd;
     gptps_status st;
-    if ((o.flags & GPTPS_SUBMIT_DEADLINE) && o.deadline_in_ms == 0) o.flags &= ~(unsigned)GPTPS_SUBMIT_DEADLINE;
-    st = gptps_submit_ex(t->e, h->task, h->payload, h->plen, o.flags ? &o : NULL, &hd);
+    memset(&x, 0, sizeof x);
+    x.base = h->opts;
+    x.base.struct_size = sizeof x;
+    x.base.flags &= ~(unsigned)GPTPS_SUBMIT_NOT_BEFORE;
+    x.tag = h->tag;
+    if ((x.base.flags & GPTPS_SUBMIT_DEADLINE) && x.base.deadline_in_ms == 0) x.base.flags &= ~(unsigned)GPTPS_SUBMIT_DEADLINE;
+    st = gptps_submit_ex(t->e, h->task, h->payload, h->plen, x.base.flags ? &x.base : NULL, &hd);
     if (st == GPTPS_OK) held_remove(t, i);
     else h->refused = st;
     return st;

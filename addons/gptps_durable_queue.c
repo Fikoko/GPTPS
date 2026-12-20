@@ -116,17 +116,24 @@
  * wall clock: a record recovered before its start waits for what is left of it, and
  * one whose start passed while the host was down starts at once.
  *
- * Body, little-endian, 48 bytes; a reader takes the first 40 of a longer one, so a
+ * A tag (GPTPS_SUBMIT_TAG, ABI 2.12) is journaled as given: it is the host's opaque
+ * value, not a time, so a recovered record carries the same one - and a host that keys
+ * its own tables on tags finds its recovered work under them.
+ *
+ * Body, little-endian, 56 bytes; a reader takes the first 40 of a longer one, so a
  * later version may append:
  *   [u32 flags][i32 priority][u32 timeout_s][u32 max_retries][u32 backoff_s]
  *   [u32 on_failure][u32 timeout_ms][u32 reserved = 0][u64 due, wall-clock ms]
  *   [u64 start, wall-clock ms]  (since ABI 2.12; a 40-byte body has no start)
- * A build from before the start was journaled reads the first 40 and masks the flag
- * it does not know, so it recovers the record to start at once rather than misread it. */
+ *   [u64 tag]                   (since ABI 2.12; a body shorter than 56 has none)
+ * A build from before the start or the tag was journaled reads what it knows and masks
+ * the flags it does not, so it recovers the record to start at once, untagged, rather
+ * than misread it. */
 #define DQ_OPTS_LEN   40u         /* the least a reader takes */
-#define DQ_OPTS_OUT   48u         /* what this build writes */
+#define DQ_OPTS_START 48u         /* a body this long carries the start */
+#define DQ_OPTS_OUT   56u         /* what this build writes: with the tag */
 #define DQ_OPTS_KNOWN (GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_POLICY | GPTPS_SUBMIT_TIMEOUT_MS | \
-                       GPTPS_SUBMIT_DEADLINE | GPTPS_SUBMIT_NOT_BEFORE)
+                       GPTPS_SUBMIT_DEADLINE | GPTPS_SUBMIT_NOT_BEFORE | GPTPS_SUBMIT_TAG)
 typedef struct {
     uint32_t flags;           /* GPTPS_SUBMIT_* this record applies; 0 = no options */
     int32_t  priority;
@@ -134,6 +141,7 @@ typedef struct {
     uint32_t timeout_ms;
     uint64_t due_wall_ms;     /* GPTPS_SUBMIT_DEADLINE: when it is due, wall clock */
     uint64_t start_wall_ms;   /* GPTPS_SUBMIT_NOT_BEFORE: when it may start, wall clock */
+    uint64_t tag;             /* GPTPS_SUBMIT_TAG: as given */
 } dq_opts;
 
 typedef struct {
@@ -267,6 +275,9 @@ static void opts_take(dq_opts *o, const gptps_submit_options *in, uint64_t now_w
         uint64_t nb = ((const gptps_submit_ext *)(const void *)in)->not_before_in_ms;
         o->start_wall_ms = (nb > UINT64_MAX - now_wall) ? UINT64_MAX : now_wall + nb;
     }
+    if (in->struct_size < offsetof(gptps_submit_ext, tag) + sizeof(uint64_t))
+        o->flags &= ~(uint32_t)GPTPS_SUBMIT_TAG;
+    if (o->flags & GPTPS_SUBMIT_TAG) o->tag = ((const gptps_submit_ext *)(const void *)in)->tag;
 }
 
 /* Back into the engine's form, against the wall clock of THIS run. A gptps_submit_ext,
@@ -286,6 +297,7 @@ static void opts_give(const dq_opts *o, gptps_submit_ext *ext, uint64_t now_wall
     out->timeout_ms  = o->timeout_ms;
     out->deadline_in_ms = (o->due_wall_ms > now_wall) ? o->due_wall_ms - now_wall : 0u;   /* late: due now */
     ext->not_before_in_ms = (o->start_wall_ms > now_wall) ? o->start_wall_ms - now_wall : 0u; /* passed: now */
+    ext->tag = o->tag;
 }
 
 static void opts_encode(unsigned char *b, const dq_opts *o)
@@ -295,9 +307,11 @@ static void opts_encode(unsigned char *b, const dq_opts *o)
     put32(b + 20, o->on_failure); put32(b + 24, o->timeout_ms); put32(b + 28, 0);
     put64(b + 32, o->due_wall_ms);
     put64(b + 40, o->start_wall_ms);
+    put64(b + 48, o->tag);
 }
 
-/* `n` >= DQ_OPTS_LEN: the body's length, which says whether it carries a start. */
+/* `n` >= DQ_OPTS_LEN: the body's length, which says whether it carries a start and a
+ * tag. */
 static void opts_decode(dq_opts *o, const unsigned char *b, size_t n)
 {
     o->flags = get32(b) & DQ_OPTS_KNOWN;   /* a later version's flags: not ours to apply */
@@ -306,8 +320,11 @@ static void opts_decode(dq_opts *o, const unsigned char *b, size_t n)
     o->on_failure = get32(b + 20); o->timeout_ms = get32(b + 24);
     o->due_wall_ms = get64(b + 32);
     o->start_wall_ms = 0;
-    if (n >= DQ_OPTS_OUT) o->start_wall_ms = get64(b + 40);
+    if (n >= DQ_OPTS_START) o->start_wall_ms = get64(b + 40);
     else o->flags &= ~(uint32_t)GPTPS_SUBMIT_NOT_BEFORE;   /* a flag with no start behind it */
+    o->tag = 0;
+    if (n >= DQ_OPTS_OUT) o->tag = get64(b + 48);
+    else o->flags &= ~(uint32_t)GPTPS_SUBMIT_TAG;          /* likewise, no tag behind it */
 }
 
 /* fsync the directory holding `path` so a rename of a file in it is durable. */

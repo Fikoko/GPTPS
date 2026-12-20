@@ -189,7 +189,9 @@ gptps_status gptps_dq_submit(gptps_dq *dq, const char *task_name,
  * A start time (GPTPS_SUBMIT_NOT_BEFORE, ABI 2.12 - pass a gptps_submit_ext's &base)
  * is journaled on the wall clock too: a record recovered before its start waits for
  * what is left of it, and one whose start passed while the host was down starts at
- * once. An older build recovers such a record to start at once. */
+ * once. An older build recovers such a record to start at once. A tag
+ * (GPTPS_SUBMIT_TAG, ABI 2.12, in the same struct) is journaled as given, so the
+ * recovered item carries the same tag; an older build recovers it untagged. */
 gptps_status gptps_dq_submit_ex(gptps_dq *dq, const char *task_name, const void *payload,
                                 size_t len, const gptps_submit_options *opts,
                                 gptps_handle *out_handle);
