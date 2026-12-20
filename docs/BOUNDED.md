@@ -111,7 +111,7 @@ would cost every producer more as payloads grow.
 - **Settings save, reload and watchers.** They read files and parse TOML. They are
   administration, not the work path, and they allocate.
 - **Add-ons.** Each add-on manages its own memory. `durable_queue`, for one, allocates
-  per record.
+  per record at submit (its observer's markers allocate nothing).
 - **The HAL's own create calls**, which run at open: the mutexes, condition
   variables and threads. After open, the HAL allocates nothing the core asks for.
 - **More than 32 host threads inside engine callbacks at once.** The extra threads'
