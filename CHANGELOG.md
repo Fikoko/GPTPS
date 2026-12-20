@@ -27,6 +27,28 @@ the release version and is documented in `include/gptps.h`.
   start passed while the host was down starts at once. The options record grows from
   40 to 48 bytes; older builds read the first 40, ignore the flag and recover the work to
   start at once.
+- **A per-item tag: `GPTPS_SUBMIT_TAG` (ABI 2.12).** Set the flag and `tag` on a
+  `gptps_submit_ext` to attach an opaque 64-bit value to an item - a request or trace
+  id, a pointer into the host's own table. The engine never reads it; it echoes it in
+  `gptps_event.tag`, `gptps_sched_input.tag`, `gptps_constraint_input.tag` and
+  `gptps_dead_letter.tag` (all appended), and a running body reads it with the new
+  `gptps_ctx_tag(ctx)`, next to `gptps_ctx_handle(ctx)` (its own handle). It survives
+  retries, `REQUEUE`, shutdown_ex hand-back and dead-letter re-drive, and an
+  out-of-process child (`process_mode`) sees both. Plug-ins reach the two accessors
+  through new host-table slots `ctx_handle` and `ctx_tag`; a table too short for them
+  is an older host. A struct too short to hold `tag` has the flag ignored. A tag of 0
+  given with the flag still counts as given (the dead letter keeps the flag).
+- **`gptps_event.deadline_ms`** (appended): the item's due time on the engine clock, 0
+  for none, so an event sink can measure lateness without keeping its own map.
+- **The add-ons carry the tag.** `gptps_durable_queue` journals it (the options record
+  grows from 48 to 56 bytes; shorter records recover untagged, and older builds read the
+  first bytes and drop it); `gptps_balance` forwards it to the chosen engine and puts it
+  on the router's own events; a `gptps_orch` held gate releases with it; `gptps_xport`
+  carries it (and a start time) across the link; the TUI's dead-letter re-run keeps it.
+- **`tests/test_tag.c`** (events, ctx, seams, retries, REQUEUE, dead letter and
+  re-drive, cancel, shutdown_ex, a service across restarts; MANUAL and THREADED),
+  **`tests/test_tag_proc.c`** (POSIX: the out-of-process child and a plug-in) and the
+  `conformance_tag` run of the conformance harness on a plug-in that uses the new slots.
 - **`tests/test_not_before.c`** (start time: order, cancel, depth bound, shutdown
   hand-back and re-drive, MANUAL and THREADED) and **`tests/test_delayed_perf.c`**, a
   complexity gate: a dispatcher pass over 8x the parked work costs the same, and parking
@@ -57,6 +79,14 @@ the release version and is documented in `include/gptps.h`.
   grace's end would have ended it, instead of holding `gptps_shutdown` for the full
   `limits.shutdown_grace_ms`. One due within the grace still gets its chance to run.
 
+- **`gptps_xport` sends a `gptps_submit_ext`.** The wire options grew to carry a start
+  time and a tag; a caller passing a plain `gptps_submit_options` has those flags
+  cleared. Both ends of a link must run this build.
+- **An item is 8 bytes larger** (328 bytes; the tag), so bounded-mode sizes grew a
+  little; `docs/BOUNDED.md` has the new figures (its previous ones were already stale).
+- **`tools/gptps_conformance` tests every ABI rung up to 2.12.** Its ladder now has
+  rungs at 2.1, 2.8, 2.10 and 2.12.
+
 - **CI runs once per commit on a pull request.** `push` now triggers only on `main` and on
   tags, so a branch runs as its pull request instead of twice (push + pull_request). A branch
   with no PR runs from the Actions tab (`workflow_dispatch`). A newer push to a PR cancels
@@ -65,6 +95,9 @@ the release version and is documented in `include/gptps.h`.
 
 ### Fixed
 
+- **The conformance harness filled every host-table slot.** Its full table left
+  `task_flags`, `event_measure`, `settings_provisional` and `settings_hold` NULL, so a
+  plug-in calling one of them under the harness would crash instead of being tested.
 - **The live dashboard draws on the terminal's alternate screen.** `gptps_tui_run` enters
   it with the first frame and leaves it at quit, so the shell's screen and scrollback come
   back as they were. Before, the frames went to the main screen and into the scrollback.
