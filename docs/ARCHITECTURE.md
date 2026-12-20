@@ -504,7 +504,7 @@ peaks),
 `gpu_quota.c` (a thin wrapper over the core's named-resource budgets),
 `wasm_exec.c` (module-as-task with a pluggable wasm runtime), `tui.c` (observer +
 settings → live dashboard), `gptps_orch.c` (observer + submit → run-after/fan-in
-dependencies), `gptps_await.c` (observer seam → block until a handle is terminal),
+dependencies, and graphs of gates with trigger rules), `gptps_await.c` (observer seam → block until a handle is terminal),
 `gptps_dedup.c` (observer seam + submit → one item per key: a coalescing submit and a
 bounded recent window),
 `gptps_stats.c` (observer seam → counters, gauges and latency, bound to no wire

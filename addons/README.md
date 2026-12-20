@@ -468,9 +468,10 @@ than in the dispatcher.
   carrying `GPTPS_E_CANCELLED`. A plain `FAILED` is **not** terminal — it is emitted
   after every failed *attempt*, and a dependency that merely retries must not release
   your gate. Terminal is not success: a dependency that dead-letters or is dropped
-  releases the gate too. A step that may run only after its prerequisite succeeded is
-  gated in the host, on that handle's own `FINISHED`; see
-  [`examples/success_gate.c`](../examples/success_gate.c).
+  releases the gate too. A step that may run only after its prerequisite succeeded
+  takes the `GPTPS_ORCH_ALL_SUCCESS` rule (below), or is gated in the host on that
+  handle's own `FINISHED`, as [`examples/success_gate.c`](../examples/success_gate.c)
+  shows.
 - **Two shapes do not terminate like a one-shot**, and they fail in opposite
   directions. A task type with `GPTPS_ON_FAILURE_REQUEUE` never terminates while it
   keeps failing, so a gate on it waits — correctly — until shutdown dead-letters it.
@@ -497,8 +498,50 @@ than in the dispatcher.
   `gptps_orch_discard_stalled()` frees them unrun.
 - **Memory follows the gates that are left.** A gate's task name, payload copy and
   dependencies are freed when it is submitted; the orchestrator keeps only gates still
-  waiting and abandoned ones, so a long-running host gating thousands of jobs a night
-  does not keep their payloads, and a terminal event walks only what is left.
+  waiting and abandoned ones (and, for a `gptps_orch_gate` gate, a small record while
+  its task runs), so a long-running host gating thousands of jobs a night does not
+  keep their payloads.
+- **A terminal event costs O(1 + k)** (2.12), k = the gates waiting on that handle: a
+  reverse index maps each awaited handle or gate id to its waiting gates, so an event
+  no gate names is one lookup, not a walk over every gate held. Gates whose submit was
+  refused transiently wait on an explicit READY list, retried in creation order on each
+  terminal event. `gptps_orch_pending()` and `gptps_orch_stalled()` are O(1).
+  `tests/test_orch_perf.c` holds the curve to linear.
+
+**Graphs (2.12).** `gptps_orch_gate(o, &spec, &id)` makes a gate with an id at once,
+and an id is accepted anywhere a dependency handle is (by `gptps_orch_after` too), so a
+graph of any depth is declared up front. A dependency must name an id issued before the
+gate, so a cycle cannot be declared at all.
+
+- **Trigger rules** (`spec.trigger`): `ALL_DONE` (the default, `gptps_orch_after`'s
+  rule), `ALL_SUCCESS`, `ANY_FAILED`, `ANY_DONE`, `ANY_SUCCESS`, `NONE_FAILED`,
+  `ALL_FAILED`. Each decides as early as it can, and a gate whose rule can no longer be
+  met is **SKIPPED** - an outcome its own dependents see, which is how a failure runs
+  down a graph: an `ALL_SUCCESS` chain behind a failure is skipped level by level, an
+  `ANY_FAILED` cleanup gate fires, a `NONE_FAILED` gate treats skipped as fine.
+- **Data passing**: `spec.combine` builds the released task's payload from its parents'
+  captured `FINISHED` results. Both copies are bounded: at most `capture_max` bytes per
+  parent (default 4096), at most `combine_cap` bytes out.
+- **Latches**: `gptps_orch_latch` makes a gate with no task that the host opens
+  (`gptps_orch_open`, SUCCESS or FAILED): a start switch to declare a whole graph
+  behind, or a dependency on something outside the engine.
+- **Cancel and inspect**: `gptps_orch_cancel(o, id)` resolves a waiting gate FAILED /
+  `GPTPS_E_CANCELLED` (its dependents react by their rules) or cancels its item in the
+  engine once submitted; `gptps_orch_gate_state` says where a gate is, and
+  `spec.notify` delivers RELEASED (with the item's handle) and RESOLVED notes, outside
+  the orchestrator's lock.
+
+```c
+gptps_handle go, a, b, c, bc[2];
+gptps_orch_spec s = { sizeof s };
+gptps_orch_latch(o, &go);
+s.task = "fetch";  s.deps = &go; s.ndeps = 1; gptps_orch_gate(o, &s, &a);
+s.task = "parse";  s.deps = &a;  s.trigger = GPTPS_ORCH_ALL_SUCCESS; gptps_orch_gate(o, &s, &b);
+s.task = "report"; s.deps = &a;  gptps_orch_gate(o, &s, &c);
+bc[0] = b; bc[1] = c;
+s.task = "alert";  s.deps = bc; s.ndeps = 2; s.trigger = GPTPS_ORCH_ANY_FAILED; gptps_orch_gate(o, &s, NULL);
+gptps_orch_open(o, go, GPTPS_OK);   /* now it runs */
+```
 
 ```c
 gptps_orch *o = gptps_orch_install(engine);
