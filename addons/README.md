@@ -295,6 +295,11 @@ anything a prior run left pending.
   cache; a plain `fsync` can still lose data to a power cut.
 - **Compact when the engine is quiet:** a compaction holds the queue while it rewrites
   and fsyncs the journal.
+- **Compaction bounds the journal, not memory.** A record gives back its name and
+  payload as it closes, and closed records leave the in-memory table once they are half
+  of it, so memory follows the open and quarantined records; only the file grows until
+  `gptps_dq_compact()`. The event path (an 'S' and a closing marker per task) allocates
+  nothing and makes one write per marker.
 - **Quarantine drains are at-least-once too.** `gptps_dq_drain_quarantine()` compacts
   the drained records out of the journal afterwards; until that compaction is durable
   they can still be read back, so a restart hands them to your callback **again**. Fine

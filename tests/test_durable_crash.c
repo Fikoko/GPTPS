@@ -332,11 +332,11 @@ static long jp(FILE *f, int id)                /* a 'P' for id; returns where it
     unsigned char pl[PL_MAX];
     size_t n = make_payload(id, pl);
     long at = ftell(f);
-    write_record(f, 'P', (uint64_t)id, kind_name[kind_of(id)], pl, n);
+    write_record(f, 'P', (uint64_t)id, kind_name[kind_of(id)], pl, n, NULL);
     return at;
 }
-static void jm(FILE *f, char type, int id) { write_record(f, type, (uint64_t)id, "", NULL, 0); }
-static void jk(FILE *f, int id, uint32_t k) { unsigned char b[4]; put32(b, k); write_record(f, 'K', (uint64_t)id, "", b, 4); }
+static void jm(FILE *f, char type, int id) { write_record(f, type, (uint64_t)id, "", NULL, 0, NULL); }
+static void jk(FILE *f, int id, uint32_t k) { unsigned char b[4]; put32(b, k); write_record(f, 'K', (uint64_t)id, "", b, 4, NULL); }
 
 static unsigned char g_orig[IMG_MAX];   /* the journal a round starts from, as written */
 static long          g_orig_len;

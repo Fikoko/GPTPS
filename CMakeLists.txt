@@ -991,6 +991,14 @@ target_include_directories(test_durable_offset PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(test_durable_offset PRIVATE gptps)
 add_test(NAME durable_offset COMMAND test_durable_offset)
 set_tests_properties(durable_offset PROPERTIES TIMEOUT 30)
+# Closed records free their buffers and are squeezed out of memory; the observer's
+# markers allocate nothing; the tracked journal end matches the file (the add-on
+# compiled in, its allocator counted)
+add_executable(test_durable_mem tests/test_durable_mem.c)
+target_include_directories(test_durable_mem PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_durable_mem PRIVATE gptps)
+add_test(NAME durable_mem COMMAND test_durable_mem)
+set_tests_properties(durable_mem PROPERTIES TIMEOUT 30)
 # Crashed at every I/O call it makes, and recovered after each: compiles the add-on in
 # with its file calls wrapped (GNU ld's --wrap, so Linux only) and forks a child per run.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
