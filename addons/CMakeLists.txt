@@ -13,7 +13,7 @@
 # two engines in one process. The dlopen tier is the supported way to get a binary
 # boundary, and it works precisely BECAUSE a plug-in links no core symbols at all.
 
-set(GPTPS_ADDON_ALL adapt await balance durable_queue gpu_quota orch pool remote retry sched stats statslog tui wasm_exec xport)
+set(GPTPS_ADDON_ALL adapt await balance durable_queue gpu_quota keyed orch pool remote retry sched stats statslog tui wasm_exec xport)
 
 # GPTPS_ADDONS is the human knob; the per-add-on GPTPS_ADDON_<NAME> booleans are what
 # a distro packager scripts against. The list only sets their DEFAULTS.
@@ -118,6 +118,7 @@ gptps_addon(adapt         SOURCE gptps_adapt.c         HEADER gptps_adapt.h     
 gptps_addon(await         SOURCE gptps_await.c         HEADER gptps_await.h         DESC "blocking wait(handle) on the observer seam")
 gptps_addon(durable_queue SOURCE gptps_durable_queue.c HEADER gptps_durable_queue.h DESC "crash-durable submission journal")
 gptps_addon(gpu_quota     SOURCE gptps_gpu_quota.c     HEADER gptps_gpu_quota.h     DESC "named-resource admission quota")
+gptps_addon(keyed         SOURCE gptps_keyed.c         HEADER gptps_keyed.h         DESC "per-key concurrency limits and per-key ordered strands")
 gptps_addon(orch          SOURCE gptps_orch.c          HEADER gptps_orch.h          DESC "run-after / fan-in orchestration")
 gptps_addon(pool          SOURCE gptps_pool.c          HEADER gptps_pool.h          DESC "N-shard engine router (scale-up)")
 gptps_addon(balance       SOURCE gptps_balance.c       HEADER gptps_balance.h       DESC "late-binding load balancer above pool" REQUIRES pool)

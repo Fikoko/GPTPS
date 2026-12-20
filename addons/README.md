@@ -356,6 +356,58 @@ gpuq.total_units = 4     # or set live via gptps_settings_set
 Namespaced `gpuq`, so it cannot collide with anything else — including with the Tier-A
 `gpu_quota` above, whose resource is called `gpu`. Both can be loaded at once.
 
+## keyed — per-key concurrency limits and per-key ordered strands
+
+`gptps_keyed.c` / `gptps_keyed.h`. The core limits concurrency per task type (slots,
+memory, named resources); "at most two jobs per customer", "one job per account" and
+"this device's commands in order" are limits per *key*, which is policy over the item:
+
+```c
+gptps_keyed *k;
+gptps_keyed_config c;
+memset(&c, 0, sizeof c); c.struct_size = sizeof c; c.limit = 2;
+gptps_keyed_install(e, &c, &k);                       /* setup time */
+
+/* limit: a plain submit, keyed by its tag (ABI 2.12) - at most 2 per tenant */
+x.base.flags |= GPTPS_SUBMIT_TAG; x.tag = tenant_id;
+gptps_submit_ex(e, "job", p, n, &x.base, &h);
+
+/* strand: one at a time per key, strictly in submit order */
+gptps_keyed_submit(k, device_id, "cmd", p, n, NULL, &h);
+/* ... */
+gptps_shutdown(e);
+gptps_keyed_close(k);                                 /* after shutdown */
+```
+
+**Limit.** Each item admitted gets a key - from a key function you pass (it may also
+give the item a limit of its own, a tenant's plan say), or from the `keyed.key` setting:
+`tag` (the default; an untagged item is not limited), `task` or `task+tag`. An item whose
+key has `keyed.limit` attempts in flight is DEFERred and asked again `keyed.recheck_ms`
+later. The count is per attempt in flight: taken at admission, given back when that
+attempt ends (`FINISHED`, `FAILED`, `SNOOZED`, `DEAD_LETTERED`, `DROPPED`), so an item
+backing off or snoozing holds none and a pending one (`gptps_complete_later`) does. It
+is held per handle, so a re-admission of the same attempt (another constraint DEFERred
+it after this one admitted it; a preempt gave it back before it started) is not counted
+twice, and an end with no count gives nothing back.
+
+**Strand.** `gptps_keyed_submit(k, key, ...)` takes the place in line first, then
+submits with the add-on's own tag (top bit set). Guarantee: a strand item is not
+admitted until every item submitted before it through `gptps_keyed_submit` with the same
+key has reached its terminal event - not merely ended an attempt. So one runs at a time
+per key, in the order the calls took the add-on's lock, whatever the priorities; a head
+that retries, snoozes or waits for a start time holds its line; a cancelled item still
+in line leaves it; other keys go on. Do not strand work that never ends (`REQUEUE`
+items, services): it blocks its key.
+
+**Cost.** Admission and an attempt's end are O(1) expected (hash lookups under one leaf
+lock). A held-back item is re-asked every `keyed.recheck_ms` (default 10 ms): a DEFER
+is a wait in time and nothing wakes it early, so a freed key is taken up within that
+interval and a strand of short items runs at most about one item per interval. Every
+table is sized at install (`max_keys`, `max_running`, `max_strand`) and never grows; a
+full table fails safe - the item waits rather than run over its limit
+(`gptps_keyed_stats.overflow`, one WARN), and `gptps_keyed_submit` returns
+`GPTPS_E_FULL`. MANUAL and THREADED. No core change. Tested by `test_keyed`.
+
 ## orch — run-after / fan-in dependencies
 
 `gptps_orch.c` / `gptps_orch.h`. Gate a submission on a set of handles and release it
