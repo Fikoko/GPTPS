@@ -15,8 +15,17 @@
  * then - on real hardware, a timer programmed for that long and a WFI. Here the stub
  * clock counts reads, so "sleeping" is reading the clock that many times; the point
  * is the shape of the loop and that it steps only when there is work.
+ *
+ * With GPTPS_DEMO_RING (freestanding/build.sh sets it) a third part feeds the engine
+ * from an "interrupt handler" through addons/gptps_ring: records pushed wait-free into
+ * a ring laid out in a static array, drained into gptps_submit before the steps. The
+ * other builds of this file (the CMake port and the amalgamation in CI) leave it out,
+ * as they do not compile the add-on.
  */
 #include "gptps.h"
+#ifdef GPTPS_DEMO_RING
+#include "gptps_ring.h"
+#endif
 #include <string.h>   /* memset/memcpy: pure libc, available even under -ffreestanding on a hosted toolchain */
 
 /* --- static memory pool: prove the core needs no libc heap ---------------- */
@@ -127,6 +136,34 @@ int main(void)
         }
         if (!g_got || g_result != expected) return 12;
     }
+
+#ifdef GPTPS_DEMO_RING
+    /* interrupt-fed: the "ISR" pushes, the main loop drains, then steps */
+    {
+        static const char *const tasks[] = { "sum" };
+        static union { unsigned char b[2048]; unsigned long long align_; } mem;
+        gptps_ring_config rc;
+        gptps_ring_stats rs;
+        gptps_ring *r = 0;
+        size_t got;
+        unsigned char v;
+        memset(&rc, 0, sizeof rc); rc.struct_size = sizeof rc;
+        rc.lanes = 1; rc.capacity = 4;
+        rc.tasks = tasks; rc.task_count = 1;
+        if (gptps_ring_init(mem.b, sizeof mem.b, &rc, &r) != GPTPS_OK) return 13;
+        for (i = 0; i < 6; ++i) {                    /* six "interrupts" into a lane of 4 */
+            v = (unsigned char)(i + 1);
+            (void)gptps_ring_push(r, 0, 0, &v, 1);
+        }
+        g_got = 0;
+        if (gptps_ring_drain(r, e, 0, &got) != GPTPS_OK || got != 4) return 14;
+        guard = 0;
+        do { if (gptps_step(e, &ran) != GPTPS_OK) return 15; } while (ran && ++guard < 1000);
+        rs.struct_size = sizeof rs;
+        if (gptps_ring_get_stats(r, &rs) != GPTPS_OK) return 16;
+        if (!g_got || rs.submitted != 4 || rs.dropped != 2 || rs.queued != 0) return 17;
+    }
+#endif
 
     gptps_shutdown(e);
     return 0;   /* the core ran a task through only the HAL seam: no threads, dlopen, fork, or heap */

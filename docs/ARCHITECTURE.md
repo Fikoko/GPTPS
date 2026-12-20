@@ -518,6 +518,9 @@ stop beating are cancelled or requeued), `gptps_remote.c` (the cross-host wire c
 against), and the three composition libraries `gptps_pool.c` (N engines in one
 process, scale-up), `gptps_balance.c` (one queue in front of a pool, routed late to
 the least-loaded shard) and `gptps_xport.c` (N worker processes, scale-out).
+`gptps_ring.c` (no seam: lock-free single-producer lanes of fixed-size submit records that
+an interrupt handler or a real-time thread fills wait-free, drained into `gptps_submit_ex`
+by the host's one consumer) uses only public calls and the HAL's acquire/release pair.
 `gpu_quota_plugin.c` builds separately as the example *binary* plug-in rather than a
 linkable module. See [`addons/README.md`](../addons/README.md).
 

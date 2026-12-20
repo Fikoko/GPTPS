@@ -60,7 +60,8 @@ tui|gptps_tui.c|gptps_tui.h|real-time terminal dashboard
 wasm_exec|gptps_wasm_exec.c|gptps_wasm_exec.h|module-as-task, pluggable runtime
 xport|gptps_xport.c|gptps_xport.h|worker processes, each with its own engine (scale-out; POSIX)
 ledger|gptps_ledger.c|gptps_ledger.h|bounded handle -> state table: lookup, predicate search, bulk cancel
-watchdog|gptps_watchdog.c|gptps_watchdog.h|cancel or requeue runs that stopped beating (heartbeats)"
+watchdog|gptps_watchdog.c|gptps_watchdog.h|cancel or requeue runs that stopped beating (heartbeats)
+ring|gptps_ring.c|gptps_ring.h|wait-free intake: ISR / real-time producers into lock-free lanes"
 
 OUT=""
 WANT="none"

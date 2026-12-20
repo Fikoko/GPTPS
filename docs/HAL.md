@@ -251,7 +251,11 @@ cc -std=c99 -DGPTPS_EXTERNAL_HAL -DGPTPS_EXTERNAL_EXEC -I out -I include -I src 
 CI's `freestanding` job builds both, with `freestanding/hal_stub.c` as the HAL, and
 fails if either looks for a thread library or references `pthread_*`, `dlopen` or
 `fork`. Add-ons are hosted code (some use threads, sockets or `fork`) and are not part
-of a port.
+of a port - with one exception made for ports: `addons/gptps_ring.c`, the wait-free
+intake an interrupt handler pushes into, is plain C99 and needs nothing but this HAL's
+`gptps_hal_load_acquire_u32` / `gptps_hal_store_release_u32` (compile it with
+`-DGPTPS_RING_USE_HAL`, and `-DGPTPS_RING_NO_HEAP` on a target with no heap).
+`freestanding/build.sh` builds it into the demo that way.
 
 **Stack.** `gptps_step` (and the dispatcher thread) buffers a pass's events in a local
 array of `GPTPS_PENDING_CAP` entries, 256 by default and about 200 bytes each on a

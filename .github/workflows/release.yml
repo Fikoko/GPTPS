@@ -252,3 +252,5 @@ jobs:
             dist/gptps_ledger.h
             dist/gptps_watchdog.c
             dist/gptps_watchdog.h
+            dist/gptps_ring.c
+            dist/gptps_ring.h
