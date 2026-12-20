@@ -5,6 +5,58 @@ All notable changes to GPTPS are recorded here. Format follows
 semantic versioning; the ABI version (`GPTPS_ABI_VERSION_*`) moves independently of
 the release version and is documented in `include/gptps.h`.
 
+## [Unreleased]
+
+### Added
+
+- **`tests/test_tui_term.c` (POSIX):** the live dashboard on a real pty. It covers the
+  alternate screen entered and left, the terminal given back on `q`, Ctrl-C, SIGTERM, a
+  host's own SIGINT handler and Ctrl-Z under job control, the repaint at `fg`, and RECENT
+  growing on a tall terminal.
+
+### Changed
+
+- **CI runs once per commit on a pull request.** `push` now triggers only on `main` and on
+  tags, so a branch runs as its pull request instead of twice (push + pull_request). A branch
+  with no PR runs from the Actions tab (`workflow_dispatch`). A newer push to a PR cancels
+  the run it makes obsolete; `main`, tags (and so the release gate), the weekly run and
+  manual runs are never cancelled.
+
+### Fixed
+
+- **The live dashboard draws on the terminal's alternate screen.** `gptps_tui_run` enters
+  it with the first frame and leaves it at quit, so the shell's screen and scrollback come
+  back as they were. Before, the frames went to the main screen and into the scrollback.
+  The mouse wheel scrolled the terminal instead of the dashboard. A window resize in
+  VTE-based terminals such as GNOME Terminal rewrapped and shifted the frame. The last
+  frame also stayed in the shell after quit.
+- **A killed dashboard gives the terminal back.** While `gptps_tui_run` runs, SIGINT, SIGTERM,
+  SIGHUP and SIGQUIT (on Windows: Ctrl-C, Ctrl-Break, closing the console) first restore the
+  terminal: the main screen, the cursor and the input mode. The signal then goes where it
+  went before: the host's own handler, or the default, which ends the process as it always
+  did. A signal the host ignores stays ignored. The loop also stops, so a host whose handler
+  does not exit gets `gptps_tui_run` back. Before, Ctrl-C left the shell with no echo and
+  no cursor.
+- **Ctrl-Z suspends the dashboard cleanly.** SIGTSTP (when the host left it at its default)
+  gives the terminal back, then stops the process. `fg` takes the terminal again and
+  repaints the whole frame. Before, the shell came back raw, without echo or a cursor, and
+  drawn over the dashboard. Suspending stops every thread, so in-process tasks pause while
+  their deadlines keep running.
+- **RECENT fills a tall terminal.** The RECENT log was 8 lines however tall the window, and the
+  rest of the screen stayed blank. A journal left at its default size now grows once it's full,
+  to fill the rows the frame leaves blank (problems to half of that). It keeps its records,
+  stays within `tui.budget_kb` and never shrinks. Only the live loop grows it:
+  `gptps_tui_render` and `gptps_tui_snapshot` never resize. A size you set yourself (config,
+  `gptps_tui_set_recent`, `tui.recent`, `tui.activity`) is kept as given.
+- **The dashboard spans a wide terminal.** A frame is now fitted to up to 1000 columns
+  (1.15.1: 200). On a wider terminal the title bar and the rule under it stopped short of
+  the right edge. Memory is unchanged: the rule still caches its first 200 columns and
+  draws the rest past them.
+- **`examples/dashboard.c`: "flaky" now fails about half of its attempts.** It decided on
+  the millisecond's parity. Its items start in the same millisecond and a retry follows at
+  once, so every attempt in a run passed or every one failed. Each attempt now flips its
+  own coin.
+
 ## [1.15.1] - 2026-12-03
 
 The dashboard fits the terminal: every frame of every pane, at any size and with any

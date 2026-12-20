@@ -7,13 +7,26 @@ name: ci
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run it makes obsolete, so a PR pushed three
+# times does not run the whole matrix three times over. Only those runs share a group
+# (and a push to a branch other than main, should the trigger above ever allow one):
+# main, tags (and so release.yml's gate, which calls this workflow at a v* tag), the
+# weekly schedule and manual runs each get a group of their own (their run_id) and are
+# never cancelled - nor held pending behind another run.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != format('refs/heads/{0}', github.event.repository.default_branch))) && (github.head_ref || github.ref) || github.run_id }}
+  cancel-in-progress: true
+
 on:
-  # Every branch push. A v* tag push is left to release.yml, which runs this whole
-  # workflow at the tag (workflow_call, below) as the gate before it publishes;
-  # running it here too would only be a second, ungating copy. Other tags still run.
+  # Pushes to main, and tags. A topic branch runs as its pull request (below): a push
+  # to a branch with an open PR ran the whole matrix twice, once per event, on the same
+  # commit. A branch with no PR yet runs from the Actions tab (workflow_dispatch, below)
+  # or once its PR is opened. A v* tag push is left to release.yml, which runs this whole
+  # workflow at the tag (workflow_call, below) as the gate before it publishes; running
+  # it here too would only be a second, ungating copy. Other tags still run.
   push:
-    branches: ['**']
-    tags-ignore: ['v*']
+    branches: [main]
+    tags: ['**', '!v*']
   pull_request:
   # release.yml calls this workflow and publishes only if every job here passed.
   workflow_call:

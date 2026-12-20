@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <errno.h>
+#include <signal.h>   /* the live loop gives the terminal back on SIGINT / SIGTERM / SIGHUP / SIGQUIT */
 
 /* GCC 16: no IPA known-bits propagation in this file. MSYS2's gcc 16.2 (x86_64, UCRT)
  * miscompiles it here: at -O3 it cloned rows_marker and, in the clone, used the constant
@@ -178,6 +179,8 @@ static uint64_t tui_now_us(void)
 #define TUI_FRAME_MAX (256u * 1024u)
 /* The rows a frame is fitted to at most (a taller terminal draws this many). */
 #define TUI_ROWS_MAX  1000
+#define TUI_COLS_MAX  1000           /* the widest frame (1.15.1: 200, the rest of a wider terminal left blank) */
+#define TUI_RULE_COLS 200            /* the rule's cached columns; a wider one is drawn on past them */
 /* done/s: the snapshots of the finished count the windowed rate is computed from, taken at
  * render - none on the event path - at most one per max(1 s, window / TUI_RATE_N). */
 #define TUI_RATE_N    32
@@ -786,7 +789,7 @@ typedef struct {
     int      legrows, leg_W, leg_uni, leg_ok;
     uint64_t leg_builds;                 /* times the legend was rebuilt (tests: the cache holds) */
     uint64_t leg_gen;
-    char     rule[16 + 200 * 3 + 16];
+    char     rule[16 + TUI_RULE_COLS * 3 + 16];   /* the rule's first TUI_RULE_COLS columns, cached */
     int      rule_W, rule_uni;
     /* the rows and records this frame shows: at most R of each */
     tui_vrow  *rows;
@@ -879,13 +882,17 @@ struct gptps_tui {
      * written at phead / ahead. *_seq counts the records ever written (never reset), *_seen
      * is *_seq when a frame last showed the journal, *_base is *_seq when the ring was built
      * (so it holds min(seq - base, cap) records), *_lost the records that left before any
-     * frame showed them. prob_want / act_want: the sizes asked for (0: off). */
+     * frame showed them. prob_want / act_want: the sizes asked for (0: off). *_auto: the
+     * size is the default (nothing set it), so the live loop may grow it to fill the rows a
+     * tall terminal leaves under RECENT (rec_grow; never shrunk). In the padding before the
+     * uint64_t that follows: sizeof(gptps_tui) is unchanged. */
     tui_event       *prob;
     int              pcap, phead, prob_want;
     uint64_t         p_seq, p_seen, p_base, p_lost;
     tui_act         *act;
     char           (*act_nm)[TUI_ACT_NAME];
     int              acap, ahead, act_want;
+    unsigned char    prob_auto, act_auto;
     uint64_t         a_seq, a_seen, a_base, a_lost;
     uint64_t         frame_unseen;  /* records the last frame found overwritten (its RECENT line) */
     uint64_t         drop_pend;     /* unseen records a resize / free / tier drop took out, not yet
@@ -2056,11 +2063,11 @@ static int draw_rows(const gptps_tui *t)
     return R > TUI_ROWS_MAX ? TUI_ROWS_MAX : R;
 }
 
-/* The columns a frame is fitted to: the terminal's (80 headless), at most 200 - a wider
- * terminal just has room to the right. Never more than the terminal has: 1.15.0 drew 24
- * columns on a narrower one, and every line wrapped (below TUI_MIN_W a frame now says
- * "terminal too small"). */
-static int draw_width(const gptps_tui *t) { int W = t->cols > 0 ? t->cols : 80; if (W > 200) W = 200; return W; }
+/* The columns a frame is fitted to: the terminal's (80 headless), at most TUI_COLS_MAX (1.15.1:
+ * 200, so on a wider terminal the title bar and the rule stopped short of its right edge).
+ * Never more than the terminal has: 1.15.0 drew 24 columns on a narrower one, and every
+ * line wrapped (below TUI_MIN_W a frame now says "terminal too small"). */
+static int draw_width(const gptps_tui *t) { int W = t->cols > 0 ? t->cols : 80; if (W > TUI_COLS_MAX) W = TUI_COLS_MAX; return W; }
 
 /* The cut marker of a text fitted to its room (1.15.1): an ellipsis, or '~' without unicode. */
 static const char *cut_mark(const gptps_tui *t) { return t->cfg.unicode ? "\xe2\x80\xa6" : "~"; }
@@ -3514,6 +3521,8 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
  * the engine tries it again after the file's other keys, and that try reports it) */
 #define TUI_RC_UNSHED 1
 #define TUI_RC_QUIET  2
+#define TUI_RC_CARRY  4   /* a journal resized keeps its newest records (rec_grow's growth; an
+                           * explicit gptps_tui_set_recent starts it empty, as documented) */
 
 /* The DEGRADE steps in shedding order (gptps_tui.h, ADAPT): each one's bit, its name as the
  * DEGRADED line shows it, and the conditions it relieves - from what each step takes out:
@@ -3933,13 +3942,17 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
         pos = titlebar(buf, cap, pos, t, W, stats);
         if (v->rule_W != W || v->rule_uni != uni) {        /* the rule: cached, by width and glyphs */
             size_t rp = (size_t)snprintf(v->rule, sizeof v->rule, "\x1b[2m");
-            for (k = 0; k < W && rp + 4 < sizeof v->rule - 6; ++k) {
+            for (k = 0; k < W && k < TUI_RULE_COLS; ++k) {
                 memcpy(v->rule + rp, uni ? "\xe2\x94\x80" : "-", uni ? 3 : 1); rp += uni ? 3 : 1;
             }
-            memcpy(v->rule + rp, "\x1b[0m\n", 6);
+            v->rule[rp] = 0;
             v->rule_W = W; v->rule_uni = uni;
         }
-        if (!(v->lay & LAY_NO_RULE)) pos = appendf(buf, cap, pos, "%s", v->rule);
+        if (!(v->lay & LAY_NO_RULE)) {
+            pos = appendf(buf, cap, pos, "%s", v->rule);
+            for (k = TUI_RULE_COLS; k < W; ++k) pos = appendf(buf, cap, pos, "%s", uni ? "\xe2\x94\x80" : "-");
+            pos = appendf(buf, cap, pos, "\x1b[0m\n");
+        }
     } else {
         char tail[160], fit[1024], tx[1024];
         int room;
@@ -5235,6 +5248,163 @@ static size_t term_write(FILE *out, const char *b, size_t n)
 }
 #endif
 
+/* ---- the terminal given back on a signal (Ctrl-C, a kill, the window closed) ----------
+ * While gptps_tui_run runs, SIGINT / SIGTERM / SIGHUP / SIGQUIT (Windows: Ctrl-C, Ctrl-Break,
+ * the console closed) first give the terminal back - the main screen, the cursor, the input
+ * mode - and then go where they went before: the handler the host had (re-raised), or the
+ * default, which ends the process as it always did. 1.15.1 and before left a killed
+ * dashboard's terminal with no echo and no cursor (and, with the alternate screen, on that
+ * screen). A signal the host ignores stays ignored. The loop also stops (sig_hit), so a host
+ * whose handler does not exit gets gptps_tui_run back. One live loop at a time holds these
+ * (statics: the handler can reach nothing else); a second, concurrent loop installs none.
+ * What the handler does is async-signal-safe: write, tcsetattr, sigaction, raise.
+ * Ctrl-Z (SIGTSTP, POSIX only, when its disposition is the default): the handler only sets
+ * tui_sig_stop and wakes the loop; the loop gives the terminal back, stops the process
+ * (the engine's workers too: every thread stops), and at `fg` takes the terminal again and
+ * repaints the whole frame (tui_suspend). 1.15.1 stopped with the terminal raw, the cursor
+ * hidden, and the shell drawn over the dashboard. */
+static volatile sig_atomic_t tui_sig_hit, tui_sig_entered, tui_sig_stop;
+static int tui_sig_on;
+#if !defined(_WIN32)
+static const int TUI_SIGS[4] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT };
+static struct sigaction tui_sig_old[4];
+static volatile sig_atomic_t tui_sig_set[4];
+static int tui_sig_out = -1, tui_sig_wake = -1, tui_sig_tty, tui_tstp_set;
+static struct termios tui_sig_tio;
+static struct sigaction tui_tstp_old;
+static void tui_tstp_handler(int sig)
+{
+    int e = errno;
+    (void)sig;
+    tui_sig_stop = 1;                 /* the loop suspends (tui_suspend): not here, where little is safe */
+    if (tui_sig_wake >= 0 && write(tui_sig_wake, "z", 1) < 0) { }
+    errno = e;
+}
+static void tstp_install(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = tui_tstp_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTSTP, &sa, NULL);
+}
+static void tui_sig_handler(int sig)
+{
+    static const char back[] = "\x18\x1b[0m\x1b[?25h\x1b[?1049l";   /* CAN: ends a sequence cut mid-frame */
+    int k, e = errno;
+    if (!tui_sig_hit) {
+        tui_sig_hit = 1;
+        if (tui_sig_entered && tui_sig_out >= 0 && write(tui_sig_out, back, sizeof back - 1) < 0) { }
+        if (tui_sig_tty) tcsetattr(STDIN_FILENO, TCSANOW, &tui_sig_tio);
+        if (tui_sig_wake >= 0 && write(tui_sig_wake, "s", 1) < 0) { }   /* the loop: stop */
+    }
+    for (k = 0; k < 4; ++k)
+        if (TUI_SIGS[k] == sig && tui_sig_set[k]) { sigaction(sig, &tui_sig_old[k], NULL); tui_sig_set[k] = 0; }
+    errno = e;
+    raise(sig);                       /* blocked until this returns: then the host's, or the default */
+}
+static void sig_arm(gptps_tui *t)
+{
+    struct sigaction sa;
+    long h = sc_get(&t->wake_h);
+    int k;
+    if (tui_sig_on) return;
+    tui_sig_on = 1; tui_sig_hit = 0; tui_sig_entered = 0;
+    tui_sig_out = fileno(t->cfg.out);
+    tui_sig_wake = h > 0 ? (int)(h - 1) : -1;
+    tui_sig_tty = t->raw_active;
+    if (tui_sig_tty) tui_sig_tio = t->saved_termios;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = tui_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    for (k = 0; k < 4; ++k) sigaddset(&sa.sa_mask, TUI_SIGS[k]);   /* one at a time */
+    for (k = 0; k < 4; ++k) {
+        tui_sig_set[k] = 0;
+        if (sigaction(TUI_SIGS[k], NULL, &tui_sig_old[k]) != 0) continue;
+        if (!(tui_sig_old[k].sa_flags & SA_SIGINFO) && tui_sig_old[k].sa_handler == SIG_IGN) continue;
+        if (sigaction(TUI_SIGS[k], &sa, NULL) == 0) tui_sig_set[k] = 1;
+    }
+    /* Ctrl-Z only where it would stop the process anyway: a host's own handler, or a
+     * shell without job control (which ignores it), keeps what it has */
+    tui_tstp_set = 0; tui_sig_stop = 0;
+    if (sigaction(SIGTSTP, NULL, &tui_tstp_old) == 0 && !(tui_tstp_old.sa_flags & SA_SIGINFO) &&
+        tui_tstp_old.sa_handler == SIG_DFL) { tstp_install(); tui_tstp_set = 1; }
+}
+static void term_enable(gptps_tui *t);
+static void term_restore(gptps_tui *t);
+static size_t term_write(FILE *out, const char *b, size_t n);
+/* Ctrl-Z, in the loop: the terminal given back, the process stopped (SIGTSTP at its
+ * default), and at `fg` the terminal taken again; the caller repaints the whole frame. */
+static void tui_suspend(gptps_tui *t)
+{
+    static const char back[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
+    struct sigaction dfl;
+    tui_sig_stop = 0;
+    if (!tui_tstp_set) return;
+    if (tui_sig_entered) term_write(t->cfg.out, back, sizeof back - 1);
+    tui_sig_entered = 0;
+    term_restore(t);
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGTSTP, &dfl, NULL);
+    raise(SIGTSTP);                   /* stops here, every thread with it, until `fg` (SIGCONT) */
+    tstp_install();
+    tui_sig_stop = 0;                 /* a second Ctrl-Z while it stopped is this one */
+    term_enable(t);                   /* the shell may have changed the modes: saved anew */
+    tui_sig_tty = t->raw_active;
+    if (tui_sig_tty) tui_sig_tio = t->saved_termios;
+}
+static void sig_disarm(gptps_tui *t)
+{
+    int k;
+    (void)t;
+    if (!tui_sig_on) return;
+    for (k = 0; k < 4; ++k)
+        if (tui_sig_set[k]) { tui_sig_set[k] = 0; sigaction(TUI_SIGS[k], &tui_sig_old[k], NULL); }
+    if (tui_tstp_set) { tui_tstp_set = 0; sigaction(SIGTSTP, &tui_tstp_old, NULL); }
+    tui_sig_wake = -1; tui_sig_on = 0;
+}
+#else
+static HANDLE tui_sig_wake_ev;
+static DWORD tui_sig_out_mode, tui_sig_in_mode;
+static UINT tui_sig_cp;
+static int tui_sig_has_out, tui_sig_has_in;
+static BOOL WINAPI tui_sig_ctrl(DWORD type)
+{
+    static const char back[] = "\x18\x1b[0m\x1b[?25h\x1b[?1049l";   /* CAN: ends a sequence cut mid-frame */
+    DWORD w;
+    if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT && type != CTRL_CLOSE_EVENT) return FALSE;
+    if (!tui_sig_hit) {
+        tui_sig_hit = 1;
+        if (tui_sig_entered) WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), back, (DWORD)(sizeof back - 1), &w, NULL);
+        if (tui_sig_has_out) SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), tui_sig_out_mode);
+        if (tui_sig_has_in) SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), tui_sig_in_mode);
+        if (tui_sig_cp) SetConsoleOutputCP(tui_sig_cp);
+        if (tui_sig_wake_ev) SetEvent(tui_sig_wake_ev);   /* the loop: stop */
+    }
+    return FALSE;                     /* on to the host's handler, or the default (the process ends) */
+}
+static void sig_arm(gptps_tui *t)
+{
+    if (tui_sig_on) return;
+    tui_sig_on = 1; tui_sig_hit = 0; tui_sig_entered = 0;
+    tui_sig_wake_ev = sc_get(&t->wake_h) ? t->wake_ev : NULL;
+    tui_sig_has_out = t->modes_saved; tui_sig_out_mode = t->saved_out_mode;
+    tui_sig_has_in = t->in_mode_saved; tui_sig_in_mode = t->saved_in_mode;
+    tui_sig_cp = t->saved_cp;
+    if (!SetConsoleCtrlHandler(tui_sig_ctrl, TRUE)) tui_sig_on = 0;
+}
+static void tui_suspend(gptps_tui *t) { (void)t; tui_sig_stop = 0; }   /* no job control */
+static void sig_disarm(gptps_tui *t)
+{
+    (void)t;
+    if (!tui_sig_on) return;
+    SetConsoleCtrlHandler(tui_sig_ctrl, FALSE);
+    tui_sig_wake_ev = NULL; tui_sig_on = 0;
+}
+#endif
+
 /* The size, stored only when it changed, and then under rmu: a host's render on another
  * thread reads it while it formats (the loop, its only writer, reads it unlocked). */
 static int term_size_set(gptps_tui *t, int c, int r)
@@ -5331,6 +5501,46 @@ static int paint_due(int first, int kp, int mode, int dirty, uint64_t vis, uint6
  * observer signals it only on a dirty 0 -> 1 transition while the loop waits in ON_DEMAND,
  * and only after it has dropped the lock - at most one signal a frame interval, none when
  * no loop waits. Setters, quit and gptps_tui_wake signal it too. */
+/* RECENT fills a tall terminal (1.15.2): after a dashboard frame, a journal still at its
+ * default size (*_auto) that is full grows by the rows the frame left blank under it -
+ * ACTIVITY by them, PROBLEMS to half of that (its share of RECENT when both are full) - in
+ * place, its records kept (ring_carry). Only the live loop does this (gptps_tui_render and
+ * gptps_tui_snapshot never resize), never shrinks, and stops trying for good when the
+ * budget (tui.budget_kb) or memory refuses. Before, both stayed at 8 lines however tall. */
+static void rec_grow(gptps_tui *t, const char *frame)
+{
+    int used = 0, spare, pa = -1, aa = -1;
+    const char *p;
+    char what[400];
+    for (p = frame; *p; ++p) used += *p == '\n';
+    spare = draw_rows(t) - 1 - used;     /* a frame takes at most rows - 1 lines (tui_layout) */
+    if (spare <= 0) return;
+    mu_lock(&t->mu);
+    if (t->act && t->act_auto && ring_held(t->a_seq, t->a_base, t->acap) >= (uint64_t)t->acap &&
+        t->acap < TUI_JOURNAL_CAP) {
+        aa = t->acap + spare > TUI_JOURNAL_CAP ? TUI_JOURNAL_CAP : t->acap + spare;
+        if (t->prob && t->prob_auto && ring_held(t->p_seq, t->p_base, t->pcap) >= (uint64_t)t->pcap &&
+            (aa + 1) / 2 > t->pcap) pa = (aa + 1) / 2;
+    } else if (!t->act && t->prob && t->prob_auto && ring_held(t->p_seq, t->p_base, t->pcap) >= (uint64_t)t->pcap &&
+               t->pcap < TUI_JOURNAL_CAP) {
+        pa = t->pcap + spare > TUI_JOURNAL_CAP ? TUI_JOURNAL_CAP : t->pcap + spare;   /* PROBLEMS alone */
+    }
+    mu_unlock(&t->mu);
+    if (pa < 0 && aa < 0) return;
+    if (tui_reconfig(t, -1, 0, pa, aa, TUI_RC_QUIET | TUI_RC_CARRY, what, sizeof what) != GPTPS_OK) {
+        mu_lock(&t->mu);
+        if (pa >= 0) t->prob_auto = 0;
+        if (aa >= 0) t->act_auto = 0;
+        mu_unlock(&t->mu);
+    }
+}
+
+/* The first frame's prefix: the alternate screen (1049: the shell's screen and its
+ * scrollback are kept aside and come back at quit), the cursor hidden, the screen cleared.
+ * On the main screen (1.15.1 and before) the frames went into the terminal's scrollback:
+ * the mouse wheel scrolled the terminal, not the dashboard, a window resize rewrapped and
+ * shifted the frame (VTE / GNOME Terminal), and the last frame stayed in the shell. */
+#define TUI_ENTER "\x1b[?1049h\x1b[?25l\x1b[2J"
 void gptps_tui_run(gptps_tui *t)
 {
     tui_fbuf fb, pv;                    /* the frame being made, and the one the screen shows */
@@ -5390,6 +5600,7 @@ void gptps_tui_run(gptps_tui *t)
     }
     mu_lock(&t->mu); t->run_on = 1; mu_unlock(&t->mu);   /* ARM: a view while it runs, idle or not */
     term_enable(t);
+    sig_arm(t);                         /* a Ctrl-C gives the terminal back first */
     for (;;) {
         int q, md, dirty, paint, eof = 0, rz = 0, w;
         uint32_t rms;
@@ -5397,7 +5608,11 @@ void gptps_tui_run(gptps_tui *t)
         long ms;
         mu_lock(&t->mu); q = t->quit; md = t->mode; rms = t->cfg.refresh_ms; gen = t->gen; dirty = t->dirty;
         lost = t->h_trunc + t->h_nomem; mu_unlock(&t->mu);
-        if (q) break;
+        if (q || tui_sig_hit) break;     /* tui_sig_hit: a signal, the terminal already given back */
+        if (tui_sig_stop) {              /* Ctrl-Z: stopped, then back: the whole frame again */
+            tui_suspend(t);
+            first = 1; resized |= 1;
+        }
         now = TUI_NOW_MS();
         if (sc_get(&t->wake_req)) { sc_set(&t->wake_req, 0); resized |= 2; }   /* gptps_tui_wake: look again */
         paint = first || kp || resized;
@@ -5418,7 +5633,7 @@ void gptps_tui_run(gptps_tui *t)
         }
         if (paint) {
             int full, asked;
-            size_t n, nl, olen = 0, wrote = 0, hdr = first ? 12 : 0;
+            size_t n, nl, olen = 0, wrote = 0, hdr = first ? sizeof TUI_ENTER : 0;
             tui_fmeta meta;
             if (term_size(t)) resized |= 1;     /* the layout follows the window */
             n = tui_frame(t, &fb, 1, &meta);
@@ -5436,12 +5651,15 @@ void gptps_tui_run(gptps_tui *t)
             if (!asked && strcmp(fb.b, pv.b) == 0) {
                 olen = 0;                       /* the same frame, even one taller than the screen */
             } else if (ocap >= hdr + frame_out_cap(n, nl)) {
-                if (first) memcpy(ob, "\x1b[?25l\x1b[2J", 10);   /* hide the cursor, clear once */
-                olen = frame_diff(fb.b, first ? NULL : pv.b, full, ob + (first ? 10 : 0)) + (first ? 10 : 0);
+                if (first) memcpy(ob, TUI_ENTER, sizeof TUI_ENTER - 1);   /* alternate screen, cursor hidden, cleared once */
+                olen = frame_diff(fb.b, first ? NULL : pv.b, full, ob + (first ? sizeof TUI_ENTER - 1 : 0))
+                     + (first ? sizeof TUI_ENTER - 1 : 0);
                 if (olen) wrote = term_write(t->cfg.out, ob, olen);
+                if (first) tui_sig_entered = 1;   /* on the alternate screen: a signal leaves it */
             } else {                            /* no room to build it: the frame as it is, in pieces */
-                fputs(first ? "\x1b[?25l\x1b[2J\x1b[H" : "\x1b[H", t->cfg.out);
+                fputs(first ? TUI_ENTER "\x1b[H" : "\x1b[H", t->cfg.out);
                 fputs(fb.b, t->cfg.out); fputs("\x1b[J", t->cfg.out); fflush(t->cfg.out);
+                if (first) tui_sig_entered = 1;
                 wrote = n;
             }
             mu_lock(&t->mu);
@@ -5451,6 +5669,7 @@ void gptps_tui_run(gptps_tui *t)
             mu_unlock(&t->mu);
             { tui_fbuf x = fb; fb = pv; pv = x; }   /* what the screen shows now */
             painted_pane = meta.pane;
+            if (meta.pane == TUI_PANE_DASH) rec_grow(t, pv.b);   /* the frame just painted */
             painted_gen = meta.pane == TUI_PANE_DASH ? meta.gen : gen;
             vis = meta.next_change;
             {
@@ -5490,8 +5709,9 @@ void gptps_tui_run(gptps_tui *t)
             }
         }
     }
-    {
-        static const char show[] = "\x1b[?25h";        /* show the cursor */
+    sig_disarm(t);
+    if (!tui_sig_hit) {                 /* a signal's handler already did this */
+        static const char show[] = "\x1b[?25h\x1b[?1049l";   /* show the cursor, back to the main screen */
         term_write(t->cfg.out, show, sizeof show - 1);
     }
     term_restore(t);
@@ -5938,6 +6158,30 @@ static void tasks_seed(gptps_tui *t)
 }
 
 /* mu held: take a journal out (into *old), counting what no frame showed of it. */
+/* A journal grown by rec_grow keeps its newest records (TUI_RC_CARRY; a resize otherwise
+ * starts the new ring empty, and counts what no frame showed as lost): the newest min(held, dcap) of the ring src (scap
+ * records of rec bytes, next write at shead) copied oldest first into dst[0..k). Returns k. */
+static int ring_carry(void *dst, int dcap, const void *src, int scap, int shead, uint64_t held, size_t rec)
+{
+    int k = held < (uint64_t)dcap ? (int)held : dcap, i, from;
+    if (!dst || !src || scap <= 0 || k <= 0) return 0;
+    from = ((shead - k) % scap + scap) % scap;
+    for (i = 0; i < k; ++i)
+        memcpy((char *)dst + (size_t)i * rec, (const char *)src + (size_t)((from + i) % scap) * rec, rec);
+    return k;
+}
+/* After ring_carry: k records kept of a ring whose *_out counted every unseen one lost
+ * (seq - seen0): only the unseen ones not kept are. */
+static void ring_kept(uint64_t seq, uint64_t seen0, int k, uint64_t *seen, uint64_t *base, uint64_t *lost,
+                      uint64_t *drop_pend)
+{
+    uint64_t unseen = seq - seen0, gone = unseen > (uint64_t)k ? unseen - (uint64_t)k : 0;
+    *lost -= unseen; *drop_pend -= unseen;          /* undo *_out's count ... */
+    *lost += gone; *drop_pend += gone;              /* ... and count what did not fit */
+    *seen = seen0 > seq - (uint64_t)k ? seen0 : seq - (uint64_t)k;
+    *base = seq - (uint64_t)k;
+}
+
 static void prob_out(gptps_tui *t, tui_parts *old)
 {
     t->p_lost += t->p_seq - t->p_seen; t->drop_pend += t->p_seq - t->p_seen; t->p_seen = t->p_base = t->p_seq;
@@ -5963,10 +6207,14 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
                                  char *what, size_t cap)
 {
     int quiet = unshed & TUI_RC_QUIET;   /* a provisional try: a budget refusal is not counted */
+    int carry = unshed & TUI_RC_CARRY;
     tui_foot fn;
     tui_parts nw, old;
     tui_plan w;
     int tier, cur_win, want_tasks, want_prob, want_act, want_hist, want_tab, otier;
+    int o_pcap, o_phead, o_acap, o_ahead, o_anm;
+    uint64_t o_pseen, o_pheld, o_aseen, o_aheld;
+    const tui_task *o_tasks;
     size_t pos = 0;
     gptps_status st = GPTPS_OK;
     what[0] = 0;
@@ -6006,6 +6254,10 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
 
     mu_lock(&t->mu);
     otier = t->tier;
+    /* what a resize carries over (ring_carry): the old rings as they are now */
+    o_pcap = t->pcap; o_phead = t->phead; o_pseen = t->p_seen; o_pheld = ring_held(t->p_seq, t->p_base, t->prob ? t->pcap : 0);
+    o_acap = t->acap; o_ahead = t->ahead; o_aseen = t->a_seen; o_aheld = ring_held(t->a_seq, t->a_base, t->act ? t->acap : 0);
+    o_anm = t->act_nm != NULL; o_tasks = t->tasks;
     /* out: what the tier does not hold, and what a new size replaces */
     if (!want_tasks && t->tasks) {
         old.tasks = t->tasks; old.tidx = t->tidx; old.fold = t->fold;
@@ -6029,10 +6281,21 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
         tasks_seed(t);
     }
     if (nw.hist && t->tasks && !t->hist) { t->hist = nw.hist; nw.hist = NULL; }   /* zeroed: the rows' own */
-    if (nw.prob) { t->prob = nw.prob; t->pcap = w.prob; t->phead = 0; t->p_base = t->p_seq; nw.prob = NULL; }
+    if (nw.prob) {
+        int k = carry ? ring_carry(nw.prob, w.prob, old.prob, o_pcap, o_phead, o_pheld, sizeof(tui_event)) : 0;
+        t->prob = nw.prob; t->pcap = w.prob; t->phead = k % w.prob; t->p_base = t->p_seq; nw.prob = NULL;
+        if (k) ring_kept(t->p_seq, o_pseen, k, &t->p_seen, &t->p_base, &t->p_lost, &t->drop_pend);
+    }
     if (nw.act) {
-        t->act = nw.act; t->acap = w.act; t->ahead = 0; t->a_base = t->a_seq; nw.act = NULL;
+        int k = 0;
+        /* an ACTIVITY record names its task by TASKS row, or by the name beside it: carried only
+         * when the rows it points at are the same rows, and named the same way */
+        if (carry && old.act && t->tasks == o_tasks && o_anm == (!t->tasks))
+            k = ring_carry(nw.act, w.act, old.act, o_acap, o_ahead, o_aheld, sizeof(tui_act));
+        if (k && o_anm && !ring_carry(nw.act_nm, w.act, old.act_nm, o_acap, o_ahead, o_aheld, TUI_ACT_NAME)) k = 0;
+        t->act = nw.act; t->acap = w.act; t->ahead = k % w.act; t->a_base = t->a_seq; nw.act = NULL;
         if (!t->tasks) { t->act_nm = nw.act_nm; nw.act_nm = NULL; }      /* else rows name them: not needed */
+        if (k) ring_kept(t->a_seq, o_aseen, k, &t->a_seen, &t->a_base, &t->a_lost, &t->drop_pend);
     }
     if (nw.tab) {
         t->tab = nw.tab; t->tab_mask = nw.tab_mask; nw.tab = NULL;
@@ -6229,6 +6492,8 @@ gptps_tui *gptps_tui_install(gptps *e, const gptps_tui_config *cfg)
                  "recent events", max, TUI_JOURNAL_CAP, TUI_JOURNAL_CAP);
         max = TUI_JOURNAL_CAP;
     }
+    t->prob_auto = t->cfg.recent_lines == 0 && t->cfg.max_recent == 0;   /* nothing set a size */
+    t->act_auto = t->cfg.activity_lines == 0 && t->prob_auto;
     t->cfg.max_recent = max;
     /* the journals: recent_lines (0: max_recent's), activity_lines (0: recent_lines'); -1 off */
     t->prob_want = t->cfg.recent_lines == 0 ? max : t->cfg.recent_lines < 0 ? 0 : t->cfg.recent_lines;
@@ -6396,6 +6661,10 @@ static gptps_status tui_set_recent_q(gptps_tui *t, int problems, int activity, i
     char what[400];
     if (!t || problems < -1 || problems > TUI_JOURNAL_CAP || activity < -1 || activity > TUI_JOURNAL_CAP)
         return GPTPS_E_INVAL;
+    mu_lock(&t->mu);                     /* a size set: the loop no longer grows that journal */
+    if (problems >= 0) t->prob_auto = 0;
+    if (activity >= 0) t->act_auto = 0;
+    mu_unlock(&t->mu);
     st = tui_reconfig(t, -1, 0, problems, activity, quiet ? TUI_RC_QUIET : 0, what, sizeof what);
     {
         char set[64];
