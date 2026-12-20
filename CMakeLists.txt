@@ -1625,6 +1625,16 @@ target_include_directories(test_preempt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(test_preempt PRIVATE gptps)
 add_test(NAME preempt COMMAND test_preempt)
 set_tests_properties(preempt PROPERTIES TIMEOUT 60)
+# White-box: a stop made in the window between a body's GPTPS_PENDING return and the
+# park in `pending`, made deterministic by a hook on the engine's lock (it includes
+# engine.c, as test_hidx does).
+add_executable(test_pend_stop tests/test_pend_stop.c ${_gptps_src_but_engine})
+target_include_directories(test_pend_stop
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_pend_stop PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME pend_stop COMMAND test_pend_stop)
+set_tests_properties(pend_stop PROPERTIES TIMEOUT 60)
 
 # --- the public API at random, from many threads, against its invariants ---
 # A logged seed drives every operation; the file says how to replay one. About 10 s

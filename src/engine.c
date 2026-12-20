@@ -1940,6 +1940,17 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
              * ever finds it in between - or voided. */
             gptps_mutex_lock(e->m);
             it->live_ctx = NULL;
+            /* Read the flag again, now under the lock that every stop takes to raise
+             * it. The read above was made with the lock released, so a gptps_cancel, a
+             * REMOVE_CANCEL, a GPTPS_CANCEL_RUNNING or a preempt that came in between
+             * found the item still in running_items, raised the flag there and
+             * returned OK - and would be lost if the item were parked on that stale
+             * read: nothing in `pending` looks at the flag, so it waited for a
+             * completion that might never come, and a removal waiting for the type's
+             * last item hung. The flag only goes up, or a stop replaces a preempt, so
+             * this later read is the one that stands. */
+            why = gptps_hal_load_acquire_u32(&it->cancel);
+            raised = (why != 0);
             if (st == GPTPS_PENDING && !raised && it->pend == GPTPS_PEND_EARLY) {
                 st = it->outcome;              /* its result is in ctx already */
                 it->pend = GPTPS_PEND_NONE;

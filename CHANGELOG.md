@@ -580,6 +580,15 @@ the release version and is documented in `include/gptps.h`.
 
 ### Fixed
 
+- **A stop that lands as a body returns `GPTPS_PENDING` is no longer lost** (ABI 2.12,
+  not yet released). `execute()` read the cancel flag with the engine lock released and
+  then took the lock to park the attempt in `pending`; a `gptps_cancel`,
+  `gptps_cancel_task_items(GPTPS_CANCEL_RUNNING)` or `gptps_cancel_ex(GPTPS_CANCEL_REQUEUE)`
+  made in between returned `GPTPS_OK`, but the item was parked anyway and waited for a
+  completion that might never come; a THREADED `GPTPS_REMOVE_CANCEL` in the same window
+  waited for it for ever. The flag is now read again under the lock before the park: a
+  stop ends the attempt `FAILED` / `GPTPS_E_CANCELLED`, a preempt sets it aside.
+  `tests/test_pend_stop.c` makes the window deterministic with a hook on the lock.
 - **The conformance harness filled every host-table slot.** Its full table left
   `task_flags`, `event_measure`, `settings_provisional` and `settings_hold` NULL, so a
   plug-in calling one of them under the harness would crash instead of being tested.
