@@ -5,7 +5,9 @@
  *
  * Structure: one observer, one lock. Per event: a flag read (the runtime switch), lock,
  * one hash lookup on the handle (for the gauges and latencies), a hashed task-row lookup
- * on a handle's first event, two counter bumps (engine row + task row), unlock. The
+ * on a handle's first event, two counter bumps (engine row + task row) - plus, for a
+ * wait or run sample, one histogram bucket each, and for a handle that starts or stops
+ * waiting, one link in its row's pending list - unlock. The
  * event path allocates nothing: the task rows, their name index, the handle table and
  * the measurement tables are all made at install (1.12), and what does not fit is
  * counted, never grown into. The handle table grows only outside the event path (see
@@ -46,6 +48,7 @@
 #endif
 #include "gptps_stats.h"
 #include "addon_compat.h"   /* portable mutex */
+#include "addon_hist.h"     /* the log-linear latency histogram (shared with gptps_tui) */
 
 #include <stddef.h>
 #include <stdio.h>
@@ -75,6 +78,10 @@
 #define ST_DEF_MTABS    8u
 #define ST_MAX_MTABS    65536u
 #define ST_ORPHANS      GPTPS_STATS_ORPHANS
+#define ST_DEF_HTABS    32u
+#define ST_MAX_HTABS    65536u
+#define ST_HB           GPTPS_STATS_HIST_BUCKETS
+#define ST_HSB          GPTPS_STATS_HIST_SUB_BITS
 /* Task types folded into '(other)' are counted distinct, by name hash, up to this many. */
 #define ST_FOLD_SLOTS   256u
 #define ST_FOLD_MAX     192u
@@ -101,7 +108,7 @@ typedef struct {
 } st_hset;
 
 enum { ST_NONE = 0, ST_PENDING, ST_RUNNING, ST_LIMBO, ST_DONE };
-enum { W_UNTRACKED = 0, W_FOLD, W_ORPHAN, W_NOMEM, W_MEASURE, W_NEEDED, W_N };
+enum { W_UNTRACKED = 0, W_FOLD, W_ORPHAN, W_NOMEM, W_MEASURE, W_NEEDED, W_HIST, W_N };
 
 typedef struct {
     gptps_handle handle;     /* 0 = empty slot */
@@ -115,6 +122,9 @@ typedef struct {
                               * attempt-1 STARTED (a REQUEUE) resets it */
     uint32_t     ann;        /* highest attempt a RETRIED has announced, this cycle */
     uint32_t     owe_r;      /* attempt whose STARTED outran its RETRIED: wait owed */
+    /* The row's list of PENDING entries, oldest first (slot index + 1, 0 = none): in it
+     * exactly while state is ST_PENDING, so its head is the longest wait in O(1). */
+    uint32_t     pprev, pnext;
     uint8_t      state;
     uint8_t      seen_queued;/* this observer saw the handle's QUEUED */
     uint8_t      have_queued_ms, have_started_ms;
@@ -141,18 +151,47 @@ typedef struct {
     int         refused;           /* its first measurement found the pool spent (counted once) */
 } stats_mtab;
 
+/* The counters a row keeps: gptps_stats_counters up to measures_dropped - the same
+ * members in the same order, a common initial sequence, so that prefix copies out as it
+ * is. The public struct's later members are not stored in it: the histograms live in a
+ * table a row takes only when it has samples (2 KiB that a row which never runs anything,
+ * or one past cfg.hist_tables, does not pay for), and the oldest wait is read off the
+ * row's pending list when asked. */
+typedef struct {
+    size_t   struct_size;
+    uint64_t queued, started, finished, failed, retried, dead_lettered, dropped, cancelled, terminal;
+    uint64_t pending, in_flight;
+    uint64_t wait_samples, wait_ms_sum, wait_ms_max;
+    uint64_t run_samples, run_ms_sum, run_ms_max;
+    uint64_t measures_dropped;
+} st_cnt;
+/* The prefix really is the public one: a build that breaks it fails to compile here. */
+typedef char st_cnt_is_prefix[(sizeof(st_cnt) == offsetof(gptps_stats_counters, oldest_pending_age_ms) &&
+                               offsetof(st_cnt, measures_dropped) == offsetof(gptps_stats_counters, measures_dropped) &&
+                               offsetof(st_cnt, wait_samples) == offsetof(gptps_stats_counters, wait_samples))
+                              ? 1 : -1];
+
 typedef struct {
     char                 name[GPTPS_STATS_TASK_NAME];
     uint64_t             hash;
-    gptps_stats_counters c;
+    st_cnt               c;
     stats_mtab           mt;
+    uint64_t            *hist;      /* 2 * ST_HB counts, wait then run; NULL until the row's first
+                                     * sample takes a table from the pool (or none was left) */
+    int                  hist_refused;  /* its first sample found the pool spent (counted once) */
+    uint32_t             pq_head, pq_tail;  /* the PENDING list (stats_slot.pprev / pnext) */
 } stats_task;
 
 struct gptps_stats {
     gptps                *e;
     apx_mutex             mu;
     volatile int          on;      /* the runtime switch: read by the observer WITHOUT mu */
-    gptps_stats_counters  total;
+    st_cnt                total;
+    uint64_t             *htotal;  /* the engine's histograms (NULL: GPTPS_STATS_NO_HISTOGRAMS) */
+    /* histogram-table pool: hpool_cap tables of 2 * ST_HB counts, made at install */
+    uint64_t             *hpool;
+    uint32_t              hpool_cap, hpool_used;
+    uint64_t              hist_refused;
     stats_mtab            mtotal;  /* the engine's measurement rows */
     /* task rows: rows[0..ntasks) in first-seen order, rows[max_tasks] is '(other)' */
     stats_task           *rows;
@@ -247,11 +286,45 @@ static stats_slot *tab_find(gptps_stats *s, gptps_handle h)
         if (s->tab[i].handle == 0) return NULL;
     }
 }
-/* Move a slot to `st`, keeping the marker count true. */
+/* ---- the pending lists: each row's PENDING entries, in the order they became pending.
+ * An intrusive doubly linked list through the slots, by index, so the oldest wait is the
+ * head - O(1) to keep up on every transition and O(1) to read - and it costs 8 bytes a
+ * slot and nothing else. Indexes, not pointers, because entries move: tab_del's backward
+ * shift relinks the one it moves (pq_moved), a rehash translates them all (st_swap_in). */
+static void pq_link(gptps_stats *s, stats_slot *sl)          /* at the tail */
+{
+    stats_task *k = &s->rows[sl->task];
+    uint32_t me = (uint32_t)(sl - s->tab) + 1u;
+    sl->pnext = 0; sl->pprev = k->pq_tail;
+    if (k->pq_tail) s->tab[k->pq_tail - 1u].pnext = me; else k->pq_head = me;
+    k->pq_tail = me;
+}
+static void pq_unlink(gptps_stats *s, stats_slot *sl)
+{
+    stats_task *k = &s->rows[sl->task];
+    if (sl->pprev) s->tab[sl->pprev - 1u].pnext = sl->pnext; else k->pq_head = sl->pnext;
+    if (sl->pnext) s->tab[sl->pnext - 1u].pprev = sl->pprev; else k->pq_tail = sl->pprev;
+    sl->pprev = sl->pnext = 0;
+}
+/* The entry now at index `to` was moved there: its neighbours (or its row) follow it. */
+static void pq_moved(gptps_stats *s, size_t to)
+{
+    stats_slot *sl = &s->tab[to];
+    stats_task *k;
+    uint32_t me = (uint32_t)to + 1u;
+    if (sl->state != ST_PENDING) return;
+    k = &s->rows[sl->task];
+    if (sl->pprev) s->tab[sl->pprev - 1u].pnext = me; else k->pq_head = me;
+    if (sl->pnext) s->tab[sl->pnext - 1u].pprev = me; else k->pq_tail = me;
+}
+
+/* Move a slot to `st`, keeping the marker count and the pending lists true. */
 static void st_state(gptps_stats *s, stats_slot *sl, uint8_t st)
 {
     if (sl->state == ST_DONE) s->ndone--;
     if (st == ST_DONE) s->ndone++;
+    if (sl->state == ST_PENDING && st != ST_PENDING) pq_unlink(s, sl);
+    else if (st == ST_PENDING && sl->state != ST_PENDING) pq_link(s, sl);
     sl->state = st;
 }
 /* Tombstone-free deletion (backward shift) so lookups stay bounded. Moves entries: any
@@ -260,13 +333,14 @@ static void tab_del(gptps_stats *s, stats_slot *slot)
 {
     size_t cap = s->tabcap, i = (size_t)(slot - s->tab), j = i;
     if (slot->state == ST_DONE) s->ndone--;
+    if (slot->state == ST_PENDING) pq_unlink(s, slot);
     for (;;) {
         size_t k;
         j = (j + 1) & (cap - 1);
         if (s->tab[j].handle == 0) break;
         k = slot_hash(s->tab[j].handle, cap);
         /* can the entry at j move to i? yes iff its home k is not in (i, j] cyclically */
-        if ((i <= j) ? (k <= i || k > j) : (k <= i && k > j)) { s->tab[i] = s->tab[j]; i = j; }
+        if ((i <= j) ? (k <= i || k > j) : (k <= i && k > j)) { s->tab[i] = s->tab[j]; pq_moved(s, i); i = j; }
     }
     memset(&s->tab[i], 0, sizeof s->tab[i]);
     s->tabn -= 1;
@@ -407,17 +481,34 @@ static void st_grow_nomem(gptps_stats *s, size_t live_cap, st_warns *w)
  * old table, for the caller to free once the lock is dropped. */
 static stats_slot *st_swap_in(gptps_stats *s, stats_slot *nt, size_t ncap, size_t live_cap)
 {
-    stats_slot *old;
+    stats_slot *old = s->tab;
     size_t i;
     for (i = 0; i < s->tabcap; ++i) {
-        const stats_slot *o = &s->tab[i];
+        stats_slot *o = &old[i];
         if (o->handle) {
             size_t j;
             for (j = slot_hash(o->handle, ncap); nt[j].handle; j = (j + 1) & (ncap - 1)) { }
             nt[j] = *o;
+            /* The old table is freed after this: its q_started_ms carries the entry's
+             * new index, so the pending lists can be translated below with no memory. */
+            o->q_started_ms = (uint64_t)j + 1u;
         }
     }
-    old = s->tab; s->tab = nt; s->tabcap = ncap; s->live_cap = live_cap; s->grows++;
+    for (i = 0; i < ncap; ++i) {
+        stats_slot *n = &nt[i];
+        if (n->handle && n->state == ST_PENDING) {
+            if (n->pprev) n->pprev = (uint32_t)old[n->pprev - 1u].q_started_ms;
+            if (n->pnext) n->pnext = (uint32_t)old[n->pnext - 1u].q_started_ms;
+        }
+    }
+    for (i = 0; i <= s->ntasks; ++i) {                 /* the rows in use, then '(other)' */
+        stats_task *k = &s->rows[i < s->ntasks ? i : s->max_tasks];
+        if (k->pq_head) {
+            k->pq_head = (uint32_t)old[k->pq_head - 1u].q_started_ms;
+            k->pq_tail = (uint32_t)old[k->pq_tail - 1u].q_started_ms;
+        }
+    }
+    s->tab = nt; s->tabcap = ncap; s->live_cap = live_cap; s->grows++;
     return old;
 }
 static gptps_status st_grow(gptps_stats *s, size_t live_cap)
@@ -579,10 +670,46 @@ static size_t st_cnt_size(size_t asked)
     if (asked < ST_CNT_FLOOR) return ST_CNT_FLOOR;        /* never set: every caller since 1.7 has this */
     return asked < sizeof(gptps_stats_counters) ? asked : sizeof(gptps_stats_counters);
 }
-static void st_cnt_out(gptps_stats_counters *out, const gptps_stats_counters *src)
+/* mu held: how long row k's oldest pending handle has waited at `now` - the head of its
+ * pending list. 0 when nothing is pending. */
+static uint64_t st_row_age(const gptps_stats *s, const stats_task *k, uint64_t now)
 {
-    size_t n = st_cnt_size(out->struct_size);
-    memcpy(out, src, n);
+    uint64_t q;
+    if (!k->pq_head) return 0;
+    q = s->tab[k->pq_head - 1u].queued_ms;
+    return now > q ? now - q : 0;
+}
+/* mu held: the engine's oldest wait, the largest of its rows' - O(rows), on a read. */
+static uint64_t st_total_age(const gptps_stats *s, uint64_t now)
+{
+    uint64_t a = 0, x;
+    size_t i;
+    for (i = 0; i <= s->ntasks; ++i) {
+        x = st_row_age(s, &s->rows[i < s->ntasks ? i : s->max_tasks], now);
+        if (x > a) a = x;
+    }
+    return a;
+}
+/* mu held: row k's counters (NULL: the engine's) as the public struct, as far as
+ * out->struct_size asks: the stored prefix as it is, then - for a caller with room for
+ * them - the oldest wait and the histograms (0 for a row that has no table). */
+static void st_cnt_out(gptps_stats *s, const stats_task *k, gptps_stats_counters *out, uint64_t now)
+{
+    size_t n = st_cnt_size(out->struct_size), p = sizeof(st_cnt);
+    memcpy(out, k ? &k->c : &s->total, n < p ? n : p);
+    if (n > p) {
+        gptps_stats_counters x;
+        const uint64_t *h = k ? k->hist : s->htotal;
+        x.oldest_pending_age_ms = k ? st_row_age(s, k, now) : st_total_age(s, now);
+        if (h) {
+            memcpy(x.wait_hist, h, sizeof x.wait_hist);
+            memcpy(x.run_hist, h + ST_HB, sizeof x.run_hist);
+        } else {
+            memset(x.wait_hist, 0, sizeof x.wait_hist);
+            memset(x.run_hist, 0, sizeof x.run_hist);
+        }
+        memcpy((char *)out + p, (const char *)&x + p, n - p);
+    }
     out->struct_size = n;
 }
 /* gptps_stats_measure: one layout so far (1.7), which is its floor. */
@@ -597,7 +724,7 @@ static void st_meas_out(gptps_stats_measure *out, const gptps_stats_measure *src
 }
 /* The 1.12 layouts: new structs, so their callers must say their size. */
 #define ST_HEALTH_MIN (offsetof(gptps_stats_health_info, late_absorbed) + sizeof(uint64_t))
-#define ST_ROW_MIN    (sizeof(gptps_stats_row))
+#define ST_ROW_MIN    (offsetof(gptps_stats_row, c) + ST_CNT_FLOOR)
 #define ST_CFG_MIN    (offsetof(gptps_stats_config, flags) + sizeof(uint32_t))
 
 /* ---- measurement rows ---- */
@@ -686,17 +813,43 @@ static void fold_measures(gptps_stats *s, stats_task *k, const gptps_event *ev, 
 #define BUMP(field) do { s->total.field += 1; t->field += 1; } while (0)
 #define GAUGE(field, d) do { s->total.field += (uint64_t)(d); t->field += (uint64_t)(d); } while (0)
 
-static void sample_wait(gptps_stats *s, gptps_stats_counters *t, uint64_t ms)
+/* A row's histogram table: its own, or one from the pool on its first sample, or NULL
+ * when the pool is spent (counted once, WARNed) or there are none. Never allocates. */
+static uint64_t *st_hist(gptps_stats *s, stats_task *k, st_warns *w)
 {
-    s->total.wait_samples += 1; s->total.wait_ms_sum += ms;
-    if (ms > s->total.wait_ms_max) s->total.wait_ms_max = ms;
-    t->wait_samples += 1; t->wait_ms_sum += ms; if (ms > t->wait_ms_max) t->wait_ms_max = ms;
+    char *m;
+    if (k->hist || k->hist_refused) return k->hist;
+    if (s->hpool_used < s->hpool_cap) {
+        k->hist = &s->hpool[(size_t)s->hpool_used++ * 2u * ST_HB];
+        return k->hist;
+    }
+    if (!s->htotal) return NULL;                 /* GPTPS_STATS_NO_HISTOGRAMS: nothing to refuse */
+    k->hist_refused = 1;
+    s->hist_refused++;
+    if (st_warn_due(s, W_HIST) && (m = st_warn_slot(w)) != NULL)
+        snprintf(m, ST_WARN_LEN, "gptps_stats: every latency histogram table is taken (cfg.hist_tables = %u): task "
+                 "type '%.64s' keeps no percentiles - its wait / run sums and maxima still count "
+                 "(%llu type(s) refused so far, gptps_stats_health.hist_tables_refused)",
+                 (unsigned)s->hpool_cap, k->name, (unsigned long long)s->hist_refused);
+    return NULL;
 }
-static void sample_run(gptps_stats *s, gptps_stats_counters *t, uint64_t ms)
+/* One latency sample, into the engine's figures and the row's: count, sum, max, and the
+ * histograms where there are some. O(1): one bucket index, two increments. */
+static void st_sample(gptps_stats *s, stats_task *k, int run, uint64_t ms, st_warns *w)
 {
-    s->total.run_samples += 1; s->total.run_ms_sum += ms;
-    if (ms > s->total.run_ms_max) s->total.run_ms_max = ms;
-    t->run_samples += 1; t->run_ms_sum += ms; if (ms > t->run_ms_max) t->run_ms_max = ms;
+    size_t b = ahist_index(ms, ST_HSB, ST_HB) + (run ? ST_HB : 0u);
+    uint64_t *h = st_hist(s, k, w);
+    if (run) {
+        s->total.run_samples += 1; s->total.run_ms_sum += ms;
+        if (ms > s->total.run_ms_max) s->total.run_ms_max = ms;
+        k->c.run_samples += 1; k->c.run_ms_sum += ms; if (ms > k->c.run_ms_max) k->c.run_ms_max = ms;
+    } else {
+        s->total.wait_samples += 1; s->total.wait_ms_sum += ms;
+        if (ms > s->total.wait_ms_max) s->total.wait_ms_max = ms;
+        k->c.wait_samples += 1; k->c.wait_ms_sum += ms; if (ms > k->c.wait_ms_max) k->c.wait_ms_max = ms;
+    }
+    if (s->htotal) s->htotal[b]++;
+    if (h) h[b]++;
 }
 
 /* The item's life ends with this event: FINISHED, DEAD_LETTERED, DROPPED, or a FAILED
@@ -793,7 +946,7 @@ static void observe_locked(gptps_stats *s, const gptps_event *ev, st_warns *w)
 {
     stats_slot *slot;
     stats_task *k;
-    gptps_stats_counters *t;
+    st_cnt *t;
 
     if (ev->kind == GPTPS_EV_SAMPLE) {          /* a running job's values: no state moves */
         fold_measures(s, st_row(s, task_index(s, ev->task_name, w)), ev, w);
@@ -845,7 +998,7 @@ static void observe_locked(gptps_stats *s, const gptps_event *ev, st_warns *w)
              * load-bearing: tab_del() backward-shifts and invalidates `slot`, so the
              * sample must be taken first. */
             if (slot->owe_q) {
-                sample_wait(s, t, (slot->q_started_ms > ev->ts_ms) ? slot->q_started_ms - ev->ts_ms : 0);
+                st_sample(s, k, 0, (slot->q_started_ms > ev->ts_ms) ? slot->q_started_ms - ev->ts_ms : 0, w);
                 slot->owe_q = 0;
             }
             if (slot->state == ST_DONE) {                               /* already over */
@@ -871,7 +1024,7 @@ static void observe_locked(gptps_stats *s, const gptps_event *ev, st_warns *w)
             } else if (!slot->have_queued_ms) {
                 slot->owe_q = 1; slot->q_started_ms = ev->ts_ms;   /* outran its QUEUED */
             } else {    /* in order, but two threads' stamps can still invert: 0 */
-                sample_wait(s, t, (ev->ts_ms > slot->queued_ms) ? ev->ts_ms - slot->queued_ms : 0);
+                st_sample(s, k, 0, (ev->ts_ms > slot->queued_ms) ? ev->ts_ms - slot->queued_ms : 0, w);
             }
         }
         break;
@@ -882,7 +1035,7 @@ static void observe_locked(gptps_stats *s, const gptps_event *ev, st_warns *w)
             if (slot->state == ST_RUNNING) {
                 GAUGE(in_flight, -1);
                 if (slot->have_started_ms && ev->ts_ms >= slot->started_ms)
-                    sample_run(s, t, ev->ts_ms - slot->started_ms);
+                    st_sample(s, k, 1, ev->ts_ms - slot->started_ms, w);
             }
             finish_slot(s, slot, w);
         }
@@ -895,7 +1048,7 @@ static void observe_locked(gptps_stats *s, const gptps_event *ev, st_warns *w)
             if (slot->state == ST_RUNNING) {
                 GAUGE(in_flight, -1);
                 if (slot->have_started_ms && ev->ts_ms >= slot->started_ms)
-                    sample_run(s, t, ev->ts_ms - slot->started_ms);
+                    st_sample(s, k, 1, ev->ts_ms - slot->started_ms, w);
             } else if (slot->state == ST_PENDING) {
                 GAUGE(pending, -1);           /* cancelled before it ever started */
             }
@@ -908,7 +1061,7 @@ static void observe_locked(gptps_stats *s, const gptps_event *ev, st_warns *w)
         if (slot) {
             if (ev->attempt > slot->ann) slot->ann = ev->attempt;
             if (slot->owe_r && slot->owe_r == ev->attempt) {   /* its STARTED outran it */
-                sample_wait(s, t, (slot->started_ms > ev->ts_ms) ? slot->started_ms - ev->ts_ms : 0);
+                st_sample(s, k, 0, (slot->started_ms > ev->ts_ms) ? slot->started_ms - ev->ts_ms : 0, w);
                 slot->owe_r = 0;
             }
             /* LATE: the attempt it announces has already started or ended, or the
@@ -919,8 +1072,12 @@ static void observe_locked(gptps_stats *s, const gptps_event *ev, st_warns *w)
                 if (slot->state == ST_DONE && slot->seen_queued) tab_del(s, slot);
                 break;
             }
-            if (slot->state != ST_PENDING) GAUGE(pending, 1);
-            st_state(s, slot, ST_PENDING); slot->queued_ms = ev->ts_ms; slot->have_queued_ms = 1;
+            if (slot->state == ST_PENDING) {        /* waits again from now: to the tail */
+                pq_unlink(s, slot); pq_link(s, slot);
+            } else {
+                GAUGE(pending, 1); st_state(s, slot, ST_PENDING);
+            }
+            slot->queued_ms = ev->ts_ms; slot->have_queued_ms = 1;
         }
         break;
     case GPTPS_EV_SNOOZED:
@@ -930,7 +1087,7 @@ static void observe_locked(gptps_stats *s, const gptps_event *ev, st_warns *w)
         if (slot && slot->state == ST_RUNNING) {
             GAUGE(in_flight, -1);
             if (slot->have_started_ms && ev->ts_ms >= slot->started_ms)
-                sample_run(s, t, ev->ts_ms - slot->started_ms);
+                st_sample(s, k, 1, ev->ts_ms - slot->started_ms, w);
             st_state(s, slot, ST_PENDING); GAUGE(pending, 1);
             slot->queued_ms = ev->ts_ms; slot->have_queued_ms = 1;
         }
@@ -1047,14 +1204,15 @@ static gptps_stats *st_new(const gptps_stats_config *cfg, uint32_t def_mtabs)
     if (!c.handles) c.handles = ST_DEF_HANDLES;
     if (!c.handles_max) c.handles_max = c.handles > ST_DEF_HMAX ? c.handles : ST_DEF_HMAX;
     if (!c.measure_tables) c.measure_tables = def_mtabs;
+    if (!c.hist_tables) c.hist_tables = def_mtabs ? ST_DEF_HTABS : 0u;
     if (c.max_tasks > ST_MAX_TASKS || c.handles > ST_MAX_HANDLES || c.handles_max < c.handles ||
-        c.handles_max > ST_MAX_HANDLES || c.measure_tables > ST_MAX_MTABS ||
-        (c.flags & ~(GPTPS_STATS_START_DISABLED | GPTPS_STATS_GROW_ON_EVENT))) {
+        c.handles_max > ST_MAX_HANDLES || c.measure_tables > ST_MAX_MTABS || c.hist_tables > ST_MAX_HTABS ||
+        (c.flags & ~(GPTPS_STATS_START_DISABLED | GPTPS_STATS_GROW_ON_EVENT | GPTPS_STATS_NO_HISTOGRAMS))) {
         char m[256];
         snprintf(m, sizeof m, "gptps_stats: config refused: max_tasks %u (1..%u), handles %u (1..%u), handles_max %u "
-                 "(handles..%u), measure_tables %u (1..%u), flags 0x%x", (unsigned)c.max_tasks, ST_MAX_TASKS,
-                 (unsigned)c.handles, ST_MAX_HANDLES, (unsigned)c.handles_max, ST_MAX_HANDLES,
-                 (unsigned)c.measure_tables, ST_MAX_MTABS, (unsigned)c.flags);
+                 "(handles..%u), measure_tables %u (1..%u), hist_tables %u (1..%u), flags 0x%x", (unsigned)c.max_tasks,
+                 ST_MAX_TASKS, (unsigned)c.handles, ST_MAX_HANDLES, (unsigned)c.handles_max, ST_MAX_HANDLES,
+                 (unsigned)c.measure_tables, ST_MAX_MTABS, (unsigned)c.hist_tables, ST_MAX_HTABS, (unsigned)c.flags);
         gptps_log(NULL, GPTPS_LOG_WARN, m);
         return NULL;
     }
@@ -1075,8 +1233,17 @@ static gptps_stats *st_new(const gptps_stats_config *cfg, uint32_t def_mtabs)
     s->mtotal.owned = 1;
     if (c.measure_tables)
         s->mpool = (stats_mrow *)calloc((size_t)c.measure_tables * GPTPS_STATS_MEASURE_ROWS, sizeof *s->mpool);
-    if (!s->rows || !s->tidx || !s->tab || !s->mtotal.rows || (c.measure_tables && !s->mpool)) {
-        free(s->rows); free(s->tidx); free(s->tab); free(s->mtotal.rows); free(s->mpool); free(s);
+    /* The histograms: the engine's pair and the pool, one allocation, unless refused.
+     * A stats object no engine feeds (gptps_stats_open, def_mtabs 0) takes no samples,
+     * so it keeps none. */
+    if (!(c.flags & GPTPS_STATS_NO_HISTOGRAMS) && def_mtabs) {
+        s->hpool_cap = c.hist_tables;
+        s->htotal = (uint64_t *)calloc(((size_t)c.hist_tables + 1u) * 2u * ST_HB, sizeof *s->htotal);
+        s->hpool = s->htotal ? s->htotal + 2u * ST_HB : NULL;
+    }
+    if (!s->rows || !s->tidx || !s->tab || !s->mtotal.rows || (c.measure_tables && !s->mpool) ||
+        (s->hpool_cap && !s->htotal)) {
+        free(s->rows); free(s->tidx); free(s->tab); free(s->mtotal.rows); free(s->mpool); free(s->htotal); free(s);
         return NULL;
     }
     for (i = 0; i < idx; ++i) s->tidx[i] = -1;
@@ -1122,6 +1289,7 @@ void gptps_stats_close(gptps_stats *s)
     for (i = 0; i <= s->max_tasks; ++i) if (s->rows[i].mt.owned) free(s->rows[i].mt.rows);
     free(s->mtotal.rows);
     free(s->mpool);
+    free(s->htotal);                             /* the pool is the same allocation */
     free(s->rows);
     free(s->tidx);
     free(s->tab);
@@ -1147,7 +1315,10 @@ gptps_status gptps_stats_set_enabled(gptps_stats *s, int on)
         s->rf_lo = s->rf_hi = 0;
         s->untracked_live = s->rc_lost = 0;      /* the peak stays: a sizing figure since install */
         s->total.pending = s->total.in_flight = 0;
-        for (i = 0; i <= s->max_tasks; ++i) s->rows[i].c.pending = s->rows[i].c.in_flight = 0;
+        for (i = 0; i <= s->max_tasks; ++i) {
+            s->rows[i].c.pending = s->rows[i].c.in_flight = 0;
+            s->rows[i].pq_head = s->rows[i].pq_tail = 0;     /* their entries went with the table */
+        }
         s->resumes++;
         s->resumed_ms = gptps_now_ms(NULL);
         if (!s->resumed_ms) s->resumed_ms = 1;   /* 0 means "since install" */
@@ -1185,6 +1356,7 @@ static size_t st_memory(const gptps_stats *s)
     n += (size_t)s->mpool_cap * GPTPS_STATS_MEASURE_ROWS * sizeof(stats_mrow);
     for (i = 0; i <= s->max_tasks; ++i)
         if (s->rows[i].mt.owned) n += (size_t)GPTPS_STATS_MEASURE_ROWS * sizeof(stats_mrow);
+    if (s->htotal) n += ((size_t)s->hpool_cap + 1u) * 2u * ST_HB * sizeof(uint64_t);
     return n;
 }
 
@@ -1218,6 +1390,9 @@ static void st_health_out(gptps_stats *s, gptps_stats_health_info *out)
     h.handles_peak = s->peak;
     h.handles_needed = st_needed(s);
     h.grows_on_event = s->grows_event;
+    h.hist_tables_cap = s->hpool_cap;
+    h.hist_tables_used = s->hpool_used;
+    h.hist_tables_refused = s->hist_refused;
     if (n > sizeof h) n = sizeof h;
     h.struct_size = n;
     memcpy(out, &h, n);
@@ -1244,7 +1419,7 @@ gptps_status gptps_stats_total(gptps_stats *s, gptps_stats_counters *out)
     if (!s || !out) return GPTPS_E_INVAL;
     w.n = 0;
     apx_mutex_lock(&s->mu);
-    st_cnt_out(out, &s->total);
+    st_cnt_out(s, NULL, out, ST_NOW_MS());
     want = st_grow_want(s, &w);
     apx_mutex_unlock(&s->mu);
     st_grow_after(s, want, &w);
@@ -1260,7 +1435,7 @@ gptps_status gptps_stats_task(gptps_stats *s, const char *task, gptps_stats_coun
     if (!s || !task || !out) return GPTPS_E_INVAL;
     w.n = 0;
     apx_mutex_lock(&s->mu);
-    if ((k = st_row_find(s, task)) != NULL) { st_cnt_out(out, &k->c); st = GPTPS_OK; }
+    if ((k = st_row_find(s, task)) != NULL) { st_cnt_out(s, k, out, ST_NOW_MS()); st = GPTPS_OK; }
     want = st_grow_want(s, &w);
     apx_mutex_unlock(&s->mu);
     st_grow_after(s, want, &w);
@@ -1298,7 +1473,7 @@ gptps_status gptps_stats_task_at(gptps_stats *s, size_t index,
     apx_mutex_lock(&s->mu);
     if ((k = st_row_at(s, index)) != NULL) {
         copy_out(name_buf, name_cap, k->name);
-        if (out) st_cnt_out(out, &k->c);
+        if (out) st_cnt_out(s, k, out, ST_NOW_MS());
         st = GPTPS_OK;
     }
     want = st_grow_want(s, &w);
@@ -1313,6 +1488,7 @@ gptps_status gptps_stats_snapshot(gptps_stats *s, gptps_stats_counters *total,
                                   size_t *needed)
 {
     size_t nrows, i, want, rn, cn;
+    uint64_t now = ST_NOW_MS();
     st_warns w;
     if (!s || (rows && cap && row_size < ST_ROW_MIN) || (!rows && cap) ||
         (health && health->struct_size < ST_HEALTH_MIN)) return GPTPS_E_INVAL;
@@ -1321,17 +1497,17 @@ gptps_status gptps_stats_snapshot(gptps_stats *s, gptps_stats_counters *total,
     w.n = 0;
     apx_mutex_lock(&s->mu);
     nrows = st_nrows(s);
-    if (total) st_cnt_out(total, &s->total);
+    if (total) st_cnt_out(s, NULL, total, now);
     if (health) st_health_out(s, health);
     for (i = 0; rows && i < cap && i < nrows; ++i) {
         gptps_stats_row r;
         stats_task *k = st_row_at(s, i);
-        memset(&r, 0, sizeof r);
+        memset(&r, 0, rn);                       /* only what the caller gets: a 1.12 row skips the histograms */
         r.struct_size = rn;
         r.flags = (i == s->ntasks) ? GPTPS_STATS_ROW_OTHER : 0u;
         memcpy(r.name, k->name, sizeof r.name);
-        memcpy(&r.c, &k->c, sizeof r.c);
         r.c.struct_size = cn;
+        st_cnt_out(s, k, &r.c, now);
         memcpy((char *)rows + i * row_size, &r, rn);
     }
     want = st_grow_want(s, &w);
@@ -1341,12 +1517,14 @@ gptps_status gptps_stats_snapshot(gptps_stats *s, gptps_stats_counters *total,
     return nrows > cap ? GPTPS_E_FULL : GPTPS_OK;
 }
 
-static void reset_row(gptps_stats_counters *c)
+static void reset_row(st_cnt *c, uint64_t *hist)
 {
     uint64_t pending = c->pending, in_flight = c->in_flight;
     memset(c, 0, sizeof *c);
-    c->struct_size = sizeof *c;
+    c->struct_size = sizeof(gptps_stats_counters);
     c->pending = pending; c->in_flight = in_flight;
+    /* the histograms go with the samples they count; the row keeps its table */
+    if (hist) memset(hist, 0, 2u * ST_HB * sizeof *hist);
 }
 
 void gptps_stats_reset(gptps_stats *s)
@@ -1354,9 +1532,9 @@ void gptps_stats_reset(gptps_stats *s)
     size_t i;
     if (!s) return;
     apx_mutex_lock(&s->mu);
-    reset_row(&s->total);
+    reset_row(&s->total, s->htotal);
     s->mtotal.n = 0;
-    for (i = 0; i <= s->max_tasks; ++i) { reset_row(&s->rows[i].c); s->rows[i].mt.n = 0; }
+    for (i = 0; i <= s->max_tasks; ++i) { reset_row(&s->rows[i].c, s->rows[i].hist); s->rows[i].mt.n = 0; }
     apx_mutex_unlock(&s->mu);
 }
 
@@ -1376,6 +1554,49 @@ void gptps_stats_merge(gptps_stats_counters *d, const gptps_stats_counters *a)
     if (a->run_ms_max > d->run_ms_max) d->run_ms_max = a->run_ms_max;
     if (n >= ST_CNT_FLOOR && a->struct_size >= ST_CNT_FLOOR)
         d->measures_dropped += a->measures_dropped;
+    /* (ABI 2.12) the oldest wait and the histograms, when both sides have them: the
+     * larger wait, and the counts added - the same layout everywhere, so shards fold
+     * exactly */
+    if (n >= sizeof *d && a->struct_size >= sizeof *a) {
+        size_t i;
+        if (a->oldest_pending_age_ms > d->oldest_pending_age_ms) d->oldest_pending_age_ms = a->oldest_pending_age_ms;
+        for (i = 0; i < ST_HB; ++i) { d->wait_hist[i] += a->wait_hist[i]; d->run_hist[i] += a->run_hist[i]; }
+    }
+}
+
+gptps_status gptps_stats_percentile(const gptps_stats_counters *c, unsigned which, double q, uint64_t *out_ms)
+{
+    const uint64_t *h;
+    uint64_t n = 0, r, v, mx;
+    double x;
+    size_t i, b;
+    if (!c || !out_ms || c->struct_size < sizeof *c || which > GPTPS_STATS_LAT_RUN ||
+        !(q >= 0.0 && q <= 1.0)) return GPTPS_E_INVAL;          /* written so a NaN q fails too */
+    h = which == GPTPS_STATS_LAT_RUN ? c->run_hist : c->wait_hist;
+    mx = which == GPTPS_STATS_LAT_RUN ? c->run_ms_max : c->wait_ms_max;
+    for (i = 0; i < ST_HB; ++i) n += h[i];
+    if (!n) return GPTPS_E_NOTFOUND;
+    /* the rank: ceil(q * n), at least 1 and at most n */
+    x = q * (double)n;
+    r = x >= (double)n ? n : (uint64_t)x;
+    if ((double)r < x && r < n) ++r;
+    if (r < 1) r = 1;
+    b = ahist_rank(h, ST_HB, r);
+    v = ahist_hi(b, ST_HSB, ST_HB);
+    /* never past the largest sample seen; and never below the bucket, in case max is
+     * stale (a struct a host filled by hand) */
+    if (v > mx) v = mx;
+    if (v < ahist_lo(b, ST_HSB)) v = ahist_lo(b, ST_HSB);
+    *out_ms = v;
+    return GPTPS_OK;
+}
+
+gptps_status gptps_stats_hist_bucket(size_t index, uint64_t *lo_ms, uint64_t *hi_ms)
+{
+    if (index >= ST_HB) return GPTPS_E_INVAL;
+    if (lo_ms) *lo_ms = ahist_lo(index, ST_HSB);
+    if (hi_ms) *hi_ms = ahist_hi(index, ST_HSB, ST_HB);
+    return GPTPS_OK;
 }
 
 /* The table for `task` (NULL: the engine's), or NULL if that task type is unknown.

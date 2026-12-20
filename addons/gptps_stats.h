@@ -71,6 +71,16 @@
  * the engine, into rows keyed by name AND method, because one name measured two ways
  * is two different numbers. A row keeps count, sum, min, max and the latest value;
  * no individual value is kept, so memory follows the vocabulary, not the job count.
+ *
+ * Latency distribution (with ABI 2.12): besides each row's count / sum / max, a row keeps
+ * a log-linear histogram of its queue waits and one of its run times (see "latency
+ * histograms" below), so gptps_stats_percentile reads p50 / p90 / p99 / max off any
+ * counters struct - a getter's, a snapshot row, shards folded with gptps_stats_merge -
+ * to within 25% (never under; exact below 8 ms). Fixed memory: 2 KiB a row, from a pool
+ * made at install (cfg.hist_tables), and O(1) per sample. Each row also reports
+ * oldest_pending_age_ms, how long its longest-waiting pending handle has waited - O(1)
+ * to keep up and to read, through a list of the row's pending handles in the order they
+ * started waiting. A starving type shows there long before it shows in a mean.
  */
 #ifndef GPTPS_STATS_H
 #define GPTPS_STATS_H
@@ -82,6 +92,19 @@ extern "C" {
 #endif
 
 typedef struct gptps_stats gptps_stats;
+
+/* ---- latency histograms (with ABI 2.12) --------------------------------------------
+ * Each row keeps two histograms - queue wait and run time, the same samples as
+ * wait_ms_* and run_ms_* - in GPTPS_STATS_HIST_BUCKETS fixed buckets of ms, log-linear:
+ * every value below 8 ms has a bucket of its own, and every power of two from 8 ms up is
+ * split in 2^GPTPS_STATS_HIST_SUB_BITS = 4 equal sub-buckets, up to 2^33 ms (about 99
+ * days); the last bucket is open-ended. Fixed memory, O(1) per sample, and they merge
+ * by adding counts. gptps_stats_percentile reads a quantile off them as the largest value
+ * of the bucket it falls in, clamped to the row's max: never below the true quantile of
+ * the samples, and less than 25% above it (exact below 8 ms). gptps_stats_hist_bucket
+ * gives a bucket's bounds, for an exporter. */
+#define GPTPS_STATS_HIST_SUB_BITS 2
+#define GPTPS_STATS_HIST_BUCKETS  128
 
 typedef struct {
     size_t   struct_size;          /* = sizeof(gptps_stats_counters) */
@@ -118,7 +141,44 @@ typedef struct {
      * GPTPS_STATS_NAME_MAX - 1, or a name came with a different unit or kind than its
      * row has. Counted, never dropped silently. Read it only if struct_size covers it. */
     uint64_t measures_dropped;
+    /* ---- with ABI 2.12: read only if struct_size covers them. A getter fills them
+     * only for a caller whose struct_size does; a 1.7-sized caller is left as it was. ---- */
+    uint64_t oldest_pending_age_ms;   /* gauge: how long the longest-waiting pending handle has
+                                       * waited (since its QUEUED, or the RETRIED / SNOOZED that
+                                       * queued it again), at the moment of the read; 0 when
+                                       * none is pending. The engine row's is the largest of the
+                                       * task rows'; gptps_stats_merge takes the larger. Waits are
+                                       * kept in the order the observer saw them start, so with
+                                       * events from several threads it is the oldest to within
+                                       * the delivery skew between them. */
+    uint64_t wait_hist[GPTPS_STATS_HIST_BUCKETS];   /* wait samples by bucket (see above) */
+    uint64_t run_hist[GPTPS_STATS_HIST_BUCKETS];    /* run samples by bucket. Both all 0 for a
+                                       * row that has no histogram table (cfg.hist_tables,
+                                       * GPTPS_STATS_NO_HISTOGRAMS): its samples still count
+                                       * in wait_ms_* / run_ms_*. */
 } gptps_stats_counters;
+
+/* Which histogram of a gptps_stats_counters. */
+#define GPTPS_STATS_LAT_WAIT 0u   /* queue wait: wait_hist */
+#define GPTPS_STATS_LAT_RUN  1u   /* run time:   run_hist */
+
+/* The q-quantile (0 <= q <= 1: 0.5 the median, 0.99 the p99, 1 the max) of a row's
+ * wait or run histogram, in ms, into *out_ms: the largest value of the bucket the
+ * ceil(q * n)-th smallest sample falls in, clamped to wait_ms_max / run_ms_max. So it
+ * is never below the true quantile and less than 25% above it, exact below 8 ms, and
+ * q = 1 gives the max. Works on anything holding the histograms - a getter's struct, a
+ * snapshot row, shards folded with gptps_stats_merge - and reads only c.
+ * GPTPS_E_INVAL: a NULL c or out_ms, a struct_size that does not cover the histograms,
+ * `which` not a GPTPS_STATS_LAT_*, q outside [0, 1]. GPTPS_E_NOTFOUND: no sample in
+ * that histogram. */
+gptps_status gptps_stats_percentile(const gptps_stats_counters *c, unsigned which, double q,
+                                    uint64_t *out_ms);
+
+/* Bucket `index`'s bounds in ms, both inclusive: it counts the samples v with
+ * lo_ms <= v <= hi_ms (the last bucket's hi_ms is UINT64_MAX). For an exporter: a
+ * Prometheus bucket le="x" is the sum of every bucket whose hi_ms <= x. Either output
+ * may be NULL. GPTPS_E_INVAL past GPTPS_STATS_HIST_BUCKETS - 1. */
+gptps_status gptps_stats_hist_bucket(size_t index, uint64_t *lo_ms, uint64_t *hi_ms);
 
 /* ---- measurements -------------------------------------------------------- */
 #define GPTPS_STATS_MEASURE_ROWS 32   /* rows per task type, and for the engine */
@@ -190,6 +250,9 @@ gptps_stats *gptps_stats_install(gptps *e);
                                           * for a pre-read burst, at the price of an event path that
                                           * may allocate. A 1.12 library refuses this flag (install
                                           * returns NULL with a WARN). */
+#define GPTPS_STATS_NO_HISTOGRAMS  0x4u  /* flags (with ABI 2.12): keep no latency histogram, not
+                                          * even the engine's - each row's wait_hist / run_hist
+                                          * stay 0. An older library refuses this flag. */
 typedef struct {
     size_t   struct_size;          /* = sizeof(gptps_stats_config) */
     uint32_t max_tasks;            /* task rows (0 => 256; 1..65536). Rows are found by an FNV-1a
@@ -201,9 +264,11 @@ typedef struct {
                                     * task_count - 1 and moves up while real rows are still being
                                     * added (find it by GPTPS_STATS_ROW_OTHER or by name, not by a
                                     * cached index); the distinct types folded there are counted
-                                    * (health.types_folded). About 312 bytes a row (64-bit). */
+                                    * (health.types_folded). About 336 bytes a row (64-bit), and
+                                    * 2 KiB more for a row that holds histograms
+                                    * (cfg.hist_tables). */
     uint32_t handles;              /* live handle-table entries at install (0 => 1024; 1..1<<24).
-                                    * A slot is 56 bytes, the table a power of two at most 3/4 full. A
+                                    * A slot is 64 bytes, the table a power of two at most 3/4 full. A
                                     * handle that finds every live entry taken is NOT tracked for the
                                     * rest of its life - its gauges and samples are skipped, never
                                     * another's evicted - and counted once (health.handles_untracked);
@@ -225,7 +290,16 @@ typedef struct {
                                     * health.measure_tables_refused (the engine's rows still fold
                                     * them). gptps_stats_measure_fold, a host call, allocates one
                                     * instead when they run out. */
-    uint32_t flags;                /* GPTPS_STATS_START_DISABLED, GPTPS_STATS_GROW_ON_EVENT */
+    uint32_t flags;                /* GPTPS_STATS_START_DISABLED, GPTPS_STATS_GROW_ON_EVENT,
+                                    * GPTPS_STATS_NO_HISTOGRAMS */
+    /* ---- with ABI 2.12 (read only if struct_size covers it) ---- */
+    uint32_t hist_tables;          /* task rows that may keep latency histograms (0 => 32;
+                                    * 1..65536), 2 KiB each (two of GPTPS_STATS_HIST_BUCKETS
+                                    * counts), allocated at install; the engine's own pair comes
+                                    * on top. A row takes one with its first wait or run sample;
+                                    * a row that finds none left keeps none - its histograms read
+                                    * 0, its samples still count in wait_ms_* / run_ms_*, and it
+                                    * is counted once in health.hist_tables_refused (WARNed). */
 } gptps_stats_config;
 
 /* Install with sizing (cfg NULL: every default). */
@@ -291,6 +365,10 @@ typedef struct {
     uint64_t handles_needed;       /* the gptps_stats_reserve(s, n) that would have tracked them all:
                                     * the next power of two >= handles_peak (at most 1<<24) */
     uint64_t grows_on_event;       /* of `grows`, those made by the observer (GPTPS_STATS_GROW_ON_EVENT) */
+    /* ---- with ABI 2.12 (read only if struct_size covers them) ---- */
+    uint64_t hist_tables_cap;      /* cfg.hist_tables (0 with GPTPS_STATS_NO_HISTOGRAMS) */
+    uint64_t hist_tables_used;     /* task rows holding histograms */
+    uint64_t hist_tables_refused;  /* task rows whose first sample found no table left */
 } gptps_stats_health_info;
 gptps_status gptps_stats_health(gptps_stats *s, gptps_stats_health_info *out);
 
@@ -305,6 +383,9 @@ typedef struct {
 
 /* The totals, the health and every task row (first-seen order, then '(other)' if it
  * counted anything), all under ONE lock acquisition, so the rows add up to the totals.
+ * With ABI 2.12 a full row carries its two histograms (2 KiB): the copy is O(rows) under
+ * the lock, as before, with a larger constant; a caller passing the 1.12 row_size gets
+ * no histograms and the old cost.
  * Any output may be NULL. rows is an array of `cap` elements of `row_size` bytes each -
  * pass sizeof(gptps_stats_row); a later, larger row is filled as far as row_size
  * covers. *needed (if not NULL) gets the number of rows there are. GPTPS_OK when they
@@ -345,13 +426,15 @@ gptps_status gptps_stats_task_at(gptps_stats *s, size_t index,
                                  char *name_buf, size_t name_cap,
                                  gptps_stats_counters *out);   /* any of the outputs may be NULL */
 
-/* Zero the totals and latencies (engine-wide and per task), and forget every
- * measurement row. The gauges are the live truth and are left alone, and so are the
+/* Zero the totals and latencies (engine-wide and per task) - the histograms too, each
+ * row keeping its table - and forget every measurement row. The gauges are the live truth and are left alone, and so are the
  * task rows themselves (names and indexes) and the health counters. */
 void gptps_stats_reset(gptps_stats *s);
 
 /* dst += src, for folding shards or task rows into one view. Totals and gauges add;
- * latency sums and sample counts add; maxima take the larger. */
+ * latency sums and sample counts add; maxima take the larger. (With ABI 2.12) when both
+ * structs' struct_size cover them, the histograms add bucket by bucket - exact, one
+ * layout everywhere - and oldest_pending_age_ms takes the larger. */
 void gptps_stats_merge(gptps_stats_counters *dst, const gptps_stats_counters *src);
 
 #ifdef __cplusplus

@@ -13,6 +13,7 @@
 #  define _POSIX_C_SOURCE 200809L
 #endif
 #include "gptps_tui.h"
+#include "addon_hist.h"   /* the log2 histogram layout, shared with gptps_stats */
 
 #include <stddef.h>   /* offsetof: the appended fields of option and dead-letter structs */
 #include <stdlib.h>
@@ -1202,12 +1203,11 @@ static tui_task *row_for_event(gptps_tui *t, const char *name, int *first_fold)
     return &t->tasks[r];
 }
 
-/* The histogram bucket of a latency of l ms (see TUI_HIST_B): at most 31 shifts. */
+/* The histogram bucket of a latency of l ms (see TUI_HIST_B): the shared log-linear
+ * layout of addons/addon_hist.h with no sub-buckets, which is exactly this log2 one. */
 static int hist_bucket(uint64_t l)
 {
-    int b = 0;
-    while (l && b < TUI_HIST_B - 1) { ++b; l >>= 1; }
-    return b;
+    return (int)ahist_index(l, 0, TUI_HIST_B);
 }
 
 /* A queue->finish latency sample, into the task's row (and its histogram at FULL). */
@@ -2044,14 +2044,14 @@ static const char *fmt_count(char *b, size_t cap, uint64_t v)
  * with no sample. */
 static const char *hist_pct(const uint64_t *hb, unsigned p, char *out, size_t cap)
 {
-    uint64_t n = 0, r, c = 0;
+    uint64_t n = 0, r;
     int b;
     char v[16];
     for (b = 0; b < TUI_HIST_B; ++b) n += hb[b];
     if (!n) { snprintf(out, cap, "--"); return out; }
     r = n / 100 * p + (n % 100 * p + 99) / 100;     /* ceil(n * p / 100), without overflow */
     if (r < 1) r = 1;
-    for (b = 0; b < TUI_HIST_B - 1; ++b) { c += hb[b]; if (c >= r) break; }
+    b = (int)ahist_rank(hb, TUI_HIST_B, r);
     /* %.8s: fmt_count writes at most 5 characters ("99999", "1.1G"); the bound lets the
      * compiler see the result fits a 16-byte cell (gcc -O3 -Wformat-truncation) */
     if (b == 0) snprintf(out, cap, "0");

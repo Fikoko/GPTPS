@@ -1181,6 +1181,16 @@ add_test(NAME stats_unit COMMAND test_stats_unit)
 set_tests_properties(stats_unit PROPERTIES TIMEOUT 60)
 endif()
 
+# gptps_stats' latency histograms, percentiles and oldest wait (ABI 2.12): the add-on
+# compiled in, its clock set by hand, so every figure is deterministic. MANUAL engine only.
+if(TARGET gptps_stats)
+add_executable(test_stats_hist tests/test_stats_hist.c)
+target_include_directories(test_stats_hist PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_stats_hist PRIVATE gptps)
+add_test(NAME stats_hist COMMAND test_stats_hist)
+set_tests_properties(stats_hist PROPERTIES TIMEOUT 60)
+endif()
+
 # gptps_statslog (1.15): statistics history on disk - the add-on compiled in, with its
 # clocks, local time, allocator and fwrite driven by the test; files under the build dir.
 if(TARGET gptps_statslog)
@@ -1834,6 +1844,17 @@ target_include_directories(example_stats_log
 target_link_libraries(example_stats_log PRIVATE gptps_statslog)
 add_test(NAME example_stats_log COMMAND example_stats_log ${CMAKE_CURRENT_BINARY_DIR}/example_stats_log.d)
 set_tests_properties(example_stats_log PROPERTIES TIMEOUT 20)
+endif()
+
+# a gptps_stats snapshot as Prometheus text (ABI 2.12 histograms): host code, no sockets;
+# it prints one exposition and checks it.
+if(TARGET gptps_stats)
+add_executable(example_stats_prometheus examples/stats_prometheus.c)
+target_include_directories(example_stats_prometheus
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_stats_prometheus PRIVATE gptps_stats)
+add_test(NAME example_stats_prometheus COMMAND example_stats_prometheus)
+set_tests_properties(example_stats_prometheus PROPERTIES TIMEOUT 20)
 endif()
 
 if(UNIX)

@@ -569,6 +569,11 @@ static void test_line(void)
     CHECK(strstr(ln, "\"tasks_total\":2,\"tasks_missing\":0,\"tasks\":[{\"name\":\"alpha\",\"other\":false,\"queued\":3,") != NULL);
     CHECK(strstr(ln, "{\"name\":\"q\\\"uo\\\\te\",\"other\":false,\"queued\":2,\"started\":2,\"finished\":0,\"failed\":2") != NULL);
     CHECK(jnum(ln, "\"alpha\",\"other\":false,\"queued\":") == ta.queued);
+    {   /* (ABI 2.12) the percentiles are gptps_stats_percentile's, and the oldest wait is there */
+        uint64_t p99 = 0;
+        CHECK(gptps_stats_percentile(&tot, GPTPS_STATS_LAT_RUN, 0.99, &p99) == GPTPS_OK);
+        CHECK(jnum(ln, "\"run_p99_ms\":") == p99 && jnum(ln, "\"oldest_pending_age_ms\":") == 0);
+        CHECK(jnum(ln, "\"hist_tables_refused\":") == 0); }
     CHECK(strstr(ln, ",\"log\":{\"lines_lost\":0,\"write_failures\":0,\"open_failures\":0,\"rotate_failures\":0,"
                      "\"delete_failures\":0,\"scan_failures\":0,\"rows_missing\":0,\"nomem\":0}}\n") != NULL);
     {   /* every key of the format, in order */
@@ -576,10 +581,11 @@ static void test_line(void)
             "\"queued\"", "\"started\"", "\"finished\"", "\"failed\"", "\"retried\"", "\"dead_lettered\"", "\"dropped\"",
             "\"cancelled\"", "\"terminal\"", "\"pending\"", "\"in_flight\"", "\"wait_samples\"", "\"wait_ms_sum\"",
             "\"wait_ms_max\"", "\"run_samples\"", "\"run_ms_sum\"", "\"run_ms_max\"", "\"measures_dropped\"",
-            "\"stats\"", "\"enabled\"", "\"resumes\"", "\"gauges_since_ms\"", "\"handles_untracked\"",
+            "\"oldest_pending_age_ms\"", "\"wait_p50_ms\"", "\"wait_p90_ms\"", "\"wait_p99_ms\"",
+            "\"run_p50_ms\"", "\"run_p90_ms\"", "\"run_p99_ms\"", "\"stats\"", "\"enabled\"", "\"resumes\"", "\"gauges_since_ms\"", "\"handles_untracked\"",
             "\"orphans_dropped\"", "\"late_absorbed\"", "\"tasks\"", "\"tasks_cap\"", "\"types_folded\"",
             "\"types_folded_more\"", "\"measure_tables_refused\"", "\"nomem\"", "\"handles_peak\"",
-            "\"handles_needed\"", "\"tasks_total\"", "\"tasks_missing\"", "\"tasks\":[", "\"log\"", "\"lines_lost\"",
+            "\"handles_needed\"", "\"hist_tables_refused\"", "\"tasks_total\"", "\"tasks_missing\"", "\"tasks\":[", "\"log\"", "\"lines_lost\"",
             "\"write_failures\"", "\"open_failures\"", "\"rotate_failures\"", "\"delete_failures\"",
             "\"scan_failures\"", "\"rows_missing\"", "\"nomem\"", NULL };
         const char *p = ln;

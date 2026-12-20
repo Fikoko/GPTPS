@@ -809,6 +809,33 @@ gptps_stats_task(st, "resize", &c);                 // one task type
   off by an out-of-order event is taken from the late one instead, as a lower bound.
   `tests/test_stats_order.c` runs 17 handle lifecycles - retries, cancels, REQUEUE
   cycles, snoozes - through every order their events can arrive in.
+- **Percentiles and the oldest wait** (ABI 2.12): each row also keeps a histogram of its
+  queue waits and one of its run times (`wait_hist`, `run_hist` in
+  `gptps_stats_counters`), and `gptps_stats_percentile(&c, GPTPS_STATS_LAT_RUN, 0.99,
+  &ms)` reads a quantile off any counters struct — a getter's, a snapshot row, shards
+  folded with `gptps_stats_merge`. The layout is log-linear (HDR-style): every value
+  below 8 ms has its own bucket, every power of two above is split in 4, 128 buckets up
+  to 2^33 ms. A quantile is the top of its bucket clamped to the row's max, so it is
+  **never under the true figure and less than 25% over it** (exact below 8 ms; q = 1 is
+  the max). Fixed memory — 2 KiB a row, from a pool made at install
+  (`gptps_stats_config.hist_tables`, 32 by default; a row past it keeps its sums and
+  max, counted in `health.hist_tables_refused` and WARNed; `GPTPS_STATS_NO_HISTOGRAMS`
+  keeps none) — and O(1) per sample: one bucket index, two increments. Why this shape:
+  latency spans orders of magnitude and what matters is the relative error, which is
+  exactly what a fixed-size log-linear histogram bounds; exact quantiles would need
+  every sample. Two histograms of one layout merge by adding counts, so a pool's shards
+  fold exactly — a mean or a per-shard p99 could not. `oldest_pending_age_ms` is how
+  long the row's longest-waiting pending handle has waited (QUEUED, or the RETRIED /
+  SNOOZED that queued it again): each row keeps its pending handles in a list threaded
+  through the handle table in the order they started waiting, so keeping it and reading
+  it are O(1) (the engine row's is the largest of the rows', O(rows) on a read). A type
+  that is starving shows there before it shows in any mean.
+  `gptps_stats_hist_bucket(i, &lo, &hi)` gives the bounds an exporter needs:
+  [`examples/stats_prometheus.c`](../examples/stats_prometheus.c) turns a snapshot into
+  Prometheus text (cumulative `_bucket{le=...}` at each power of two, `_sum`,
+  `_count`, and the quantiles), host code with no sockets. `gptps_tui`'s percentile
+  columns use the same bucket layout code (`addons/addon_hist.h`, inlined into each
+  shipped add-on) with no sub-buckets, its plain log2 histogram.
 - **Snoozes and preemptions** (ABI 2.12): a `GPTPS_EV_SNOOZED` ends a run, not the
   handle. It takes a run-time sample, moves the handle from in flight back to pending,
   and starts its next queue wait; it is no failure and counts in no total. An attempt
@@ -821,7 +848,7 @@ gptps_stats_task(st, "resize", &c);                 // one task type
   The event path allocates nothing (1.12): the task rows, the handle table and the
   measurement tables are made at install, sized by `gptps_stats_install_ex(e, &cfg)`
   (`gptps_stats_config`: `max_tasks` 256, `handles` 1024, `handles_max` 1<<20,
-  `measure_tables` 8 by default — about 0.25 MiB; out-of-range values are refused, never
+  `measure_tables` 8, `hist_tables` 32 by default — about 0.35 MiB; out-of-range values are refused, never
   clamped). What does not fit is counted and WARNed, at most once a minute per condition,
   never grown into and never evicted: a task type past `max_tasks` counts in one
   `(other)` row (always enumerated last, so its index moves up while real rows are
@@ -917,7 +944,11 @@ gptps_stats_close(st);
   lost line), `totals`, the stats object's own health (`stats`: untracked handles, folded
   types, ...), `tasks` — one row per task type by name, all from one snapshot, so they
   add up — `tasks_missing` (0 unless memory ran out; never cut silently) and the add-on's
-  own failure counts (`log`). Every key is listed in the header.
+  own failure counts (`log`). Every key is listed in the header. With ABI 2.12 each
+  counters object also carries `oldest_pending_age_ms` and the latency percentiles
+  `wait_p50_ms` / `_p90_ms` / `_p99_ms` and `run_p50_ms` / ... (present when that
+  histogram has a sample), and `stats` carries `hist_tables_refused` — keys appended,
+  so the format stays `v: 1`.
 - **Durations** (`rotate`, `keep`): strictly `N` + `s` / `m` (minutes) / `h` / `d` / `w`, or
   `month` / `Nmonth`; no 0, no sign, no fraction, no space, at most 100 years. Anything else
   is refused with a message naming the value — at open and through the settings — never
