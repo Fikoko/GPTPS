@@ -50,7 +50,7 @@ keyed|gptps_keyed.c|gptps_keyed.h|per-key concurrency limits and per-key ordered
 orch|gptps_orch.c|gptps_orch.h|run-after / fan-in orchestration
 pool|gptps_pool.c|gptps_pool.h|N-shard engine router (scale-up)
 ratelimit|gptps_ratelimit.c|gptps_ratelimit.h|token-bucket rate limits per task, tag, key or engine
-retry|gptps_retry.c|gptps_retry.h|retry rules by exit code: never, or after a wait
+retry|gptps_retry.c|gptps_retry.h|retry rules by exit code, status or attempt: never, or after a wait (backoff, jitter)
 sched|gptps_sched.c|gptps_sched.h|EDF, aging and fair-share orderings; shed late work
 stats|gptps_stats.c|gptps_stats.h|counters, gauges and latency on the observer seam
 statslog|gptps_statslog.c|gptps_statslog.h|statistics history on disk: stats snapshots as JSON lines (needs stats)
