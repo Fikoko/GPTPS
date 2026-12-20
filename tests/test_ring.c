@@ -160,6 +160,17 @@ int main(void)
     CHECK(r->slots_off >= r->cons_off + sizeof(ring_cons) + GPTPS_RING_CACHELINE);
     base_cfg(&c, 0, 0);
     CHECK(gptps_ring_init(g_mem.b, sizeof g_mem.b, &c, &r) == GPTPS_OK && r->cap == 64 && r->lanes == 1);
+    /* a size that does not fit a size_t is refused, not wrapped */
+    base_cfg(&c, 0xFFFFFFFFu, RING_MAX_CAP);
+    CHECK(gptps_ring_bytes(&c) == 0);
+    {
+        gptps_ring_stats bad;
+        memset(&bad, 0, sizeof bad); bad.struct_size = sizeof bad;
+        CHECK(gptps_ring_get_stats(NULL, &bad) == GPTPS_E_INVAL);
+        CHECK(gptps_ring_get_stats(r, NULL) == GPTPS_E_INVAL);
+        bad.struct_size = sizeof bad - 1;
+        CHECK(gptps_ring_get_stats(r, &bad) == GPTPS_E_INVAL);
+    }
 
     /* 2) push / drain: task, payload, tag, priority, FIFO */
     e = open_engine(0); CHECK(e != NULL); if (!e) return 1;
@@ -240,7 +251,9 @@ int main(void)
     g_nlog = 0; run_all(e); CHECK(g_nlog == 1 && g_log[0] == 3);
     gptps_shutdown(e);
 
-    /* 6) lanes: rotating start, `max` */
+    /* 6) lanes: rotating start, `max`. The memory past the ring is garbage, so a
+     * walk that strays one lane too far finds a "lane" that is not empty. */
+    for (i = 0; i < sizeof g_mem.b; ++i) g_mem.b[i] = (unsigned char)(i * 7u + 1u);
     base_cfg(&c, 3, 4);
     CHECK(gptps_ring_init(g_mem.b, sizeof g_mem.b, &c, &r) == GPTPS_OK);
     for (i = 0; i < 3; ++i) {
@@ -308,6 +321,8 @@ int main(void)
     }
     base_cfg(&c, 1, 0); c.task_count = 0;
     CHECK(gptps_ring_create(&c, &r) == GPTPS_E_INVAL && r == NULL);
+    base_cfg(&c, 1, 4);
+    CHECK(gptps_ring_create(&c, NULL) == GPTPS_E_INVAL);
     gptps_ring_destroy(NULL);
 #endif
 
