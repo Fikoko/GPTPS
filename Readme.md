@@ -1105,6 +1105,9 @@ gptps/
 │   ├── gptps_sched.c    EDF / aging / weighted fair share orderings + shed-late;  gptps_adapt.c  mem_bytes from measured peaks
 │   ├── gptps_retry.c    retry rules by exit code / status / attempt: never, or after a (growing, jittered) wait
 │   ├── gptps_keyed.c    per-key concurrency limits and per-key ordered strands
+│   ├── gptps_ratelimit.c  token-bucket rate limits at admission, per task / tag / key / engine
+│   ├── gptps_ledger.c   bounded handle -> state table: lookup, predicate search, bulk cancel
+│   ├── gptps_watchdog.c heartbeats: cancel or requeue runs that stopped beating
 │   ├── gptps_await.c    blocking wait(handle);  gptps_orch.c  run-after / fan-in dependencies
 │   ├── gptps_dedup.c    one item per key: coalescing submit (string or tag key) + a recent window
 │   ├── gptps_durable_queue.c  crash-durable journal;  gptps_gpu_quota.c  named-resource quota
@@ -1165,9 +1168,9 @@ amalgamation.
 Each add-on is its own installable library (`gptps::pool`, …) with a header, a `.pc` file
 and an amalgamation pair, so you can take a subset without cloning.
 
-At a glance: **65** public functions · **ABI 2.12** (append-only; 2.0 was the first
-and, by design, the last breaking change) · **15** add-on modules + 1 example binary
-plug-in · **129** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
+At a glance: **76** public functions · **ABI 2.12** (append-only; 2.0 was the first
+and, by design, the last breaking change) · **22** add-on modules + 1 example binary
+plug-in · **175** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
 matrix), every one required to pass - and a release tag publishes nothing until all of
 them have passed at that tag (`release.yml` runs `ci.yml` as its gate).
 

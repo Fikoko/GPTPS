@@ -9,31 +9,6 @@ the release version and is documented in `include/gptps.h`.
 
 ### Added
 
-- **`gptps_keyed`, a new add-on: per-key concurrency limits and per-key ordered
-  strands.** Keyed by the item's tag (ABI 2.12), its task type, both, or a key function
-  that may also set the item's limit; an item whose key has `keyed.limit` attempts in
-  flight waits (constraint DEFER, re-asked every `keyed.recheck_ms`). The count is held
-  per handle and given back when the attempt ends, so retries, snoozes, preempts,
-  cancels and another constraint's DEFER neither leak nor double-count it.
-  `gptps_keyed_submit` runs one key's items one at a time, strictly in submit order, each
-  only after the one before reached its terminal event. Tables are sized at install and
-  never grow; a full one makes work wait, never run over its limit. Settings
-  `keyed.limit`, `keyed.key`, `keyed.recheck_ms` (docs/CONFIG.md). Tested by `test_keyed`.
-- **Recurring work: the `gptps_timer` add-on.** Interval schedules (release k at
-  `t0 + k*P` on the engine's monotonic clock, so they never drift) and 5-field cron
-  schedules (a documented subset; UTC plus a fixed offset - daylight-saving local time is
-  deliberately not offered) that submit a named task with a payload. Each occurrence is
-  submitted up to `lead_ms` ahead with `GPTPS_SUBMIT_NOT_BEFORE`, so the engine admits it
-  at its release and it never starts early, and is tagged (`GPTPS_SUBMIT_TAG`) with its
-  schedule and occurrence number. Missed releases never cause a catch-up storm
-  (`MISFIRE_COALESCE` runs one, `MISFIRE_SKIP` none); an overlap policy (`ALLOW`, `SKIP`,
-  `QUEUE_ONE`) decides what a release does while the previous occurrence is still
-  outstanding. Driven by one thread of its own (`gptps_timer_start`) or by the host
-  (`gptps_timer_tick` before `gptps_step`, with `gptps_timer_next_ms` for tickless loops).
-  Schedules are added and removed at runtime; memory is fixed at create
-  (`max_schedules`, `max_payload`), and schedules sit in a heap, so an idle tick is O(1)
-  and a due one O(log S). The cron parser is bounded and fuzzed (`tests/fuzz/fuzz_cron.c`).
-  Tests: `timer`, `timer_perf`, `timer_threaded`, `fuzz_corpus_cron`.
 - **A start time on a submit: `GPTPS_SUBMIT_NOT_BEFORE` (ABI 2.12).** Set the flag and
   `not_before_in_ms` on the new `gptps_submit_ext` and pass `&x.base` to
   `gptps_submit_ex`. The item is `QUEUED` and cancellable at once but waits in the
@@ -224,6 +199,38 @@ the release version and is documented in `include/gptps.h`.
   handle it did not hold used to take a table entry as a live event - and the TUI does
   the same; `gptps_durable_queue` skips SAMPLE and PROGRESS without its lock.
   `tests/test_stats_unit.c` holds stats to it.
+- **`gptps_task_lookup(e, name, &flags)` (ABI 2.12).** `gptps_task_exists` and
+  `gptps_task_flags` in one call: `GPTPS_OK` exactly when the type takes submits
+  (registered, enabled, not draining), with its `GPTPS_TASK_*` flags; otherwise
+  `GPTPS_E_NOTFOUND`, as `gptps_submit` would answer. One registry lookup under one
+  engine lock, where checking both took the lock twice. Appended to the host table as
+  `task_lookup`, with a poison stub in `tools/gptps_conformance`.
+
+- **`gptps_keyed`, a new add-on: per-key concurrency limits and per-key ordered
+  strands.** Keyed by the item's tag (ABI 2.12), its task type, both, or a key function
+  that may also set the item's limit; an item whose key has `keyed.limit` attempts in
+  flight waits (constraint DEFER, re-asked every `keyed.recheck_ms`). The count is held
+  per handle and given back when the attempt ends, so retries, snoozes, preempts,
+  cancels and another constraint's DEFER neither leak nor double-count it.
+  `gptps_keyed_submit` runs one key's items one at a time, strictly in submit order, each
+  only after the one before reached its terminal event. Tables are sized at install and
+  never grow; a full one makes work wait, never run over its limit. Settings
+  `keyed.limit`, `keyed.key`, `keyed.recheck_ms` (docs/CONFIG.md). Tested by `test_keyed`.
+- **Recurring work: the `gptps_timer` add-on.** Interval schedules (release k at
+  `t0 + k*P` on the engine's monotonic clock, so they never drift) and 5-field cron
+  schedules (a documented subset; UTC plus a fixed offset - daylight-saving local time is
+  deliberately not offered) that submit a named task with a payload. Each occurrence is
+  submitted up to `lead_ms` ahead with `GPTPS_SUBMIT_NOT_BEFORE`, so the engine admits it
+  at its release and it never starts early, and is tagged (`GPTPS_SUBMIT_TAG`) with its
+  schedule and occurrence number. Missed releases never cause a catch-up storm
+  (`MISFIRE_COALESCE` runs one, `MISFIRE_SKIP` none); an overlap policy (`ALLOW`, `SKIP`,
+  `QUEUE_ONE`) decides what a release does while the previous occurrence is still
+  outstanding. Driven by one thread of its own (`gptps_timer_start`) or by the host
+  (`gptps_timer_tick` before `gptps_step`, with `gptps_timer_next_ms` for tickless loops).
+  Schedules are added and removed at runtime; memory is fixed at create
+  (`max_schedules`, `max_payload`), and schedules sit in a heap, so an idle tick is O(1)
+  and a due one O(log S). The cron parser is bounded and fuzzed (`tests/fuzz/fuzz_cron.c`).
+  Tests: `timer`, `timer_perf`, `timer_threaded`, `fuzz_corpus_cron`.
 - **New add-on `gptps_ratelimit`: token-bucket rate limits at admission.** "At most N
   starts per period, bursts of up to B", per task type (the default), per item tag
   (`GPTPS_SUBMIT_TAG`), for the whole engine, or per a key a host function computes. An
@@ -257,7 +264,6 @@ the release version and is documented in `include/gptps.h`.
   over status over any; then the highest `from_attempt`. `gptps_retry_on_exit` and
   `gptps_retry_on_start_error` are unchanged (they are rules of this form).
   `tests/test_retry_backoff.c`.
-
 - **New add-on `gptps_dedup`: one item per key.** `gptps_dedup_submit(dd, key, ...)`
   submits only if no item with that key is in flight; otherwise it submits nothing and
   returns the existing item's handle (`GPTPS_DEDUP_INFLIGHT`) - where a constraint
@@ -272,7 +278,6 @@ the release version and is documented in `include/gptps.h`.
   evicts the oldest recent key, and refuses with `GPTPS_E_FULL` only when every entry
   is in flight. A `submit` hook and `gptps_dedup_adopt` let it sit in front of
   `gptps_durable_queue` and re-key recovered items. `tests/test_dedup.c`.
-
 - **`gptps_orch` graphs: gate ids, trigger rules, data passing.** A held gate had no
   handle until released, so A -> B -> C could not be declared up front.
   `gptps_orch_gate(o, &spec, &id)` gives a gate an id at once (`GPTPS_ORCH_ID_BIT`
@@ -353,12 +358,6 @@ the release version and is documented in `include/gptps.h`.
   `gptps_ring_create`) - the freestanding demo builds it in with no heap. Tested by
   `test_ring`, `test_ring_stress` (two producers and a consumer, under TSan in CI) and
   `examples/ring_isr.c`.
-- **`gptps_task_lookup(e, name, &flags)` (ABI 2.12).** `gptps_task_exists` and
-  `gptps_task_flags` in one call: `GPTPS_OK` exactly when the type takes submits
-  (registered, enabled, not draining), with its `GPTPS_TASK_*` flags; otherwise
-  `GPTPS_E_NOTFOUND`, as `gptps_submit` would answer. One registry lookup under one
-  engine lock, where checking both took the lock twice. Appended to the host table as
-  `task_lookup`, with a poison stub in `tools/gptps_conformance`.
 - **`gptps_xport` can respawn a crashed worker (opt-in).** `gptps_xport_config` gains
   `respawn_max`, `respawn_backoff_ms` and `respawn_backoff_max_ms` (appended; a struct
   ending at `child_init_ex` still opens, with respawn off). With `respawn_max` > 0 a slot

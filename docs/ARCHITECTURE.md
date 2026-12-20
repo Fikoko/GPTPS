@@ -496,7 +496,7 @@ the `GPTPS_ADDON_INIT(...)` macro. The loader validates `magic` /
 `abi_version_major` / `struct_size` **before** using the add-on.
 
 Not every add-on must be a shared object — a module that only uses the public API
-and the observer/constraint seams can simply be compiled into the host. **Seventeen** ship
+and the observer/constraint seams can simply be compiled into the host. **Twenty-two** ship
 in `addons/`: `durable_queue.c` (observer seam → crash-durable journal),
 `gptps_sched.c` (scheduler + observer + constraint seams → EDF, aging, weighted fair
 share, shed-late), `gptps_adapt.c` (observer seam + settings → `mem_bytes` from measured
@@ -514,13 +514,16 @@ status or attempt: never, or after a wait that may grow exponentially with jitte
 concurrency limits and per-key ordered strands),
 `gptps_ledger.c` (observer seam → a bounded handle → state table: lookup, predicate
 search, bulk cancel), `gptps_watchdog.c` (observer seam + its own thread → runs that
-stop beating are cancelled or requeued), `gptps_remote.c` (the cross-host wire codec `gptps_xport` is specified
+stop beating are cancelled or requeued), `gptps_ratelimit.c` (observer + constraint
+seams + settings → token-bucket rate limits per task, tag, key or engine),
+`gptps_timer.c` (observer seam + its own thread or host ticks + `GPTPS_SUBMIT_NOT_BEFORE` →
+interval and cron schedules), `gptps_ring.c` (no seam: lock-free single-producer lanes
+of fixed-size submit records that an interrupt handler or a real-time thread fills
+wait-free, drained into `gptps_submit_ex` by the host's one consumer; public calls and
+the HAL's acquire/release pair only), `gptps_remote.c` (the cross-host wire codec `gptps_xport` is specified
 against), and the three composition libraries `gptps_pool.c` (N engines in one
 process, scale-up), `gptps_balance.c` (one queue in front of a pool, routed late to
 the least-loaded shard) and `gptps_xport.c` (N worker processes, scale-out).
-`gptps_ring.c` (no seam: lock-free single-producer lanes of fixed-size submit records that
-an interrupt handler or a real-time thread fills wait-free, drained into `gptps_submit_ex`
-by the host's one consumer) uses only public calls and the HAL's acquire/release pair.
 `gpu_quota_plugin.c` builds separately as the example *binary* plug-in rather than a
 linkable module. See [`addons/README.md`](../addons/README.md).
 
