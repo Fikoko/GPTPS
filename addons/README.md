@@ -46,6 +46,7 @@ calling everything an add-on.
 | `wasm_exec` | module | task | all | `gptps::wasm_exec` | `gptps-wasm_exec` |
 | `xport` | *composition* | observer (on each worker's own engine) — owns an engine per worker | **POSIX** | `gptps::xport` | `gptps-xport` |
 | `ledger` | module | observer (asks `gptps_item_state` about late events) | all | `gptps::ledger` | `gptps-ledger` |
+| `watchdog` | module | observer + its own thread (optional) | all | `gptps::watchdog` | `gptps-watchdog` |
 
 ## Getting one
 
@@ -1146,6 +1147,42 @@ gptps_submit(engine, "resize", jpeg, jpeg_len, &h);   /* runs the module, sandbo
 gptps_shutdown(engine);
 gptps_wasm_close(w);
 ```
+
+## watchdog — stop runs that stopped beating
+
+`gptps_watchdog.c` / `gptps_watchdog.h`. A timeout bounds how long a run may take; it
+cannot tell a slow run from a stuck one. A heartbeat can: bodies say they are alive -
+any ABI 2.12 `gptps_progress` report is a beat, and so is `gptps_watchdog_beat(wd,
+ctx)` - and a run silent for its task's **stale interval** is cancelled (or, by
+config or a per-run `on_stale` callback, requeued with `GPTPS_CANCEL_REQUEUE`, or
+spared for another interval). A run that keeps beating may run as long as it needs.
+
+- **Per task type:** `default_stale_ms` for every type, `gptps_watchdog_set_task(wd,
+  name, ms)` to override one (0 = never watch it).
+- **Driven by a thread or by you:** `period_ms > 0` starts the add-on's own ticking
+  thread; 0 leaves it to `gptps_watchdog_tick`, whose `out_next_ms` says when the next
+  run could go stale (for a tickless or MANUAL host).
+- **Pending attempts** (`gptps_complete_later`) stay watched after the body returns;
+  whatever completes them beats with `gptps_watchdog_beat_handle`, or the watchdog ends
+  them. Process jobs cannot beat from the child: for them the interval bounds the run.
+- **Cancel is cooperative in-process,** as every cancel is: a body must poll
+  `gptps_is_cancelled`. A run is acted on once, not at every tick.
+- **Bounded:** `capacity` runs watched at once, allocated at install; one past it is
+  counted `unwatched`, never refused. A tick is O(runs watched), a beat O(1).
+- **Ordering:** `gptps_watchdog_stop()` before `gptps_shutdown()` (it joins the thread,
+  which calls the engine), `gptps_watchdog_close()` after.
+
+```c
+gptps_watchdog_config c = {0};
+c.default_stale_ms = 30000; c.period_ms = 1000;
+gptps_watchdog_install(engine, &c, &wd);             /* BEFORE submitting */
+gptps_watchdog_set_task(wd, "stream", 0);           /* never watched */
+/* in a body: gptps_progress(ctx, done, total);  or  gptps_watchdog_beat(wd, ctx); */
+gptps_watchdog_stop(wd); gptps_shutdown(engine); gptps_watchdog_close(wd);
+```
+
+No core change. Tested by `test_watchdog` (MANUAL host ticks on pending attempts,
+spare / requeue, capacity, and the THREADED ticking thread).
 
 ## xport — scale OUT by composition (POSIX)
 

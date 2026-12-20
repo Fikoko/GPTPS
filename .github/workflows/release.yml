@@ -242,3 +242,5 @@ jobs:
             dist/gptps_xport.h
             dist/gptps_ledger.c
             dist/gptps_ledger.h
+            dist/gptps_watchdog.c
+            dist/gptps_watchdog.h

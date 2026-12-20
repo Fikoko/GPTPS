@@ -1077,6 +1077,13 @@ target_link_libraries(test_ledger PRIVATE gptps_ledger)
 add_test(NAME ledger COMMAND test_ledger)
 set_tests_properties(ledger PROPERTIES TIMEOUT 60)
 endif()
+if(TARGET gptps_watchdog)
+add_executable(test_watchdog tests/test_watchdog.c) # heartbeat watchdog: stale runs cancelled / requeued
+target_include_directories(test_watchdog PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_watchdog PRIVATE gptps_watchdog)
+add_test(NAME watchdog COMMAND test_watchdog)
+set_tests_properties(watchdog PROPERTIES TIMEOUT 60)
+endif()
 
 if(TARGET gptps_wasm_exec)
 add_executable(test_wasm tests/test_wasm.c)            # module-as-task; OOP case POSIX-only

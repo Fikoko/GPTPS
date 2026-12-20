@@ -55,7 +55,8 @@ statslog|gptps_statslog.c|gptps_statslog.h|statistics history on disk: stats sna
 tui|gptps_tui.c|gptps_tui.h|real-time terminal dashboard
 wasm_exec|gptps_wasm_exec.c|gptps_wasm_exec.h|module-as-task, pluggable runtime
 xport|gptps_xport.c|gptps_xport.h|worker processes, each with its own engine (scale-out; POSIX)
-ledger|gptps_ledger.c|gptps_ledger.h|bounded handle -> state table: lookup, predicate search, bulk cancel"
+ledger|gptps_ledger.c|gptps_ledger.h|bounded handle -> state table: lookup, predicate search, bulk cancel
+watchdog|gptps_watchdog.c|gptps_watchdog.h|cancel or requeue runs that stopped beating (heartbeats)"
 
 OUT=""
 WANT="none"

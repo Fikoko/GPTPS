@@ -226,6 +226,10 @@ for cooperative timeout), `gptps_result_set()` / `gptps_result_set_nocopy()`, an
 an attempt so it is safe from an inner loop (a call inside the window returns
 `GPTPS_E_BUSY`). In-process bodies only: an `EXEC_OOP` child's ctx returns
 `GPTPS_E_INVAL`, as its one channel back is its result.
+The [`gptps_watchdog`](addons/README.md#watchdog--stop-runs-that-stopped-beating) add-on
+turns those reports (or its own `gptps_watchdog_beat(wd, ctx)`) into a heartbeat: a run
+silent for its type's stale interval is cancelled or requeued, however long a run that
+keeps reporting takes.
 
 ## Common tasks
 
