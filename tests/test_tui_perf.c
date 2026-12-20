@@ -24,6 +24,14 @@
  *      engine's lock (and walked every queue before ABI 2.9; O(1) since) - is <= 1.5%
  *      (the rule is 1%: a pass waits 100x what the last took). 1.10 read every row on
  *      every frame: 116 ms a frame at 64 types and 100k queued, 46% of the time at 250 ms.
+ *   6. Re-submit all ('r') in the dead-letter pane, 4096 held items vs 8 x 512, half of
+ *      them refused: <= 2x. Until the ABI 2.12 batch each accepted item was taken out
+ *      with a memmove of the tail - h^2/2 moves, about 1.6 GB at 4096 (8x the small side
+ *      here); the array is now compacted in one pass.
+ *   7. A source's TASKS rows (gptps_tui_set_source), 200 rows on the screen at KPI off,
+ *      with 4096 add_task entries vs 1: <= 2x per frame. Each row's label was found by
+ *      comparing its name with every entry, under the event path's lock (800k strcmps a
+ *      frame here); the entries are now their own name index (tui_ui.head/next).
  *
  * Caches are part of the honest cost: the big table is 64 MiB, and with each new handle
  * hashed to a line of its own it read 2.8-3x here from cache and TLB misses alone (the
@@ -72,6 +80,14 @@ static gptps_tui *make(int kpi, int window, int max_tasks)
     t = neng < NENG ? gptps_tui_install(eng[neng++], &c) : NULL;   /* one engine each: its own tui.* keys */
     if (t && t->tab) memset(t->tab, 0, (t->tab_mask + 1) * sizeof *t->tab);   /* fault the pages in */
     return t;
+}
+
+static gptps_tui *make_on(gptps *e, int kpi, int max_tasks)
+{
+    gptps_tui_config c;
+    memset(&c, 0, sizeof c);
+    c.struct_size = sizeof c; c.kpi = kpi; c.max_tasks = max_tasks; c.color = 0; c.interactive = 0;
+    return gptps_tui_install(e, &c);
 }
 
 static gptps_event mk(int kind, const char *name, gptps_handle h)
@@ -177,6 +193,80 @@ static double pane_duty(gptps_tui *t, double ms, uint64_t *passes, long *frames)
     *passes = t->h_pane_reads - n0; *frames = f;
     return (double)(t->h_pane_us - us0) / 1000.0 / took;
 }
+
+/* 6: `n` held items, every other one for a disabled task (refused, kept), re-submitted
+ * all at once, `reps` times; the held arrays are made untimed */
+static gptps_status perf_ok2(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS_OK; }
+static double run_held(gptps_tui *t, size_t n, int reps)
+{
+    double took = 0.0;
+    int r;
+    for (r = 0; r < reps; ++r) {
+        size_t i, ok, kept;
+        gptps_status first;
+        double t0;
+        t->held = (tui_held *)calloc(n, sizeof *t->held);
+        if (!t->held) return -1.0;
+        t->held_cap = n;
+        for (i = 0; i < n; ++i) {
+            const char *nm = (i & 1) ? "held_no" : "held_go";
+            t->held[i].task = (char *)malloc(8);
+            if (!t->held[i].task) return -1.0;
+            memcpy(t->held[i].task, nm, 8);
+        }
+        t->nheld = n;
+        t0 = now_ms();
+        held_resubmit_all(t, &ok, &kept, &first);
+        took += now_ms() - t0;
+        if (ok != n / 2 || kept != n - n / 2) return -1.0;
+        for (i = 0; i < t->nheld; ++i) held_free(&t->held[i]);
+        free(t->held); t->held = NULL; t->nheld = t->held_cap = 0;
+    }
+    return took;
+}
+
+/* 7: a source with 200 rows, none of them an add_task name (a full search, each) */
+static gptps_tui_source_row perf_src_rows[200];
+static gptps_status perf_src_read(void *ctx, gptps_tui_source_totals *totals, gptps_tui_source_row *rows,
+                             size_t row_size, size_t cap, size_t *nrows)
+{
+    size_t i, n = cap < 200 ? cap : 200;
+    (void)ctx; (void)totals;
+    for (i = 0; i < n; ++i) memcpy((char *)rows + i * row_size, &perf_src_rows[i], sizeof perf_src_rows[i]);
+    *nrows = 200;
+    return GPTPS_OK;
+}
+static double run_frames(gptps_tui *t, long n)
+{
+    static char frame[1 << 16];
+    long i;
+    double t0 = now_ms();
+    for (i = 0; i < n; ++i) gptps_tui_render(t, frame, sizeof frame);
+    return now_ms() - t0;
+}
+
+/* best of `tries` of a and of b, then up to six more pairs while over the bar */
+static double pair_gate(const char *what, double (*fa)(void), double (*fb)(void), double bar)
+{
+    double a = fa(), b = fb(), ratio;
+    int i;
+    for (i = 0; i < 2; ++i) { double a2 = fa(), b2 = fb(); if (a2 < a) a = a2; if (b2 < b) b = b2; }
+    ratio = a > 0.0 ? b / a : 0.0;
+    for (i = 0; i < 6 && ratio > bar; ++i) {
+        double a2 = fa(), b2 = fb();
+        printf("  %s over the bar (%.2f): measuring again - %.1fms / %.1fms\n", what, ratio, a2, b2);
+        if (a2 < a) a = a2;
+        if (b2 < b) b = b2;
+        ratio = a > 0.0 ? b / a : 0.0;
+    }
+    printf("%s: %.1fms vs %.1fms, ratio %.2f (bar %.1f)\n", what, a, b, ratio, bar);
+    return ratio;
+}
+static gptps_tui *Hd, *S1, *S4k;
+static double h_small(void) { return run_held(Hd, 512, 8); }
+static double h_big(void) { return run_held(Hd, 4096, 1); }
+static double s_one(void) { return run_frames(S1, 200); }
+static double s_many(void) { return run_frames(S4k, 200); }
 
 typedef double (*runner)(gptps_tui *, long, int);
 static gptps_tui *A, *Bt, *C, *La, *Lb, *Tt;
@@ -303,6 +393,60 @@ int main(void)
         }
         if (be) gptps_shutdown(be);
         gptps_tui_close(pt);
+    }
+    {   /* 6: re-submit all, on a MANUAL engine that never runs what it takes */
+        gptps *he = busy_engine(1, 0);
+        gptps_task_def d;
+        if (he) {
+            memset(&d, 0, sizeof d);
+            d.struct_size = sizeof d; d.exec = GPTPS_EXEC_INPROC; d.run = perf_ok2;
+            d.default_cost.struct_size = sizeof d.default_cost; d.default_policy.struct_size = sizeof d.default_policy;
+            d.name = "held_go"; CHECK(gptps_register_task(he, &d) == GPTPS_OK);
+            d.name = "held_no"; CHECK(gptps_register_task(he, &d) == GPTPS_OK);
+            CHECK(gptps_set_task_enabled(he, "held_no", 0) == GPTPS_OK);
+            Hd = make_on(he, GPTPS_TUI_KPI_OFF, 0);
+        }
+        CHECK(he && Hd);
+        if (Hd) {
+            CHECK(h_small() >= 0.0 && h_big() >= 0.0);
+            r = pair_gate("re-submit all, 4096 held vs 8 x 512", h_small, h_big, 2.0);
+            CHECK(r <= 2.0);
+        }
+        if (he) gptps_shutdown(he);
+        gptps_tui_close(Hd);                       /* close AFTER shutdown */
+    }
+    {   /* 7: a source's rows, labelled from 4096 add_task entries vs 1 */
+        gptps *se1 = busy_engine(1, 0), *se2 = busy_engine(1, 0);
+        gptps_tui_source src;
+        memset(&src, 0, sizeof src);
+        src.struct_size = sizeof src; src.read = perf_src_read; src.name = "perf";
+        for (i = 0; i < 200; ++i) {
+            perf_src_rows[i].struct_size = sizeof perf_src_rows[i];
+            snprintf(perf_src_rows[i].name, sizeof perf_src_rows[i].name, "type_%04d_unbound", i);
+            perf_src_rows[i].started = perf_src_rows[i].finished = (uint64_t)i;
+        }
+        S1 = se1 ? make_on(se1, GPTPS_TUI_KPI_OFF, 4096) : NULL;
+        S4k = se2 ? make_on(se2, GPTPS_TUI_KPI_OFF, 4096) : NULL;
+        CHECK(S1 && S4k);
+        if (S1 && S4k) {
+            char nm[32];
+            int ok = 1;
+            CHECK(gptps_tui_add_task(S1, "type_0000", NULL, 0, NULL, 0) == GPTPS_OK);
+            for (i = 0; i < 4096 && ok; ++i) {
+                snprintf(nm, sizeof nm, "type_%04d", i);
+                ok = gptps_tui_add_task(S4k, nm, NULL, 0, NULL, 0) == GPTPS_OK;
+            }
+            CHECK(ok && S4k->nui == 4096 && !S4k->tasks);   /* KPI off: no TASKS table */
+            CHECK(gptps_tui_set_source(S1, &src) == GPTPS_OK && gptps_tui_set_source(S4k, &src) == GPTPS_OK);
+            S1->cols = S4k->cols = 120; S1->rows = S4k->rows = 240;
+            run_frames(S1, 5); run_frames(S4k, 5);        /* the frame buffers, made untimed */
+            CHECK(S4k->view && S4k->view->nrows >= 150);
+            r = pair_gate("source rows, 4096 add_task entries vs 1", s_one, s_many, 2.0);
+            CHECK(r <= 2.0);
+        }
+        if (se1) gptps_shutdown(se1);
+        if (se2) gptps_shutdown(se2);
+        gptps_tui_close(S1); gptps_tui_close(S4k);   /* close AFTER shutdown */
     }
     for (i = 0; i < NENG; ++i) gptps_shutdown(eng[i]);   /* close AFTER shutdown */
     gptps_tui_close(A); gptps_tui_close(Bt); gptps_tui_close(C); gptps_tui_close(La); gptps_tui_close(Lb);

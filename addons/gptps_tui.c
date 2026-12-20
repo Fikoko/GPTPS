@@ -276,15 +276,28 @@ enum { TUI_PK_NONE = 0, TUI_PK_CONFIRM_DELETE, TUI_PK_CLONE_NAME, TUI_PK_NEW_NAM
 
 /* What gptps_tui_add_task said about a task type: its label, hotkey and payload. Kept at
  * every KPI level (the tiers own the counting, not the operator's bindings), in an array
- * that grows only in add_task, up to max_tasks. */
+ * that grows only in add_task, up to max_tasks.
+ *
+ * The array is also its own name index (ui_find), chained, with ui_cap buckets: bucket b's
+ * first entry is ui[b].head - every slot of the array holds a head, the ones past nui too -
+ * and an entry's next is the one after it in its bucket; -1 ends. The two int16s sit in the
+ * padding after `hotkey` on LP64 (max_tasks <= TUI_TASKS_CAP = 4096 fits), so the index
+ * costs no memory there and the footprint formula is unchanged. It exists because a
+ * source's rows are matched to their labels under `mu`, the event path's lock: a scan of
+ * every entry per row made a frame O(rows x entries) there, whatever the KPI level - the
+ * TASKS name index (tidx) only exists from the TASKS tier up. */
 typedef struct {
     char     name[TUI_NAME_CAP], label[TUI_LABEL_CAP];
     int      hotkey;
+    int16_t  head, next;               /* the name index (above) */
     void    *payload;
     size_t   plen;
     int      has_opts;                 /* gptps_tui_add_task_ex: the hotkey submits with these */
     gptps_submit_options opts;
 } tui_ui;
+#if TUI_TASKS_CAP > 32767
+#  error "tui_ui.head/next are int16_t: TUI_TASKS_CAP must fit"
+#endif
 
 /* A TASKS row: one task type's counts. Rows are found by name through an open-addressing
  * index (FNV-1a of the whole name, then one strcmp), are never reused while the table
@@ -1171,6 +1184,50 @@ static int row_add(gptps_tui *t, const char *name, uint64_t h)
     k->hash = h; k->ui = -1;
     t->tidx[i] = (int32_t)t->ntasks;
     return t->ntasks++;
+}
+
+/* ---- the add_task entries' name index (see tui_ui) ---- */
+static uint32_t ui_bucket(const gptps_tui *t, uint64_t h) { return (uint32_t)(h % (uint64_t)t->ui_cap); }
+
+/* The add_task entry for `name` (hash h), or NULL. Caller holds mu. Expected O(L): the
+ * chains are at most one entry per bucket on average (nui <= ui_cap). */
+static tui_ui *ui_find(const gptps_tui *t, const char *name, uint64_t h)
+{
+    int k;
+    if (!t->ui_cap) return NULL;
+    for (k = t->ui[ui_bucket(t, h)].head; k >= 0; k = t->ui[k].next)
+        if (strcmp(t->ui[k].name, name) == 0) return &t->ui[k];
+    return NULL;
+}
+
+/* mu held, t->ui just swapped for an array of ui_cap entries holding the first nui: every
+ * bucket empty, then each entry linked in. O(nui x L), paid only when the array doubles. */
+static void ui_reindex(gptps_tui *t)
+{
+    int k;
+    for (k = 0; k < t->ui_cap; ++k) t->ui[k].head = -1;
+    for (k = 0; k < t->nui; ++k) {
+        uint32_t b = ui_bucket(t, name_hash(t->ui[k].name));
+        t->ui[k].next = t->ui[b].head;
+        t->ui[b].head = (int16_t)k;
+    }
+}
+
+/* mu held, nui < ui_cap: append an entry for `name` (hash h), cleared, and link it in. The
+ * slot's own bucket head is kept: it is part of the index, not of the entry. */
+static tui_ui *ui_append(gptps_tui *t, const char *name, uint64_t h)
+{
+    tui_ui *u = &t->ui[t->nui];
+    int16_t head = u->head;
+    uint32_t b;
+    memset(u, 0, sizeof *u);
+    u->head = head;
+    memcpy(u->name, name, strlen(name) + 1);
+    b = ui_bucket(t, h);
+    u->next = t->ui[b].head;
+    t->ui[b].head = (int16_t)t->nui;
+    t->nui++;
+    return u;
 }
 
 /* A type with no row: count it in the fold set. 1 for the first type ever folded - the
@@ -3439,7 +3496,7 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
                 const gptps_tui_source_row *sr = &v->srows[i];
                 const tui_ui *u = NULL;
                 tui_vrow *o = &v->rows[n];
-                for (k = 0; k < t->nui; ++k) if (strcmp(t->ui[k].name, sr->name) == 0) { u = &t->ui[k]; break; }
+                u = ui_find(t, sr->name, name_hash(sr->name));   /* O(L), not O(entries): we hold mu */
                 copy_u8(o->label, sizeof o->label, u ? u->label : sr->name);
                 o->hotkey = u ? u->hotkey : 0;
                 o->started = sr->started; o->finished = sr->finished; o->failed = sr->failed;
@@ -4559,14 +4616,13 @@ static void held_remove(gptps_tui *t, size_t i)
     if (t->dl_sel > 0 && (size_t)t->dl_sel >= t->nheld) t->dl_sel = (int)t->nheld - 1;
 }
 
-/* Re-submit held item i as it was submitted - its own priority, policy, timeout and
+/* Submit held item h again as it was submitted - its own priority, policy, timeout and
  * tag (gptps_dead_letter.options and .tag), but not a due time that has passed: the
  * operator asked for it to run, and a shed-late constraint would only refuse it again;
- * nor a start time, for the same reason. On success it leaves the dashboard; refused,
- * it stays, with the reason. */
-static gptps_status held_resubmit(gptps_tui *t, size_t i)
+ * nor a start time, for the same reason. Refused, it records why (h->refused); it is
+ * the caller that takes a submitted one out of the dashboard. */
+static gptps_status held_submit(gptps *e, tui_held *h)
 {
-    tui_held *h = &t->held[i];
     gptps_submit_ext x;            /* gptps_submit_ext: the tag lives past the options */
     gptps_handle hd;
     gptps_status st;
@@ -4576,10 +4632,37 @@ static gptps_status held_resubmit(gptps_tui *t, size_t i)
     x.base.flags &= ~(unsigned)GPTPS_SUBMIT_NOT_BEFORE;
     x.tag = h->tag;
     if ((x.base.flags & GPTPS_SUBMIT_DEADLINE) && x.base.deadline_in_ms == 0) x.base.flags &= ~(unsigned)GPTPS_SUBMIT_DEADLINE;
-    st = gptps_submit_ex(t->e, h->task, h->payload, h->plen, x.base.flags ? &x.base : NULL, &hd);
-    if (st == GPTPS_OK) held_remove(t, i);
-    else h->refused = st;
+    st = gptps_submit_ex(e, h->task, h->payload, h->plen, x.base.flags ? &x.base : NULL, &hd);
+    if (st != GPTPS_OK) h->refused = st;
     return st;
+}
+
+/* Re-submit held item i (held_submit): on success it leaves the dashboard; refused, it
+ * stays, with the reason. O(h) for the removal - one keypress, one item. */
+static gptps_status held_resubmit(gptps_tui *t, size_t i)
+{
+    gptps_status st = held_submit(t->e, &t->held[i]);
+    if (st == GPTPS_OK) held_remove(t, i);
+    return st;
+}
+
+/* Re-submit every held item, keeping the refused ones in their order: one pass that
+ * compacts the array in place (w trails i), so h items cost h submits and O(h) moves.
+ * Removing each submitted item as it went (held_resubmit in a loop) moved the tail every
+ * time - h^2/2 moves of ~200 B, about 1.6 GB and a visible stall at TUI_HELD_MAX. */
+static void held_resubmit_all(gptps_tui *t, size_t *ok, size_t *kept, gptps_status *first)
+{
+    size_t i, w = 0;
+    *ok = *kept = 0; *first = GPTPS_OK;
+    for (i = 0; i < t->nheld; ++i) {
+        gptps_status st = held_submit(t->e, &t->held[i]);
+        if (st == GPTPS_OK) { held_free(&t->held[i]); ++*ok; continue; }
+        if (*first == GPTPS_OK) *first = st;
+        if (w != i) t->held[w] = t->held[i];
+        ++w; ++*kept;
+    }
+    t->nheld = w;
+    if (t->dl_sel > 0 && (size_t)t->dl_sel >= t->nheld) t->dl_sel = t->nheld ? (int)t->nheld - 1 : 0;
 }
 
 /* register a GPTPS_EXEC_PROGRAM task from a name + a space-separated argv string
@@ -4745,15 +4828,10 @@ static int deadletter_press(gptps_tui *t, int key)
         case 'k': case 'K': if (t->dl_sel > 0) t->dl_sel--; return 4;
         case 'g': case 'G': { size_t k = tui_load(t); toast(t, "loaded %lu from the engine", (unsigned long)k); return 4; }
         case 'r': case 'R': {                          /* re-submit all: the engine's and those held */
-            size_t ok = 0, kept = 0, i = 0;
-            gptps_status first = GPTPS_OK;
+            size_t ok, kept;
+            gptps_status first;
             tui_load(t);
-            while (i < t->nheld) {
-                gptps_status st = held_resubmit(t, i);
-                if (st == GPTPS_OK) { ++ok; continue; }    /* removed: i is the next one */
-                if (first == GPTPS_OK) first = st;
-                ++kept; ++i;
-            }
+            held_resubmit_all(t, &ok, &kept, &first);
             if (kept) {
                 char msg[256];
                 toast(t, "re-submitted %lu; %lu refused and kept here (%s)", (unsigned long)ok, (unsigned long)kept,
@@ -4923,10 +5001,10 @@ gptps_status gptps_tui_add_task_ex(gptps_tui *t, const char *task_name, const ch
      * which is done with the lock released and the grown copy swapped in under it (see
      * "storage"); another add_task may have grown it meanwhile, so look again. */
     for (;;) {
-        int k, r = -1;
+        int r = -1;
         tui_ui *u = NULL;
         mu_lock(&t->mu);
-        for (k = 0; k < t->nui; ++k) if (strcmp(t->ui[k].name, task_name) == 0) { u = &t->ui[k]; break; }
+        u = ui_find(t, task_name, h);
         if (t->tasks) r = row_lookup(t, task_name, h);
         if (u || !(t->nui >= t->max_tasks || (t->tasks && r < 0 && t->ntasks >= t->tasks_cap))) {
             /* BUDGET (1.13): a new entry's room (8, then doubling) and a bigger payload grow the footprint */
@@ -4946,6 +5024,7 @@ gptps_status gptps_tui_add_task_ex(gptps_tui *t, const char *task_name, const ch
                 if (grown && grown_for == t->ui_cap) {        /* made last round for this capacity */
                     if (t->nui) memcpy(grown, t->ui, (size_t)t->nui * sizeof *grown);
                     old_ui = t->ui; t->ui = grown; t->ui_cap = ncap; grown = NULL;
+                    ui_reindex(t);                             /* ui_cap buckets now */
                 } else {
                     grown_for = t->ui_cap;
                     mu_unlock(&t->mu);
@@ -4958,9 +5037,7 @@ gptps_status gptps_tui_add_task_ex(gptps_tui *t, const char *task_name, const ch
                     continue;
                 }
             }
-            u = &t->ui[t->nui++];
-            memset(u, 0, sizeof *u);
-            memcpy(u->name, task_name, strlen(task_name) + 1);
+            u = ui_append(t, task_name, h);
             copy_u8(u->label, sizeof u->label, task_name);
         }
         if (label) copy_u8(u->label, sizeof u->label, label);   /* display only: cut at a character */
