@@ -1035,6 +1035,13 @@ add_test(NAME remote_codec COMMAND test_remote_codec)
 set_tests_properties(remote_codec PROPERTIES TIMEOUT 30)
 endif()
 
+if(TARGET gptps_keyed)
+add_executable(test_keyed tests/test_keyed.c)          # per-key limits and strands (MANUAL + THREADED)
+target_include_directories(test_keyed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_keyed PRIVATE gptps_keyed)
+add_test(NAME keyed COMMAND test_keyed)
+set_tests_properties(keyed PROPERTIES TIMEOUT 60)
+endif()
 if(TARGET gptps_retry)
 add_executable(test_retry_addon tests/test_retry_addon.c)   # retry rules by exit code (POSIX + Windows)
 target_include_directories(test_retry_addon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
@@ -1621,11 +1628,11 @@ endif()
 # docs/CONFIG.md is generated from the settings registry (tools/gptps_config_reference.c);
 # this fails while the two disagree. It reads the shipped add-ons' keys too, so it
 # needs them built.
-if(TARGET gptps_tui AND TARGET gptps_gpu_quota AND TARGET gptps_statslog AND TARGET gptps_ratelimit)
+if(TARGET gptps_tui AND TARGET gptps_gpu_quota AND TARGET gptps_statslog AND TARGET gptps_ratelimit AND TARGET gptps_keyed)
 add_executable(gptps_config_reference tools/gptps_config_reference.c)
 target_include_directories(gptps_config_reference
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
-target_link_libraries(gptps_config_reference PRIVATE gptps_tui gptps_gpu_quota gptps_statslog gptps_ratelimit)
+target_link_libraries(gptps_config_reference PRIVATE gptps_tui gptps_gpu_quota gptps_statslog gptps_ratelimit gptps_keyed)
 add_test(NAME config_reference
          COMMAND gptps_config_reference --check ${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG.md)
 set_tests_properties(config_reference PROPERTIES TIMEOUT 30)

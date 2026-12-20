@@ -232,3 +232,11 @@ key nothing claimed.
 |---|---|---|---|---|
 | `rate` | a "string" | `"0"` | at once | default rate limit (gptps_ratelimit): count/period, as 10/s, 5/250ms or 1/h; 0 = unlimited |
 | `burst` | whole number, 0 to 1000000 | `1` | at once | default burst (gptps_ratelimit): starts allowed at once; 0 = 1 |
+
+### [keyed]
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `limit` | whole number, 1 to 1000000 | `1` | at once | attempts in flight per key (gptps_keyed); an item of a key at its limit waits, and a key function may give an item another limit |
+| `key` | one of `"tag"`, `"task"`, `"task+tag"` | `"tag"` | at once | what keys an item gptps_keyed limits: its tag (an item with no tag is not limited), its task type, or both; unused when the host gave a key function |
+| `recheck_ms` | whole number, 1 to 60000 | `10` | at once | how long an item gptps_keyed holds back (its key at its limit, or behind its strand's head) waits before it is asked again; a key that frees up is taken up within this |

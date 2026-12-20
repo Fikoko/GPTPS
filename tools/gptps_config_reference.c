@@ -25,6 +25,7 @@
 #include "gptps_gpu_quota.h"
 #include "gptps_statslog.h"
 #include "gptps_ratelimit.h"
+#include "gptps_keyed.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -267,6 +268,7 @@ static void generate(out_t *o)
     gptps_statslog *sl;
     gptps_statslog_config slc;
     gptps_ratelimit *rl = NULL;
+    gptps_keyed *ky = NULL;
     row_t *rows;
     size_t n, i, core, k;
 
@@ -287,7 +289,8 @@ static void generate(out_t *o)
     slc.struct_size = sizeof slc; slc.dir = ".";      /* opening writes nothing */
     sl = st ? gptps_statslog_open(e, st, &slc) : NULL;
     if (gptps_ratelimit_install(e, NULL, &rl) != GPTPS_OK) rl = NULL;
-    if (!tui || !gq || !sl || !rl) { fprintf(stderr, "cannot install the add-ons\n"); exit(2); }
+    if (gptps_keyed_install(e, NULL, &ky) != GPTPS_OK) ky = NULL;
+    if (!tui || !gq || !sl || !rl || !ky) { fprintf(stderr, "cannot install the add-ons\n"); exit(2); }
 
     n = gptps_settings_count(e);
     rows = (row_t *)calloc(n ? n : 1, sizeof *rows);
@@ -412,6 +415,7 @@ static void generate(out_t *o)
     gptps_statslog_close(sl);
     gptps_stats_close(st);
     gptps_ratelimit_close(rl);
+    gptps_keyed_close(ky);
 }
 
 static char *read_all(const char *path, size_t *len)
