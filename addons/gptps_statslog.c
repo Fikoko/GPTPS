@@ -675,6 +675,24 @@ static void b_jstr(sl_buf *b, const char *s, size_t n)
     b_put(b, "\"", 1);
 }
 
+/* A row's p50 / p90 / p99 of one histogram, as "<what>_p50_ms" ... (gptps_stats_percentile:
+ * the largest value of the bucket, so never under the true figure and under 25% over it).
+ * Absent when the row has no sample in that histogram - no histogram table, or nothing
+ * measured yet: a 0 there would read as "instant". */
+static void b_pcts(sl_buf *b, const gptps_stats_counters *c, unsigned which, const char *what)
+{
+    static const double q[3] = { 0.50, 0.90, 0.99 };
+    static const char *const nm[3] = { "p50", "p90", "p99" };
+    char key[32];
+    uint64_t v;
+    int i;
+    for (i = 0; i < 3; ++i) {
+        if (gptps_stats_percentile(c, which, q[i], &v) != GPTPS_OK) return;
+        snprintf(key, sizeof key, "%s_%s_ms", what, nm[i]);
+        b_u64(b, key, v);
+    }
+}
+
 /* The counters as "key":value pairs; the first without a leading comma when !lead. */
 static void b_counters(sl_buf *b, const gptps_stats_counters *c, int lead)
 {
@@ -690,6 +708,9 @@ static void b_counters(sl_buf *b, const gptps_stats_counters *c, int lead)
     b_u64(b, "wait_ms_sum", c->wait_ms_sum); b_u64(b, "wait_ms_max", c->wait_ms_max);
     b_u64(b, "run_samples", c->run_samples); b_u64(b, "run_ms_sum", c->run_ms_sum);
     b_u64(b, "run_ms_max", c->run_ms_max);   b_u64(b, "measures_dropped", c->measures_dropped);
+    b_u64(b, "oldest_pending_age_ms", c->oldest_pending_age_ms);
+    b_pcts(b, c, GPTPS_STATS_LAT_WAIT, "wait");
+    b_pcts(b, c, GPTPS_STATS_LAT_RUN, "run");
 }
 
 /* One snapshot into l->rows, growing it (bounded tries) while the stats object has more
@@ -765,6 +786,7 @@ static size_t sl_build(gptps_statslog *l, uint64_t now_ms, uint64_t uptime, uint
     b_u64(&b, "measure_tables_refused", h->measure_tables_refused);
     b_u64(&b, "nomem", h->nomem);
     b_u64(&b, "handles_peak", h->handles_peak);       b_u64(&b, "handles_needed", h->handles_needed);
+    b_u64(&b, "hist_tables_refused", h->hist_tables_refused);
     b_s(&b, "}");
     b_u64(&b, "tasks_total", (uint64_t)(nrows + missing));
     b_u64(&b, "tasks_missing", (uint64_t)missing);
