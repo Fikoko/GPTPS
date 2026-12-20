@@ -84,7 +84,7 @@ struct gptps_keyed {
     gptps_keyed_key_fn key_fn;
     void      *key_user;
 
-    kslot     *keys;   size_t kmask, nkeys, max_keys;
+    kslot     *keys;   size_t kmask, nkeys, max_keys, nline;   /* nline: keys with a strand line */
     hslot     *held;   size_t hmask, nheld, max_running;
     sent      *ent;    uint32_t nent, free_head; size_t max_strand, nstrand;
     uint64_t   seq;
@@ -230,6 +230,7 @@ static void ent_unlink(gptps_keyed *k, sent *s)
         if (s->prev != NIL) k->ent[s->prev].next = s->next; else ks->head = s->next;
         if (s->next != NIL) k->ent[s->next].prev = s->prev; else ks->tail = s->prev;
         ks->depth -= 1;
+        if (ks->head == NIL) k->nline -= 1;
     }
     s->tag = 0;
     s->prev = NIL;
@@ -310,7 +311,12 @@ static gptps_admit_decision keyed_fn(const gptps_constraint_input *in, uint32_t 
         }
     } else if (k->key_fn ? k->key_fn(in, &key, &limit, k->key_user) : default_key(k, in, &key)) {
         if (!limit) limit = 1;
-        ks = key_get(k, key, k->max_keys);
+        /* max_keys budgets the keys WITHOUT a strand line; keys with one are budgeted
+         * on top, by max_strand. Capping the whole table at max_keys let waiting
+         * strand items use up the plain budget: max_keys strand keys in line, and
+         * every plain item on a new key was deferred as overflow with nothing of its
+         * own in flight, for as long as the strands took to drain. */
+        ks = key_get(k, key, k->max_keys + k->nline);
         if (!ks) {
             say_overflow(k, &say);
             d = GPTPS_DEFER;
@@ -543,7 +549,7 @@ gptps_status gptps_keyed_submit(gptps_keyed *k, uint64_t key, const char *task_n
     k->seq = (k->seq + 1) & SEQ_MASK;
     tag = GPTPS_KEYED_TAG_BIT | (k->seq << IDX_BITS) | idx;
     s->tag = tag; s->key = key; s->next = NIL; s->prev = ks->tail;
-    if (ks->tail != NIL) k->ent[ks->tail].next = idx; else ks->head = idx;
+    if (ks->tail != NIL) k->ent[ks->tail].next = idx; else { ks->head = idx; k->nline += 1; }
     ks->tail = idx;
     ks->depth += 1;
     k->nstrand += 1;

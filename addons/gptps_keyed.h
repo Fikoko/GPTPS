@@ -70,7 +70,8 @@
  *
  * BOUNDED. Every table is allocated at install from the config's capacities and never
  * grows: max_keys keys with attempts in flight (default 1024; keys with a strand line
- * are budgeted on top, one per strand item), max_running
+ * are budgeted on top, one per strand item, so waiting strands never use up the keys
+ * plain admissions have), max_running
  * counted attempts (default 4096), max_strand strand items not yet ended (default
  * 4096). When a table is full it fails SAFE: an item that would need a new key or a new
  * count is DEFERred, never admitted over its limit (gptps_keyed_stats.overflow counts
@@ -126,7 +127,8 @@ typedef struct {
     size_t             struct_size;  /* = sizeof(gptps_keyed_config) */
     uint32_t           limit;        /* attempts in flight per key; 0 = 1. The keyed.limit setting */
     uint32_t           recheck_ms;   /* a waiting item is asked again after this; 0 = 10. keyed.recheck_ms */
-    uint32_t           max_keys;     /* keys with anything in flight or in line; 0 = 1024 */
+    uint32_t           max_keys;     /* keys in flight with no strand line; 0 = 1024. Keys
+                                      * with a line are budgeted on top, by max_strand */
     uint32_t           max_running;  /* counted attempts in flight; 0 = 4096 */
     uint32_t           max_strand;   /* strand items not yet ended; 0 = 4096, at most 1 << 24 */
     gptps_keyed_key_fn key_fn;       /* NULL = by the keyed.key setting ("tag", the default) */

@@ -608,6 +608,12 @@ the release version and is documented in `include/gptps.h`.
   (1/s, burst 1: two starts 500 ms apart). An admission the cap clips now marks the
   bucket as a booking does, and a token taken before the mark is forfeited and counted
   in `forfeited`. `tests/test_ratelimit_unit.c` case 3.
+- **`gptps_keyed`: waiting strand items no longer use up `max_keys`** (unreleased
+  add-on). A plain admission checked the whole key table against `max_keys`, though
+  keys with a strand line are budgeted on top of it (by `max_strand`). With `max_keys`
+  strand keys in line, every plain item on a new key was deferred as overflow, with
+  nothing of its own in flight, until the strands drained. The cap now counts only the
+  keys without a line. `tests/test_keyed.c` case 5.
 - **The conformance harness filled every host-table slot.** Its full table left
   `task_flags`, `event_measure`, `settings_provisional` and `settings_hold` NULL, so a
   plug-in calling one of them under the harness would crash instead of being tested.

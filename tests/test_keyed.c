@@ -19,7 +19,10 @@
  *     in line leaves it; other keys are not held up; a failed submit takes no place;
  *     GPTPS_SUBMIT_TAG is refused; max_strand gives GPTPS_E_FULL.
  *  5) Bounded tables fail safe: with max_keys 2 a third key waits (overflow counted,
- *     one WARN) and runs once a key frees up.
+ *     one WARN) and runs once a key frees up. Keys with a strand line are budgeted on
+ *     top of max_keys: with max_keys 2 and two strand keys in line, two plain keys are
+ *     still admitted at once (they used to be deferred as overflow until the strands
+ *     drained), and a third waits.
  *  6) THREADED: 4 workers, 3 tags limited to 2 each and a strand, short spinning
  *     bodies - the observed concurrency per tag never exceeds 2, the strand never
  *     overlaps and keeps its order, and everything drains to empty tables.
@@ -540,6 +543,42 @@ static void test_overflow(void)
     gptps_set_log_sink(NULL, NULL);
 }
 
+/* 5) strand keys do not use up the plain budget */
+static void test_strand_budget(void)
+{
+    gptps *e;
+    gptps_keyed *k;
+    gptps_keyed_stats st;
+    gptps_handle sh[2], h[3];
+    int i;
+    reset();
+    e = open_manual(8);
+    CHECK(e != NULL); if (!e) return;
+    reg(e, "p", pend_body, 0);
+    k = install(e, 1, 2, 8, NULL);
+    if (!k) { gptps_shutdown(e); return; }
+    for (i = 0; i < 2; ++i) CHECK(gptps_keyed_submit(k, 100 + (uint64_t)i, "p", NULL, 0, NULL, &sh[i]) == GPTPS_OK);
+    step(e);
+    CHECK(LD(g_pend[sh[0]]) == 1 && LD(g_pend[sh[1]]) == 1);   /* heads pending: both lines stay */
+    for (i = 0; i < 3; ++i) h[i] = sub_tag(e, "p", 7 + (uint64_t)i, NULL, 0);
+    step(e); sleep_ms(3); step(e);
+    CHECK(LD(g_pend[h[0]]) == 1 && LD(g_pend[h[1]]) == 1);     /* max_keys plain keys */
+    CHECK(LD(g_pend[h[2]]) == 0);                              /* and no more */
+    memset(&st, 0, sizeof st); st.struct_size = sizeof st;
+    CHECK(gptps_keyed_get_stats(k, &st) == GPTPS_OK);
+    CHECK(st.keys == 4 && st.overflow >= 1);
+    complete(e, h[0], GPTPS_OK);
+    STEP_UNTIL(e, LD(g_pend[h[2]]) == 1);
+    CHECK(LD(g_pend[h[2]]) == 1);
+    complete(e, h[1], GPTPS_OK); complete(e, h[2], GPTPS_OK);
+    complete(e, sh[0], GPTPS_OK); complete(e, sh[1], GPTPS_OK);
+    STEP_UNTIL(e, LD(g_nterm) == 5);
+    CHECK(LD(g_nterm) == 5);
+    check_empty(k);
+    gptps_shutdown(e);
+    gptps_keyed_close(k);
+}
+
 /* 6) */
 #define NTAG 3
 static int g_in[NTAG + 1], g_max[NTAG + 1];
@@ -617,6 +656,7 @@ int main(void)
     test_settings_and_fn();
     test_strand_manual();
     test_overflow();
+    test_strand_budget();
     test_threaded();
     if (fails) { printf("%d keyed check(s) FAILED\n", fails); return 1; }
     printf("keyed: all checks passed\n");
