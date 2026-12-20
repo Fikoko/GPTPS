@@ -296,6 +296,16 @@ the release version and is documented in `include/gptps.h`.
   with no PR runs from the Actions tab (`workflow_dispatch`). A newer push to a PR cancels
   the run it makes obsolete; `main`, tags (and so the release gate), the weekly run and
   manual runs are never cancelled.
+- **perf(addons): a full `gptps_sched_fair` tenant table costs O(1) per item, and
+  `max_tenants` is the cap exactly.** The table had exactly `max_tenants` rounded up to a
+  power of two slots and filled them all, so once full, each item of a tenant past the cap
+  scanned the whole table, inside the scheduler hook with the engine lock held:
+  Theta(T) per item, T up to 2^20. It now has at least twice `max_tenants` slots and is
+  never more than half full, so a lookup or a miss is an expected O(1) probes
+  (`tests/test_sched_tenant_perf.c`: 1024x the tenants, about 2x the time, from cache
+  misses). The cap is counted, so it is `max_tenants` exactly: 100 used to take 128
+  tenants before overflowing. A power of two, such as the default 64, behaves as before.
+  The table costs about 48 bytes per tenant (was 24).
 
 ### Fixed
 
@@ -334,6 +344,14 @@ the release version and is documented in `include/gptps.h`.
   the millisecond's parity. Its items start in the same millisecond and a retry follows at
   once, so every attempt in a run passed or every one failed. Each attempt now flips its
   own coin.
+- **`gptps_sched_fair` charges every item to its tenant, even out of memory.** When its
+  item table could not grow, an item was scored without charging its tenant, on the
+  promise that "a later pass tags it properly". The scheduler is installed
+  `GPTPS_SCHED_STABLE`, so the core scores an item once and no later pass comes: every
+  such item ran free, all on one start tag, and its tenant jumped the others. The tenant
+  is now always charged, and the table takes items up to three quarters full before it
+  stops remembering them (which only lets virtual time lag).
+  `tests/test_sched_fair_unit.c` injects the allocation failure.
 
 ## [1.15.1] - 2026-12-03
 

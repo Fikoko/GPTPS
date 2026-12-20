@@ -1061,6 +1061,16 @@ target_include_directories(test_sched_addon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(test_sched_addon PRIVATE gptps_sched)
 add_test(NAME sched_addon COMMAND test_sched_addon)
 set_tests_properties(sched_addon PROPERTIES TIMEOUT 30)
+add_executable(test_sched_fair_unit tests/test_sched_fair_unit.c)   # fair share out of memory / at max_tenants (includes the source)
+target_include_directories(test_sched_fair_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_sched_fair_unit PRIVATE gptps)
+add_test(NAME sched_fair_unit COMMAND test_sched_fair_unit)
+set_tests_properties(sched_fair_unit PROPERTIES TIMEOUT 30)
+add_executable(test_sched_tenant_perf tests/test_sched_tenant_perf.c)   # complexity gate: a full tenant table is O(1) per lookup
+target_include_directories(test_sched_tenant_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_sched_tenant_perf PRIVATE gptps)
+add_test(NAME sched_tenant_perf COMMAND test_sched_tenant_perf)
+set_tests_properties(sched_tenant_perf PROPERTIES TIMEOUT 120)
 endif()
 
 if(TARGET gptps_await)
