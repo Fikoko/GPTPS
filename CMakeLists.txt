@@ -1070,6 +1070,13 @@ target_link_libraries(test_await PRIVATE gptps_await)
 add_test(NAME await COMMAND test_await)
 set_tests_properties(await PROPERTIES TIMEOUT 30)
 endif()
+if(TARGET gptps_ledger)
+add_executable(test_ledger tests/test_ledger.c)     # bounded handle -> state table on the observer seam
+target_include_directories(test_ledger PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_ledger PRIVATE gptps_ledger)
+add_test(NAME ledger COMMAND test_ledger)
+set_tests_properties(ledger PROPERTIES TIMEOUT 60)
+endif()
 
 if(TARGET gptps_wasm_exec)
 add_executable(test_wasm tests/test_wasm.c)            # module-as-task; OOP case POSIX-only

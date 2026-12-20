@@ -199,6 +199,17 @@ the release version and is documented in `include/gptps.h`.
   handle it did not hold used to take a table entry as a live event - and the TUI does
   the same; `gptps_durable_queue` skips SAMPLE and PROGRESS without its lock.
   `tests/test_stats_unit.c` holds stats to it.
+- **New add-on `gptps_ledger`: what became of each handle.** A bounded handle -> state
+  table on the observer seam - task, tag (`GPTPS_SUBMIT_TAG`), state (queued, running,
+  waiting, finished, cancelled, dead-lettered, dropped), attempt, runs, snoozes, last
+  status, last progress report and queue / start / end times - with `gptps_ledger_get`,
+  predicate search (`gptps_ledger_find`) and bulk cancel by predicate
+  (`gptps_ledger_cancel_where`, through `gptps_cancel_ex`). It generalises
+  `examples/item_ledger.c` without that example's host lock around submit: rows are made
+  by whichever event arrives first and never moved backwards by a late one. `capacity`
+  rows are allocated at install; ended rows are evicted first, oldest ended first, a
+  live row only when none has ended (counted), and a late event of a dropped row makes
+  no ghost row. Every event and lookup is O(1) expected. **`tests/test_ledger.c`.**
 
 ### Changed
 

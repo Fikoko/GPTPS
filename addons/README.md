@@ -45,6 +45,7 @@ calling everything an add-on.
 | `tui` | module | observer + settings | all | `gptps::tui` | `gptps-tui` |
 | `wasm_exec` | module | task | all | `gptps::wasm_exec` | `gptps-wasm_exec` |
 | `xport` | *composition* | observer (on each worker's own engine) — owns an engine per worker | **POSIX** | `gptps::xport` | `gptps-xport` |
+| `ledger` | module | observer (asks `gptps_item_state` about late events) | all | `gptps::ledger` | `gptps-ledger` |
 
 ## Getting one
 
@@ -355,6 +356,44 @@ gpuq.total_units = 4     # or set live via gptps_settings_set
 
 Namespaced `gpuq`, so it cannot collide with anything else — including with the Tier-A
 `gpu_quota` above, whose resource is called `gpu`. Both can be loaded at once.
+
+## ledger — what became of each handle
+
+`gptps_ledger.c` / `gptps_ledger.h`. The core pushes state as events and answers
+`gptps_item_state` only while an item is inside it; "what happened to handle 4711",
+"what of tenant 7 is still waiting" and "cancel everything tagged batch 12" need a
+table the host keeps. `examples/item_ledger.c` writes one by hand; this is that table,
+generalised: one row per handle with its task, tag (ABI 2.12 `GPTPS_SUBMIT_TAG`), state
+(queued, running, waiting, finished, cancelled, dead-lettered, dropped), attempt, runs,
+snoozes, last status, last progress report and its queue / start / end times.
+
+- **No host lock around submit.** Rows are made by whichever event arrives first, and
+  a late event never moves a row backwards (a late `QUEUED` only fills in the time, a
+  `RETRIED` after the cancel that ended the item changes nothing); a service handle
+  reopens on each run.
+- **Bounded, with a stated eviction order.** `capacity` rows allocated at install, none
+  per event. Ended rows go first, the one that ended longest ago first; a live row only
+  when none has ended, counted in `evicted_live` (0 is the proof the table is big
+  enough). A late event of a row already dropped makes no ghost row: the late `QUEUED`
+  is matched against the handles dropped before their `QUEUED` arrived, any other
+  against `gptps_item_state`.
+- **Search and bulk cancel by predicate.** `gptps_ledger_find` copies the rows a
+  predicate selects (live first, oldest first); `gptps_ledger_cancel_where` cancels the
+  live ones (`gptps_cancel_ex` flags: 0, or `GPTPS_CANCEL_REQUEUE` to preempt), outside
+  the ledger's lock, so each still gets exactly one terminal event, the engine's.
+- **Costs:** every event and lookup O(1) expected; find and cancel_where O(rows held).
+- **Ordering:** install before you submit; `gptps_ledger_close()` after `gptps_shutdown()`.
+
+```c
+gptps_ledger *lg;
+gptps_ledger_install(engine, 4096, &lg);              /* BEFORE submitting */
+gptps_ledger_get(lg, h, &row);                         /* row.state, row.tag, ... */
+gptps_ledger_cancel_where(lg, is_batch12, NULL, 0, &n);
+gptps_shutdown(engine); gptps_ledger_close(lg);
+```
+
+No core change. Tested by `test_ledger` (MANUAL ordering cases, eviction, forced late
+events, a THREADED service and a THREADED burst).
 
 ## orch — run-after / fan-in dependencies
 

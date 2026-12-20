@@ -563,6 +563,10 @@ gptps_unregister_task(e, "resize", GPTPS_REMOVE_DRAIN);   /* finish in-flight wo
   full, its memory or a named resource does not fit, admission is reserved for a starving
   item ahead, its type is held, or - waiting for a time - a constraint's DEFER, its start
   time or a retry's backoff. `GPTPS_WAIT_NONE` for a queued item means it is next in line.
+  Once an item has ended the engine forgets it; the
+  [`gptps_ledger`](addons/README.md#ledger--what-became-of-each-handle) add-on keeps a
+  bounded handle -> state table (task, tag, state, attempts, times) from the events, with
+  lookup, predicate search and bulk cancel by predicate.
 - **Per-type intake cap** (ABI 2.12): `tasks.<name>.max_queued` (or
   `gptps_task_def.max_queued`) refuses a type's submits with `GPTPS_E_FULL` once that many
   of its items wait - so one lane that cannot drain does not take
