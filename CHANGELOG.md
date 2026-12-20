@@ -199,6 +199,22 @@ the release version and is documented in `include/gptps.h`.
   handle it did not hold used to take a table entry as a live event - and the TUI does
   the same; `gptps_durable_queue` skips SAMPLE and PROGRESS without its lock.
   `tests/test_stats_unit.c` holds stats to it.
+- **`gptps_ring`: wait-free intake from interrupt handlers and real-time threads (new
+  add-on).** `gptps_submit` takes the engine's mutex and may allocate, so an interrupt
+  handler could not hand work to the engine at all. A producer now pushes a fixed-size
+  record (task index, up to `GPTPS_RING_PAYLOAD` = 48 inline bytes, optional priority and
+  tag) into a pre-sized ring with `gptps_ring_push` / `_push_ex` - one acquire load, one
+  copy, one release store: no lock, no allocation, no engine call. A full lane drops the
+  record and counts it (`GPTPS_E_FULL`, `gptps_ring_get_stats`) instead of waiting. The
+  host drains with `gptps_ring_drain(r, e, max, &n)` into `gptps_submit_ex` before each
+  `gptps_step` (MANUAL) or from one host thread (THREADED), or with `gptps_ring_consume`
+  into a sink of its own; records the engine refuses for good are counted and handed to
+  `on_reject`, transient refusals stay queued. It relies only on the HAL's 32-bit
+  acquire/release pair, so producers get one single-producer lane each rather than a
+  CAS-based MPSC ring, and it lives in host-owned memory (`gptps_ring_init`; or
+  `gptps_ring_create`) - the freestanding demo builds it in with no heap. Tested by
+  `test_ring`, `test_ring_stress` (two producers and a consumer, under TSan in CI) and
+  `examples/ring_isr.c`.
 
 ### Changed
 

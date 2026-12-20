@@ -45,6 +45,7 @@ calling everything an add-on.
 | `tui` | module | observer + settings | all | `gptps::tui` | `gptps-tui` |
 | `wasm_exec` | module | task | all | `gptps::wasm_exec` | `gptps-wasm_exec` |
 | `xport` | *composition* | observer (on each worker's own engine) — owns an engine per worker | **POSIX** | `gptps::xport` | `gptps-xport` |
+| `ring` | module | none — public API only (`gptps_submit_ex`) | all, freestanding too | `gptps::ring` | `gptps-ring` |
 
 ## Getting one
 
@@ -1185,6 +1186,70 @@ gptps_xport_close(xp);                                                          
   forked binary, so there is no second peer that could disagree. A cross-host transport
   needs `remote`'s codec, and a request id (which this framing now has) is the first
   thing it would carry across.
+
+## ring — wait-free intake from interrupts and real-time threads
+
+`gptps_ring.c` / `gptps_ring.h`. `gptps_submit` takes the engine's mutex and may
+allocate, so an interrupt handler must not call it, and a real-time thread that does can
+block behind whoever holds the lock. This add-on puts a pre-sized ring of fixed-size
+submit records in front of the engine: a producer pushes a record (a task *index*, up to
+`GPTPS_RING_PAYLOAD` = 48 inline payload bytes, and optionally a priority and a 2.12
+tag) without a lock, an allocation or an engine call, and the host's loop drains the
+ring into `gptps_submit_ex`:
+
+```c
+static const char *const tasks[] = { "sample", "line" };
+static union { unsigned char b[8192]; uint64_t a; } mem;   /* no heap needed */
+gptps_ring_config rc = { sizeof rc };
+rc.lanes = 2; rc.capacity = 16; rc.tasks = tasks; rc.task_count = 2;
+gptps_ring_init(mem.b, sizeof mem.b, &rc, &r);   /* gptps_ring_bytes(&rc) says how much */
+
+void adc_isr(void)  { gptps_ring_push(r, 0, 0, &reading, sizeof reading); }   /* lane 0 */
+void uart_isr(void) { gptps_ring_push_ex(r, 1, 1, line, n, GPTPS_RING_PRIORITY, 10, 0); }
+
+for (;;) {                                  /* the MANUAL main loop */
+    gptps_ring_drain(r, e, 0, NULL);        /* before each step */
+    do gptps_step(e, &ran); while (ran);
+    /* sleep until an interrupt or gptps_next_wake_ms(e) */
+}
+```
+
+- **Wait-free push, drop on overflow.** A push is one acquire load, a copy of at most
+  48 bytes and one release store. A full lane does not wait: the push returns
+  `GPTPS_E_FULL`, the record is dropped and counted (`gptps_ring_get_stats`: `dropped`).
+  A bad task index or length is refused and counted as `invalid`.
+- **Lanes, not MPSC.** The only atomics it assumes are the HAL's 32-bit acquire load
+  and release store; several producers on one ring need a compare-and-swap that not
+  every target has (a Cortex-M0 has none). So each lane is single-producer,
+  single-consumer, and a ring has one lane per producer: per interrupt source, per
+  real-time thread. An interrupt that can preempt another producer of the same lane
+  needs its own. Records of a lane are submitted in push order; the drain serves the
+  lanes round-robin.
+- **One consumer.** `gptps_ring_drain` (or `gptps_ring_consume`, with the host's own
+  sink) runs on one thread at a time: the MANUAL loop, or one host thread in THREADED
+  mode. A drain takes what each lane held when it looked, so a call is bounded even
+  while producers push. A record the engine refuses for good (unknown task, payload
+  too large, ...) is consumed, counted as `rejected` and handed to `on_reject`; a
+  refusal that may pass (`GPTPS_E_FULL`, `_NOMEM`, `_SHUTDOWN`, `_BUSY`) leaves it at
+  the head of its lane for the next drain, so the engine's backpressure fills the
+  lane and reaches the producer as counted drops.
+- **Waking a THREADED host.** Nothing an interrupt does can signal a condition
+  variable, so the host drains on a timer, on `gptps_ring_pending`, or from the
+  optional `notify` hook, which a push calls after every record it stores (an RTOS
+  semaphore given from the ISR, say).
+- **Memory.** One block, fixed at init: `gptps_ring_init` lays it out in memory the
+  host owns (a static array), `gptps_ring_create` / `_destroy` use malloc (left out
+  with `-DGPTPS_RING_NO_HEAP`). A lane's producer and consumer indices sit
+  `GPTPS_RING_CACHELINE` (64) bytes apart, so two cores do not share their line.
+- **Portable.** GCC/Clang and MSVC atomics as the bundled HALs use them, or the HAL's
+  own pair with `-DGPTPS_RING_USE_HAL` - which is how `freestanding/build.sh` builds it
+  into the no-OS demo. No core change.
+
+Tested by `test_ring` (single thread, MANUAL: drops, refusals, lanes, the 32-bit index
+wrap) and `test_ring_stress` (two producer threads and a consumer, lossless and lossy,
+and end to end into a THREADED engine; run under TSan in CI, where a missing ordering
+shows as a data race). `examples/ring_isr.c` is a MANUAL firmware loop fed by two
+"interrupts".
 
 ---
 

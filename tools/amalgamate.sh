@@ -54,7 +54,8 @@ stats|gptps_stats.c|gptps_stats.h|counters, gauges and latency on the observer s
 statslog|gptps_statslog.c|gptps_statslog.h|statistics history on disk: stats snapshots as JSON lines (needs stats)
 tui|gptps_tui.c|gptps_tui.h|real-time terminal dashboard
 wasm_exec|gptps_wasm_exec.c|gptps_wasm_exec.h|module-as-task, pluggable runtime
-xport|gptps_xport.c|gptps_xport.h|worker processes, each with its own engine (scale-out; POSIX)"
+xport|gptps_xport.c|gptps_xport.h|worker processes, each with its own engine (scale-out; POSIX)
+ring|gptps_ring.c|gptps_ring.h|wait-free intake: ISR / real-time producers into lock-free lanes"
 
 OUT=""
 WANT="none"

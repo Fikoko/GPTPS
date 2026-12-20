@@ -14,6 +14,8 @@
 # boundary, and it works precisely BECAUSE a plug-in links no core symbols at all.
 
 set(GPTPS_ADDON_ALL adapt await balance durable_queue gpu_quota orch pool remote retry sched stats statslog tui wasm_exec xport)
+# appended one per line, so add-ons added side by side merge cleanly
+list(APPEND GPTPS_ADDON_ALL ring)
 
 # GPTPS_ADDONS is the human knob; the per-add-on GPTPS_ADDON_<NAME> booleans are what
 # a distro packager scripts against. The list only sets their DEFAULTS.
@@ -149,5 +151,9 @@ endif()
 gptps_addon(tui           SOURCE gptps_tui.c           HEADER gptps_tui.h           DESC "real-time terminal dashboard")
 gptps_addon(wasm_exec     SOURCE gptps_wasm_exec.c     HEADER gptps_wasm_exec.h     DESC "module-as-task, pluggable runtime")
 gptps_addon(xport         SOURCE gptps_xport.c         HEADER gptps_xport.h         DESC "worker processes, each with its own engine (scale-out; POSIX)" POSIX_ONLY)
+
+# ring is plain C99 with no lock, thread or platform call: an interrupt handler or a
+# real-time thread pushes into it, so it builds everywhere, the freestanding port too.
+gptps_addon(ring          SOURCE gptps_ring.c          HEADER gptps_ring.h          DESC "wait-free intake: ISR / real-time producers into lock-free lanes")
 
 set(GPTPS_BUILT_ADDONS "${_built}" PARENT_SCOPE)

@@ -1618,6 +1618,24 @@ add_test(NAME config_reference
 set_tests_properties(config_reference PROPERTIES TIMEOUT 30)
 endif()
 
+# wait-free intake (addons/gptps_ring): deterministic single-thread checks (the test
+# includes the source to reach the 32-bit wrap), and a producer/consumer stress run
+# with real threads, written for TSan (POSIX: pthreads).
+if(TARGET gptps_ring)
+add_executable(test_ring tests/test_ring.c)
+target_include_directories(test_ring PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_ring PRIVATE gptps)
+add_test(NAME ring COMMAND test_ring)
+set_tests_properties(ring PROPERTIES TIMEOUT 30)
+if(UNIX)
+add_executable(test_ring_stress tests/test_ring_stress.c)
+target_include_directories(test_ring_stress PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_ring_stress PRIVATE gptps_ring Threads::Threads)
+add_test(NAME ring_stress COMMAND test_ring_stress)
+set_tests_properties(ring_stress PROPERTIES TIMEOUT 120)
+endif()
+endif()
+
 endif() # GPTPS_BUILD_TESTS
 
 # --- fuzzing (tests/fuzz) ---------------------------------------------------
@@ -1804,6 +1822,16 @@ if(UNIX)
                          -P ${CMAKE_CURRENT_SOURCE_DIR}/examples/edge_ai/smoke_test.cmake)
         set_tests_properties(example_edge_ai PROPERTIES TIMEOUT 30)
     endif()
+endif()
+
+# an interrupt handler feeding a MANUAL loop through addons/gptps_ring
+if(TARGET gptps_ring)
+add_executable(example_ring_isr examples/ring_isr.c)
+target_include_directories(example_ring_isr
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_ring_isr PRIVATE gptps_ring)
+add_test(NAME example_ring_isr COMMAND example_ring_isr)
+set_tests_properties(example_ring_isr PROPERTIES TIMEOUT 20)
 endif()
 
 endif() # GPTPS_BUILD_EXAMPLES
