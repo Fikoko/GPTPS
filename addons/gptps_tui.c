@@ -882,13 +882,17 @@ struct gptps_tui {
      * written at phead / ahead. *_seq counts the records ever written (never reset), *_seen
      * is *_seq when a frame last showed the journal, *_base is *_seq when the ring was built
      * (so it holds min(seq - base, cap) records), *_lost the records that left before any
-     * frame showed them. prob_want / act_want: the sizes asked for (0: off). */
+     * frame showed them. prob_want / act_want: the sizes asked for (0: off). *_auto: the
+     * size is the default (nothing set it), so the live loop may grow it to fill the rows a
+     * tall terminal leaves under RECENT (rec_grow; never shrunk). In the padding before the
+     * uint64_t that follows: sizeof(gptps_tui) is unchanged. */
     tui_event       *prob;
     int              pcap, phead, prob_want;
     uint64_t         p_seq, p_seen, p_base, p_lost;
     tui_act         *act;
     char           (*act_nm)[TUI_ACT_NAME];
     int              acap, ahead, act_want;
+    unsigned char    prob_auto, act_auto;
     uint64_t         a_seq, a_seen, a_base, a_lost;
     uint64_t         frame_unseen;  /* records the last frame found overwritten (its RECENT line) */
     uint64_t         drop_pend;     /* unseen records a resize / free / tier drop took out, not yet
@@ -3517,6 +3521,8 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
  * the engine tries it again after the file's other keys, and that try reports it) */
 #define TUI_RC_UNSHED 1
 #define TUI_RC_QUIET  2
+#define TUI_RC_CARRY  4   /* a journal resized keeps its newest records (rec_grow's growth; an
+                           * explicit gptps_tui_set_recent starts it empty, as documented) */
 
 /* The DEGRADE steps in shedding order (gptps_tui.h, ADAPT): each one's bit, its name as the
  * DEGRADED line shows it, and the conditions it relieves - from what each step takes out:
@@ -5495,6 +5501,40 @@ static int paint_due(int first, int kp, int mode, int dirty, uint64_t vis, uint6
  * observer signals it only on a dirty 0 -> 1 transition while the loop waits in ON_DEMAND,
  * and only after it has dropped the lock - at most one signal a frame interval, none when
  * no loop waits. Setters, quit and gptps_tui_wake signal it too. */
+/* RECENT fills a tall terminal (1.15.2): after a dashboard frame, a journal still at its
+ * default size (*_auto) that is full grows by the rows the frame left blank under it -
+ * ACTIVITY by them, PROBLEMS to half of that (its share of RECENT when both are full) - in
+ * place, its records kept (ring_carry). Only the live loop does this (gptps_tui_render and
+ * gptps_tui_snapshot never resize), never shrinks, and stops trying for good when the
+ * budget (tui.budget_kb) or memory refuses. Before, both stayed at 8 lines however tall. */
+static void rec_grow(gptps_tui *t, const char *frame)
+{
+    int used = 0, spare, pa = -1, aa = -1;
+    const char *p;
+    char what[400];
+    for (p = frame; *p; ++p) used += *p == '\n';
+    spare = draw_rows(t) - 1 - used;     /* a frame takes at most rows - 1 lines (tui_layout) */
+    if (spare <= 0) return;
+    mu_lock(&t->mu);
+    if (t->act && t->act_auto && ring_held(t->a_seq, t->a_base, t->acap) >= (uint64_t)t->acap &&
+        t->acap < TUI_JOURNAL_CAP) {
+        aa = t->acap + spare > TUI_JOURNAL_CAP ? TUI_JOURNAL_CAP : t->acap + spare;
+        if (t->prob && t->prob_auto && ring_held(t->p_seq, t->p_base, t->pcap) >= (uint64_t)t->pcap &&
+            (aa + 1) / 2 > t->pcap) pa = (aa + 1) / 2;
+    } else if (!t->act && t->prob && t->prob_auto && ring_held(t->p_seq, t->p_base, t->pcap) >= (uint64_t)t->pcap &&
+               t->pcap < TUI_JOURNAL_CAP) {
+        pa = t->pcap + spare > TUI_JOURNAL_CAP ? TUI_JOURNAL_CAP : t->pcap + spare;   /* PROBLEMS alone */
+    }
+    mu_unlock(&t->mu);
+    if (pa < 0 && aa < 0) return;
+    if (tui_reconfig(t, -1, 0, pa, aa, TUI_RC_QUIET | TUI_RC_CARRY, what, sizeof what) != GPTPS_OK) {
+        mu_lock(&t->mu);
+        if (pa >= 0) t->prob_auto = 0;
+        if (aa >= 0) t->act_auto = 0;
+        mu_unlock(&t->mu);
+    }
+}
+
 /* The first frame's prefix: the alternate screen (1049: the shell's screen and its
  * scrollback are kept aside and come back at quit), the cursor hidden, the screen cleared.
  * On the main screen (1.15.1 and before) the frames went into the terminal's scrollback:
@@ -5629,6 +5669,7 @@ void gptps_tui_run(gptps_tui *t)
             mu_unlock(&t->mu);
             { tui_fbuf x = fb; fb = pv; pv = x; }   /* what the screen shows now */
             painted_pane = meta.pane;
+            if (meta.pane == TUI_PANE_DASH) rec_grow(t, pv.b);   /* the frame just painted */
             painted_gen = meta.pane == TUI_PANE_DASH ? meta.gen : gen;
             vis = meta.next_change;
             {
@@ -6117,6 +6158,30 @@ static void tasks_seed(gptps_tui *t)
 }
 
 /* mu held: take a journal out (into *old), counting what no frame showed of it. */
+/* A journal grown by rec_grow keeps its newest records (TUI_RC_CARRY; a resize otherwise
+ * starts the new ring empty, and counts what no frame showed as lost): the newest min(held, dcap) of the ring src (scap
+ * records of rec bytes, next write at shead) copied oldest first into dst[0..k). Returns k. */
+static int ring_carry(void *dst, int dcap, const void *src, int scap, int shead, uint64_t held, size_t rec)
+{
+    int k = held < (uint64_t)dcap ? (int)held : dcap, i, from;
+    if (!dst || !src || scap <= 0 || k <= 0) return 0;
+    from = ((shead - k) % scap + scap) % scap;
+    for (i = 0; i < k; ++i)
+        memcpy((char *)dst + (size_t)i * rec, (const char *)src + (size_t)((from + i) % scap) * rec, rec);
+    return k;
+}
+/* After ring_carry: k records kept of a ring whose *_out counted every unseen one lost
+ * (seq - seen0): only the unseen ones not kept are. */
+static void ring_kept(uint64_t seq, uint64_t seen0, int k, uint64_t *seen, uint64_t *base, uint64_t *lost,
+                      uint64_t *drop_pend)
+{
+    uint64_t unseen = seq - seen0, gone = unseen > (uint64_t)k ? unseen - (uint64_t)k : 0;
+    *lost -= unseen; *drop_pend -= unseen;          /* undo *_out's count ... */
+    *lost += gone; *drop_pend += gone;              /* ... and count what did not fit */
+    *seen = seen0 > seq - (uint64_t)k ? seen0 : seq - (uint64_t)k;
+    *base = seq - (uint64_t)k;
+}
+
 static void prob_out(gptps_tui *t, tui_parts *old)
 {
     t->p_lost += t->p_seq - t->p_seen; t->drop_pend += t->p_seq - t->p_seen; t->p_seen = t->p_base = t->p_seq;
@@ -6142,10 +6207,14 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
                                  char *what, size_t cap)
 {
     int quiet = unshed & TUI_RC_QUIET;   /* a provisional try: a budget refusal is not counted */
+    int carry = unshed & TUI_RC_CARRY;
     tui_foot fn;
     tui_parts nw, old;
     tui_plan w;
     int tier, cur_win, want_tasks, want_prob, want_act, want_hist, want_tab, otier;
+    int o_pcap, o_phead, o_acap, o_ahead, o_anm;
+    uint64_t o_pseen, o_pheld, o_aseen, o_aheld;
+    const tui_task *o_tasks;
     size_t pos = 0;
     gptps_status st = GPTPS_OK;
     what[0] = 0;
@@ -6185,6 +6254,10 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
 
     mu_lock(&t->mu);
     otier = t->tier;
+    /* what a resize carries over (ring_carry): the old rings as they are now */
+    o_pcap = t->pcap; o_phead = t->phead; o_pseen = t->p_seen; o_pheld = ring_held(t->p_seq, t->p_base, t->prob ? t->pcap : 0);
+    o_acap = t->acap; o_ahead = t->ahead; o_aseen = t->a_seen; o_aheld = ring_held(t->a_seq, t->a_base, t->act ? t->acap : 0);
+    o_anm = t->act_nm != NULL; o_tasks = t->tasks;
     /* out: what the tier does not hold, and what a new size replaces */
     if (!want_tasks && t->tasks) {
         old.tasks = t->tasks; old.tidx = t->tidx; old.fold = t->fold;
@@ -6208,10 +6281,21 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
         tasks_seed(t);
     }
     if (nw.hist && t->tasks && !t->hist) { t->hist = nw.hist; nw.hist = NULL; }   /* zeroed: the rows' own */
-    if (nw.prob) { t->prob = nw.prob; t->pcap = w.prob; t->phead = 0; t->p_base = t->p_seq; nw.prob = NULL; }
+    if (nw.prob) {
+        int k = carry ? ring_carry(nw.prob, w.prob, old.prob, o_pcap, o_phead, o_pheld, sizeof(tui_event)) : 0;
+        t->prob = nw.prob; t->pcap = w.prob; t->phead = k % w.prob; t->p_base = t->p_seq; nw.prob = NULL;
+        if (k) ring_kept(t->p_seq, o_pseen, k, &t->p_seen, &t->p_base, &t->p_lost, &t->drop_pend);
+    }
     if (nw.act) {
-        t->act = nw.act; t->acap = w.act; t->ahead = 0; t->a_base = t->a_seq; nw.act = NULL;
+        int k = 0;
+        /* an ACTIVITY record names its task by TASKS row, or by the name beside it: carried only
+         * when the rows it points at are the same rows, and named the same way */
+        if (carry && old.act && t->tasks == o_tasks && o_anm == (!t->tasks))
+            k = ring_carry(nw.act, w.act, old.act, o_acap, o_ahead, o_aheld, sizeof(tui_act));
+        if (k && o_anm && !ring_carry(nw.act_nm, w.act, old.act_nm, o_acap, o_ahead, o_aheld, TUI_ACT_NAME)) k = 0;
+        t->act = nw.act; t->acap = w.act; t->ahead = k % w.act; t->a_base = t->a_seq; nw.act = NULL;
         if (!t->tasks) { t->act_nm = nw.act_nm; nw.act_nm = NULL; }      /* else rows name them: not needed */
+        if (k) ring_kept(t->a_seq, o_aseen, k, &t->a_seen, &t->a_base, &t->a_lost, &t->drop_pend);
     }
     if (nw.tab) {
         t->tab = nw.tab; t->tab_mask = nw.tab_mask; nw.tab = NULL;
@@ -6408,6 +6492,8 @@ gptps_tui *gptps_tui_install(gptps *e, const gptps_tui_config *cfg)
                  "recent events", max, TUI_JOURNAL_CAP, TUI_JOURNAL_CAP);
         max = TUI_JOURNAL_CAP;
     }
+    t->prob_auto = t->cfg.recent_lines == 0 && t->cfg.max_recent == 0;   /* nothing set a size */
+    t->act_auto = t->cfg.activity_lines == 0 && t->prob_auto;
     t->cfg.max_recent = max;
     /* the journals: recent_lines (0: max_recent's), activity_lines (0: recent_lines'); -1 off */
     t->prob_want = t->cfg.recent_lines == 0 ? max : t->cfg.recent_lines < 0 ? 0 : t->cfg.recent_lines;
@@ -6575,6 +6661,10 @@ static gptps_status tui_set_recent_q(gptps_tui *t, int problems, int activity, i
     char what[400];
     if (!t || problems < -1 || problems > TUI_JOURNAL_CAP || activity < -1 || activity > TUI_JOURNAL_CAP)
         return GPTPS_E_INVAL;
+    mu_lock(&t->mu);                     /* a size set: the loop no longer grows that journal */
+    if (problems >= 0) t->prob_auto = 0;
+    if (activity >= 0) t->act_auto = 0;
+    mu_unlock(&t->mu);
     st = tui_reconfig(t, -1, 0, problems, activity, quiet ? TUI_RC_QUIET : 0, what, sizeof what);
     {
         char set[64];

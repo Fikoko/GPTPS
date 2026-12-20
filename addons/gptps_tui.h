@@ -234,7 +234,13 @@ typedef struct {
      * (past max_tasks) shows as '(other)' there; its PROBLEMS records keep the full name. */
     int         recent_lines;  /* PROBLEMS journal lines (0 => max_recent's value, by default 8;
                                 * -1 => off; 1..4096; else install returns NULL, with an ERROR) */
-    int         activity_lines;/* ACTIVITY journal lines (0 => as recent_lines; -1 => off; 1..4096) */
+    int         activity_lines;/* ACTIVITY journal lines (0 => as recent_lines; -1 => off; 1..4096)
+                                * 1.15.2: left at the default (0 here, and max_recent 0), the live
+                                * loop grows a full journal to fill the rows a tall terminal leaves
+                                * blank under RECENT - ACTIVITY by them, PROBLEMS to half - keeping
+                                * its records, within tui.budget_kb, never shrinking; a size given
+                                * here, in max_recent, or later (gptps_tui_set_recent, tui.recent,
+                                * tui.activity) is kept as given. render / snapshot never resize. */
     int         clock;         /* gptps_tui_clock: the header's uptime (0 => MINUTES; out of range =>
                                 * install returns NULL, with an ERROR) */
     int         rate_window_s; /* the window of the header's done/s and of peak (0 => 10 s; 1..300).
