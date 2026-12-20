@@ -54,6 +54,8 @@ static long ms_now(void)
 /* ---- the pty and what came out of it -------------------------------------------- */
 typedef struct {
     int    master;
+    int    keep;               /* the parent's own slave fd: macOS discards what the pty still
+                                * holds once the last slave fd closes (the child's exit) */
     char   slave[128];
     char  *out;                /* everything the child wrote, NUL-terminated */
     size_t n, cap;
@@ -64,11 +66,13 @@ static int term_open(term *tm, int rows, int cols)
     struct winsize ws;
     const char *sn;
     memset(tm, 0, sizeof *tm);
+    tm->keep = -1;
     tm->master = posix_openpt(O_RDWR | O_NOCTTY);
     if (tm->master < 0 || grantpt(tm->master) != 0 || unlockpt(tm->master) != 0) return 0;
     sn = ptsname(tm->master);
     if (!sn) return 0;
     snprintf(tm->slave, sizeof tm->slave, "%s", sn);
+    tm->keep = open(tm->slave, O_RDWR | O_NOCTTY);
     memset(&ws, 0, sizeof ws);
     ws.ws_row = (unsigned short)rows; ws.ws_col = (unsigned short)cols;
     ioctl(tm->master, TIOCSWINSZ, &ws);
@@ -81,6 +85,7 @@ static int term_open(term *tm, int rows, int cols)
 
 static void term_close(term *tm)
 {
+    if (tm->keep >= 0) close(tm->keep);
     if (tm->master >= 0) close(tm->master);
     free(tm->out);
     tm->out = NULL;
@@ -145,6 +150,16 @@ static void child_take_tty(const term *tm)
     dup2(fd, 0); dup2(fd, 1); dup2(fd, 2);
     if (fd > 2) close(fd);
     close(tm->master);
+    if (tm->keep > 2) close(tm->keep);
+}
+
+/* fork with nothing of the parent's buffered output in the child (stdout is a pipe under
+ * ctest: fully buffered, so the child's first flush would write the parent's lines to the
+ * pty) */
+static pid_t fork_clean(void)
+{
+    fflush(stdout); fflush(stderr);
+    return fork();
 }
 
 /* ---- the dashboard, as a child runs it ------------------------------------------- */
@@ -194,7 +209,7 @@ static pid_t start_dashboard_rows(term *tm, int host_handler, int rows)
 {
     pid_t pid;
     if (!term_open(tm, rows, 80)) { CHECK(!"pty"); return -1; }
-    pid = fork();
+    pid = fork_clean();
     if (pid == 0) { child_take_tty(tm); child_dashboard(host_handler); }
     CHECK(pid > 0);
     CHECK(term_pump(tm, 5000, "term test", 0));            /* the first frame's title */
@@ -203,14 +218,16 @@ static pid_t start_dashboard_rows(term *tm, int host_handler, int rows)
 }
 static pid_t start_dashboard(term *tm, int host_handler) { return start_dashboard_rows(tm, host_handler, 24); }
 
-static int wait_for(pid_t pid, long ms, int *status)
+/* Wait for the child to end, reading the terminal meanwhile (what it writes last is read
+ * as it comes, not after it has gone), then what is left. */
+static int wait_for(term *tm, pid_t pid, long ms, int *status)
 {
     long end = ms_now() + ms;
     for (;;) {
         pid_t r = waitpid(pid, status, WNOHANG);
-        if (r == pid) return 1;
+        if (r == pid) { term_pump(tm, 100, NULL, 0); return 1; }
         if (r < 0 || ms_now() > end) return 0;
-        poll(NULL, 0, 20);
+        term_pump(tm, 20, NULL, 0);
     }
 }
 
@@ -232,7 +249,7 @@ static void test_quit(void)
     if (pid <= 0) { term_close(&tm); return; }
     CHECK(!term_cooked(&tm));                                  /* raw while it runs */
     CHECK(write(tm.master, "q", 1) == 1);
-    CHECK(wait_for(pid, 5000, &st));
+    CHECK(wait_for(&tm, pid, 5000, &st));
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     term_pump(&tm, 100, NULL, 0);
     check_given_back(&tm);
@@ -246,7 +263,7 @@ static void test_signal(int by_byte, int sig)
     if (pid <= 0) { term_close(&tm); return; }
     if (by_byte) CHECK(write(tm.master, "\x03", 1) == 1);     /* Ctrl-C: ISIG makes it SIGINT */
     else kill(pid, sig);
-    CHECK(wait_for(pid, 5000, &st));
+    CHECK(wait_for(&tm, pid, 5000, &st));
     CHECK(WIFSIGNALED(st) && WTERMSIG(st) == sig);
     term_pump(&tm, 300, NULL, 0);
     check_given_back(&tm);
@@ -259,7 +276,7 @@ static void test_host_handler(void)
     term tm; int st = 0; pid_t pid = start_dashboard(&tm, 1);
     if (pid <= 0) { term_close(&tm); return; }
     CHECK(write(tm.master, "\x03", 1) == 1);
-    CHECK(wait_for(pid, 5000, &st));
+    CHECK(wait_for(&tm, pid, 5000, &st));
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 10);             /* run returned, the handler ran */
     term_pump(&tm, 300, NULL, 0);
     check_given_back(&tm);
@@ -275,13 +292,13 @@ static void test_suspend(void)
 {
     term tm; int st = 0; pid_t sh;
     if (!term_open(&tm, 24, 80)) { CHECK(!"pty"); return; }
-    sh = fork();
+    sh = fork_clean();
     if (sh == 0) {
         pid_t dash;
         int ds = 0;
         child_take_tty(&tm);
         signal(SIGTTOU, SIG_IGN);                  /* the shell gives and takes the terminal */
-        dash = fork();
+        dash = fork_clean();
         if (dash == 0) {
             setpgid(0, 0);
             tcsetpgrp(0, getpgrp());
@@ -321,7 +338,7 @@ static void test_suspend(void)
         CHECK(!term_cooked(&tm));
         CHECK(write(tm.master, "q", 1) == 1);
     }
-    CHECK(wait_for(sh, 5000, &st));
+    CHECK(wait_for(&tm, sh, 5000, &st));
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     term_pump(&tm, 200, NULL, 0);
     CHECK(term_cooked(&tm));
@@ -340,7 +357,7 @@ static void test_live_grow(void)
     CHECK(write(tm.master, "q", 1) == 1);
     CHECK(term_pump(&tm, 5000, "HELD ", 0));
     term_pump(&tm, 200, NULL, 0);
-    CHECK(wait_for(pid, 5000, &st));
+    CHECK(wait_for(&tm, pid, 5000, &st));
     h = strstr(tm.out, "HELD ");
     if (h) held = strtoull(h + 5, NULL, 10);
     CHECK(held > TUI_JOURNAL_DEF);
