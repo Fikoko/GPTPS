@@ -185,8 +185,10 @@ calls `dlopen`, so it needs `-ldl`). Pick which add-ons get built with
 | `gptps_define_resource(e, name, budget)` · `gptps_set_task_resource_cost(e, name, res, n)` | declare a named admission budget (GPU/IO/seats/quota) and a task's per-item cost against it |
 | `gptps_submit(e, name, payload, len, &handle)` / `gptps_submit_ex(…, &opts, …)` | enqueue work (`_ex`: per-submit priority / policy / timeout / due time, and a start time through `gptps_submit_ext`) |
 | `gptps_cancel(e, handle)` | cancel one queued / in-flight item |
+| `gptps_cancel_ex(e, handle, GPTPS_CANCEL_REQUEUE)` | preempt: stop the item's attempt and queue the same handle again, no attempt spent |
+| `gptps_complete(e, token, status, result, len)` | end an attempt whose body returned `GPTPS_PENDING`, from any thread |
 | `gptps_cancel_task_items(e, name, flags, &n)` | cancel every waiting item of a type (`GPTPS_CANCEL_RUNNING`: the running ones too) |
-| `gptps_item_state(e, handle, &phase, &why)` | where an item is (queued / delayed / running / gone) and why it has not started |
+| `gptps_item_state(e, handle, &phase, &why)` | where an item is (queued / delayed / running / pending / gone) and why it has not started |
 | `gptps_task_count/get_info/exists(e, …)` | enumerate / introspect registered task types |
 | `gptps_set_task_enabled(e, name, on)` | pause / resume a task type's intake (reversible) |
 | `gptps_set_task_dispatch_paused(e, name, on)` | hold / release a task type's queued work, still taking submits |
@@ -213,7 +215,10 @@ calls `dlopen`, so it needs `-ldl`). Pick which add-ons get built with
 
 Inside a task you get a `gptps_ctx *`: `gptps_payload()`, `gptps_is_cancelled()` (poll it
 for cooperative timeout), `gptps_result_set()` / `gptps_result_set_nocopy()`, and (ABI 2.12)
-`gptps_ctx_handle()` / `gptps_ctx_tag()` for the item's own handle and tag.
+`gptps_ctx_handle()` / `gptps_ctx_tag()` for the item's own handle and tag. Also from 2.12:
+`gptps_snooze(ctx, ms)` to run again later without spending an attempt, and
+`gptps_complete_later(ctx, &token)` to leave the attempt for someone else to end - see
+"Snooze, external completion, preemption" under [Common tasks](#common-tasks).
 
 ## Common tasks
 
@@ -252,6 +257,33 @@ gptps_submit_ex(e, "report", buf, len, &x.base, &h);
 It waits in the same due-ordered queue as retries in backoff, so a backlog of parked
 work costs a dispatcher pass nothing per item ([`tests/test_delayed_perf.c`](tests/test_delayed_perf.c)).
 `gptps_durable_queue` journals the start, so recovered work keeps it.
+
+**Snooze, external completion, preemption** (ABI 2.12, in-process bodies). Three ways for
+an attempt to end without being spent or ended by its own return:
+
+```c
+/* poll something that is not ready yet: run again in 5 s, same handle, same attempt */
+if (!ready()) return gptps_snooze(ctx, 5000);
+
+/* hand the work to something asynchronous; any thread ends the attempt later */
+gptps_completion tok;
+gptps_complete_later(ctx, &tok);
+start_rpc(req, &tok);                       /* its callback: gptps_complete(e, tok, GPTPS_OK, res, n) */
+return GPTPS_PENDING;
+
+/* a policy that must make room now: stop it, keep the work */
+gptps_cancel_ex(e, h, GPTPS_CANCEL_REQUEUE);
+```
+
+A snoozed item waits holding no slot, memory or resource budget; the engine does not cap
+how often it snoozes (`gptps_ctx_snoozes(ctx)` lets the body cap itself). A pending
+attempt frees its worker thread and its slot at once but keeps its memory and resource
+reservations until completed - so bound how many are in flight with a named resource -
+and its deadline, a cancel and the shutdown grace still apply; a late completion gets
+`GPTPS_E_NOTFOUND`. A preempt stops a process job as a cancel would, asks an in-process
+body to stop, and queues the same handle again. Each ends its run with the non-terminal
+`GPTPS_EV_SNOOZED` (`GPTPS_EV_FLAG_PREEMPTED` for a preempt); the handle still reaches
+exactly one terminal event.
 
 **Tag an item.** `GPTPS_SUBMIT_TAG` (ABI 2.12) attaches an opaque 64-bit value - a request
 id, a trace id, an index into your own table - that the engine never reads but hands back
@@ -1079,9 +1111,11 @@ them have passed at that tag (`release.yml` runs `ci.yml` as its gate).
 hang it hangs your host's exit path — so these are contractual, and
 [`tests/test_hang.c`](tests/test_hang.c) enforces them with a hard test timeout:
 
-- `gptps_shutdown` always returns. In-flight work drains for at most
+- `gptps_shutdown` always returns. In-flight work - an attempt pending on
+  `gptps_complete` included - drains for at most
   `limits.shutdown_grace_ms` (default 30s; `0`, or `GPTPS_LIMIT_NONE` in
-  `cfg.shutdown_grace_ms` at open, opts back into waiting forever), then
+  `cfg.shutdown_grace_ms` at open, opts back into waiting forever, and then a lost
+  completion token waits forever too, as a body that never returns does), then
   gets cancelled, and work still queued or in backoff is ended by its policy with
   `GPTPS_E_SHUTDOWN` — an external child with no timeout of its own cannot wedge
   teardown, and neither can a constraint that keeps deferring.
@@ -1112,7 +1146,10 @@ hang it hangs your host's exit path — so these are contractual, and
   observer seam, and every add-on built on it, depends on
   ([`tests/test_reconcile.c`](tests/test_reconcile.c)). It holds for a one-shot task
   through success, retries, timeouts, cancellation, removal in any mode, a constraint
-  denial, a budget shrunk under a queued item, and shutdown in every drain state. Two
+  denial, a budget shrunk under a queued item, and shutdown in every drain state - and
+  (ABI 2.12) through any number of snoozes and preemptions, whose `GPTPS_EV_SNOOZED` ends
+  a run and not the handle, and an attempt left pending for `gptps_complete`, which its
+  completion, its deadline, a cancel, a removal or shutdown ends exactly once. Two
   opt-in shapes are deliberately outside it, and both are knowable before you submit:
   a `GPTPS_ON_FAILURE_REQUEUE` item is unbounded by design, so its handle stays open
   for as long as the body keeps failing — shutdown closes it with `DEAD_LETTERED`; and

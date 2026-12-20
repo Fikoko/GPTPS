@@ -221,6 +221,10 @@ anything a prior run left pending.
   left of it. A tag (`GPTPS_SUBMIT_TAG`) is journaled with the options too, so recovered
   work keeps it. Journals stay readable both ways: one written without options recovers as
   before, and an older build skips the options and recovers the work.
+- **Set-aside runs** (ABI 2.12): a `GPTPS_EV_SNOOZED` - the body snoozed, or the item
+  was preempted - closes the run as a `FAILED` does (the record is no longer in flight,
+  so a crash before its next run is not counted against it) and leaves the record open:
+  the item runs again.
 - **Journaling does not stall the engine.** Only the submitting thread waits for the
   disk: no lock the engine's threads need is held across the fsync, and submits made at
   the same time share one fsync (group commit). To journal many items from one thread,
@@ -589,8 +593,12 @@ gptps_stats_task(st, "resize", &c);                 // one task type
   attempt that already started or ended moves nothing, and a handle that ends early
   waits for the event still owed to it before it is forgotten. A wait sample carried
   off by an out-of-order event is taken from the late one instead, as a lower bound.
-  `tests/test_stats_order.c` runs 15 handle lifecycles - retries, cancels, REQUEUE
-  cycles - through every order their events can arrive in.
+  `tests/test_stats_order.c` runs 17 handle lifecycles - retries, cancels, REQUEUE
+  cycles, snoozes - through every order their events can arrive in.
+- **Snoozes and preemptions** (ABI 2.12): a `GPTPS_EV_SNOOZED` ends a run, not the
+  handle. It takes a run-time sample, moves the handle from in flight back to pending,
+  and starts its next queue wait; it is no failure and counts in no total. An attempt
+  pending on `gptps_complete` stays in flight until it completes.
 - **Cost:** one lock and one hash lookup per event, plus a hashed task-row lookup (FNV-1a,
   one probe and one compare, whatever the number of types) on a handle's first event.
   The event path allocates nothing (1.12): the task rows, the handle table and the
@@ -742,8 +750,9 @@ enabled automatically). Panes/metrics:
   queue→finish latency (ms)**, plus the task's hotkey;
 - a **scrollable** recent-events log (timestamped) — `k`/`j` scroll older/newer. It is
   two journals merged by time: **PROBLEMS** (`FAILED`, `RETRIED`, `DEAD_LETTERED`,
-  `DROPPED`, each with why) and **ACTIVITY** (`QUEUED`, `STARTED`, `FINISHED`, 24 bytes a
-  record), so the lifecycle flood of a busy engine never pushes a failure out. Each
+  `DROPPED`, each with why) and **ACTIVITY** (`QUEUED`, `STARTED`, `FINISHED`, and the
+  2.12 `SNOOZED` that ends a run set aside - it leaves the in-flight gauge and counts as
+  no failure; 24 bytes a record), so the lifecycle flood of a busy engine never pushes a failure out. Each
   journal is sized on its own (`cfg.recent_lines` / `cfg.activity_lines`, at runtime
   `gptps_tui_set_recent`, `tui.recent`, `tui.activity`: 0..4096, 0 = off and freed), and
   what was overwritten before any frame showed it is counted exactly by sequence number

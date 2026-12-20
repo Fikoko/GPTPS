@@ -136,10 +136,21 @@ The 2.12 control plane follows them: `set_task_dispatch_paused`, `cancel_task_it
 it waits. Check `api->struct_size >= offsetof(gptps_api_routines, item_state) + sizeof
 api->item_state` before using any of the three; an older host's table ends before them.
 
+After them come the 2.12 ways for an attempt to end without being spent: `snooze` and
+`ctx_snoozes` (a body runs again later on the same handle), `complete_later` and
+`complete` (a body returns `GPTPS_PENDING` and some other thread ends the attempt), and
+`cancel_ex` (`GPTPS_CANCEL_REQUEUE`: preempt an item and queue it again). Check
+`api->struct_size >= offsetof(gptps_api_routines, cancel_ex) + sizeof api->cancel_ex`
+before using any of the five. All are for in-process bodies: in a `GPTPS_EXEC_OOP` child,
+`snooze` and `complete_later` return `GPTPS_E_INVAL`. An observer meets the new
+`GPTPS_EV_SNOOZED`, which ends a run and not the handle, so it must not count it as
+terminal. A plug-in that ends attempts with `complete` must stop doing so before the
+host's `gptps_shutdown` returns: the engine is freed then, as it is for every routine.
+
 A plug-in that measures something of its own names it under its namespace
 (`mytool.queue_depth`) and gives every value its method; MEASUREMENTS.md has the rules.
 Observers - yours included - must ignore an event kind they do not know: a later engine
-may add one, as 2.5 added `GPTPS_EV_SAMPLE`.
+may add one, as 2.5 added `GPTPS_EV_SAMPLE` and 2.12 `GPTPS_EV_SNOOZED`.
 
 Routines by the version that introduced them: v1.0 `register_task`, `emit_event`,
 `log`, `result_set`, `payload` · v1.1 `register_constraint`, `register_observer` ·
@@ -152,7 +163,8 @@ v1.4 `register_setting` · v1.8 `unregister_task`, `task_exists`, `define_global
 `strerror`, `version`, `set_scheduler_ex` · **2.8** `task_flags` (is a type a
 `GPTPS_TASK_SERVICE`, whose handle has a terminal event per run?), `event_measure` ·
 **2.10** `settings_provisional`, `settings_hold` · **2.12** `ctx_handle`, `ctx_tag`,
-`set_task_dispatch_paused`, `cancel_task_items`, `item_state`.
+`set_task_dispatch_paused`, `cancel_task_items`, `item_state`, `snooze`, `ctx_snoozes`,
+`complete_later`, `complete`, `cancel_ex`.
 
 Deliberately absent, with reasons in the header: engine lifecycle
 (`open`/`shutdown`/`step`), the process-wide `set_allocator`/`set_log_sink`,

@@ -192,6 +192,16 @@ work from elsewhere. If a submitter can outrun your workers, set it and handle
 delayed queue rather than intake, so it is checked against the bound with what is
 parked there counted too: setting the bound also bounds work parked for later.
 
+Two ABI 2.12 shapes sit outside `max_concurrent_tasks`, by design. An attempt whose body
+returned `GPTPS_PENDING` gives its slot back while it waits for `gptps_complete`, since
+freeing the worker thread is the point. So the number of pending attempts is bounded by
+the memory and named-resource budgets they keep reserved, not by the slots. A type that
+pends and declares neither can have as many attempts pending as are submitted. Give it
+a named resource (`gptps_define_resource`) sized to what the downstream can take. A
+snoozed item holds nothing but its own item while it waits, as a retry in backoff does,
+and the engine does not cap how often it snoozes. The body bounds that itself with
+`gptps_ctx_snoozes`.
+
 ## Non-guarantees
 
 Stated so nobody infers them:

@@ -116,7 +116,9 @@ without deadlock or re-entrancy under the lock.
 
 1. **Drain `done`** — release each finished item's budget, then decide its fate
    (ok → free; failed with retries left → a pass-local list, its `RETRIED` buffered;
-   failed & exhausted → `on_failure`).
+   failed & exhausted → `on_failure`; set aside by a snooze or a preempt (ABI 2.12,
+   outcome `GPTPS_SNOOZE`, its `SNOOZED` already emitted) → `delayed`, due when the
+   snooze ends or at once for a preempt, with the same attempt).
 2. **Promote `delayed`** — move the items that are due back to `intake`. `delayed`
    holds everything waiting for a time (a retry's backoff, a REQUEUE cycle, a service
    restart, a constraint's DEFER, a `GPTPS_SUBMIT_NOT_BEFORE` start) in due order, on
@@ -131,7 +133,11 @@ without deadlock or re-entrancy under the lock.
    announced it: its `RETRIED` goes out (step 5) before any pass can admit it, even at
    zero backoff. One already due sets `more`, so the next pass runs at once.
 3. **Enforce deadlines** — flip the cancel flag on any running task past its
-   deadline (cooperative for in-process; the OOP path hard-kills separately).
+   deadline (cooperative for in-process; the OOP path hard-kills separately). Then
+   attempts left pending for `gptps_complete` (ABI 2.12): `pending` is kept in deadline
+   order on the same treap, so this reads its head, and one past its deadline moves to
+   `done` and ends FAILED / `GPTPS_E_TIMEOUT` - O(1) when none is due, however many
+   attempts are pending.
 4. **Admit** — priority-ordered, skip-to-fit, with reservation, holding a slot for
    each due retry from 2b (see §5). Nothing once a shutdown's grace has expired.
 5. **Emit** buffered events with the lock released, then `continue` (re-runs the
@@ -140,6 +146,8 @@ without deadlock or re-entrancy under the lock.
    drain is BOUNDED: `gptps_shutdown` arms a deadline (`limits.shutdown_grace_ms`,
    default 30s, `0` = wait forever), and once it passes, step 3b raises every
    in-flight item's cancel flag so one stuck child cannot hang the host's exit, and
+   ends every pending attempt FAILED / `GPTPS_E_CANCELLED` (they count as in flight:
+   the dispatcher does not exit while any is pending), and
    ends everything still queued or in backoff by its policy (`DEAD_LETTERED`, or
    `DROPPED` under drop, with `GPTPS_E_SHUTDOWN` and `GPTPS_EV_FLAG_SHUTDOWN`). Work in
    `delayed` that is not due until the deadline or after is ended that way at once,
@@ -643,6 +651,23 @@ appends `tag`; the event also appends `deadline_ms`) and through `gptps_ctx_tag`
 `gptps_ctx_handle`, which the host table appends as `ctx_handle` and `ctx_tag`. It is
 copied with the item through every retry, REQUEUE and hand-back, and passed to the
 out-of-process child in `gptps_exec_caps`, so nothing has to look it up.
+
+2.12 also adds three ways for an attempt to end without being spent, each a new
+function, status, event kind or enumerator, and none a new exception to the
+terminal-event invariant. `gptps_snooze` sets the attempt aside for a time
+(`GPTPS_EV_SNOOZED`, then `delayed`). `gptps_complete_later` / `gptps_complete`
+leave it open after the body returns `GPTPS_PENDING`. The item moves from
+`running_items` to `pending` under the lock hold that saw the return, so no
+completion can find it in between. Its slot is given back there and its memory
+and resources at the end. A token is the handle plus a 32-bit generation kept in
+the item, so a stale token is told apart in O(1) through the handle index.
+`gptps_cancel_ex` with `GPTPS_CANCEL_REQUEUE` raises the cancel word with its own
+reason, `CANCEL_PREEMPT`. A stop (`CANCEL_STOP`) may overwrite it; no other raise can.
+`execute()` reads the reason once and turns a preempted attempt into a set-aside one.
+An admitted item that has not started is given back through `done` without an event.
+The host table appends `snooze`, `ctx_snoozes`, `complete_later`, `complete` and
+`cancel_ex`; `gptps_engine_totals` appends `pending`. An item grows by 8 bytes for
+this state (336 on LP64).
 
 ---
 

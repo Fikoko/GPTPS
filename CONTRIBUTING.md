@@ -64,8 +64,14 @@ A plain `FAILED` is per-**attempt** and does NOT close the handle, so `it->start
 alone is not the test — an item whose attempt merely failed is still owed one, and so
 is one parked in `delayed`, whose `started` describes the attempt before. For an
 always-up `GPTPS_TASK_SERVICE` a `FINISHED` closes one run, not the instance, which is
-still owed the `FAILED`/`GPTPS_E_CANCELLED` its stop produces. `terminal_reported()` in
-`src/engine.c` is that rule in code; `tests/test_reconcile.c` enforces it.
+still owed the `FAILED`/`GPTPS_E_CANCELLED` its stop produces. The same goes for ABI
+2.12's set-aside runs: a `GPTPS_EV_SNOOZED` (a snooze or a preempt) ends a run, never the
+handle, and an outcome of `GPTPS_SNOOZE` or `GPTPS_PENDING` is non-terminal, so a path
+that ends a snoozed, preempted or pending item owes it its terminal event like any other.
+They are not exceptions to this rule. `terminal_reported()` in
+`src/engine.c` is that rule in code; `tests/test_reconcile.c` enforces it, and
+`tests/test_snooze.c`, `tests/test_complete.c` and `tests/test_preempt.c` hold the 2.12
+paths to it.
 
 The two documented exceptions are opt-in policies, not licence to add more: a
 `GPTPS_ON_FAILURE_REQUEUE` item stays open while it requeues (a THREADED shutdown closes

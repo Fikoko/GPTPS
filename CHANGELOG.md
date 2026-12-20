@@ -95,6 +95,51 @@ the release version and is documented in `include/gptps.h`.
   admission beside 8x the held work costs the same, and a resume stays O(k log n).
   `tests/test_counts.c` now pauses and resumes dispatch and sweeps types in its random runs.
 
+- **Snooze, external completion and preemption (ABI 2.12).** Three ways for an attempt to
+  end without being spent or ended by its own return. None adds an exception to "every
+  handle reaches exactly one terminal event".
+  - `gptps_snooze(ctx, ms)`: a body returns it to run again on the same handle after
+    `ms`, with no attempt spent and no FAILED or RETRIED. The run ends with the new
+    non-terminal `GPTPS_EV_SNOOZED` (status `GPTPS_SNOOZE`, a status appended after
+    `GPTPS_E_BUSY`). The item waits in `delayed` (`GPTPS_ITEM_DELAYED`, the new
+    `GPTPS_WAIT_SNOOZED`) holding no slot, memory or resource budget, and each run gets
+    a fresh attempt deadline. `gptps_ctx_snoozes(ctx)` counts the snoozes since submit.
+    The engine does not bound them: a body that polls bounds itself with that count, as
+    it would bound a retry loop. A cancel, a removal or a shutdown ends a snoozed item as
+    they end other waiting work. In-process bodies only; services may snooze.
+  - `gptps_complete_later(ctx, &token)` and `gptps_complete(e, token, status, result,
+    len)`: a body takes a token, hands it to something asynchronous and returns the new
+    `GPTPS_PENDING`. Its worker thread and concurrency slot are free at once. Its memory
+    and named-resource reservations stay held until any thread completes the token,
+    because the work is still in flight. The item is `GPTPS_ITEM_PENDING`, counted
+    running, and the appended `gptps_engine_totals.pending` counts these items. The
+    completion emits FINISHED or FAILED on the completing thread and the policy follows.
+    The attempt's deadline still applies, and so do a cancel (synchronous), a removal,
+    `gptps_cancel_task_items(RUNNING)` and the shutdown grace. A late or repeated
+    completion gets `GPTPS_E_NOTFOUND`: a token is the handle plus a generation the item
+    advances each time one is taken, so a token from an earlier attempt can never end a
+    later one. A completion may come before the body has returned. In-process, non-service
+    bodies only. In a THREADED engine whose shutdown grace is set to wait forever, a lost
+    token holds `gptps_shutdown`, as a body that never returns does.
+  - `gptps_cancel_ex(e, h, GPTPS_CANCEL_REQUEUE)`: preemption. It stops the item's
+    current attempt and queues the same handle again, with no terminal event and no
+    attempt spent. A PROGRAM or OOP child is stopped as a cancel stops it. An in-process
+    body is asked to stop cooperatively, and if it returns `GPTPS_OK` anyway, that
+    result stands. A pending attempt is set aside at once. The run ends with
+    `GPTPS_EV_SNOOZED` carrying the new `GPTPS_EV_FLAG_PREEMPTED`. An admitted item that
+    has not started is given back silently, and a waiting one is left as it is. A
+    `gptps_cancel` that follows a preempt wins. With flags 0 the call is `gptps_cancel`.
+  - Plug-ins reach the five through new host-table slots `snooze`, `ctx_snoozes`,
+    `complete_later`, `complete` and `cancel_ex`, after `item_state`.
+  - The bundled observers follow: `gptps_stats` and `gptps_tui` treat a SNOOZED as the
+    end of a run, not of the handle. The dashboard's log names the event, and
+    `gptps_durable_queue` stops counting a set-aside run as in flight.
+- **`tests/test_snooze.c`, `tests/test_complete.c`, `tests/test_preempt.c`** (MANUAL,
+  deterministic, and THREADED races between completion, cancel, the deadline and
+  shutdown, with a per-handle terminal ledger) and **`tests/test_preempt_proc.c`**
+  (POSIX: preempting PROGRAM and OOP children; snooze and completion refused in a child).
+  `tests/test_stats_order.c` runs two snooze lifecycles through every delivery order.
+
 - **`tests/test_tui_term.c` (POSIX):** the live dashboard on a real pty. It covers the
   alternate screen entered and left, the terminal given back on `q`, Ctrl-C, SIGTERM, a
   host's own SIGINT handler and Ctrl-Z under job control, the repaint at `fg`, and RECENT
@@ -123,8 +168,9 @@ the release version and is documented in `include/gptps.h`.
 - **`gptps_xport` sends a `gptps_submit_ext`.** The wire options grew to carry a start
   time and a tag; a caller passing a plain `gptps_submit_options` has those flags
   cleared. Both ends of a link must run this build.
-- **An item is 8 bytes larger** (328 bytes; the tag), so bounded-mode sizes grew a
-  little; `docs/BOUNDED.md` has the new figures (its previous ones were already stale).
+- **An item is 16 bytes larger** (336 bytes on LP64: the tag, and the state snooze,
+  external completion and preemption keep), so bounded-mode sizes grew a little;
+  `docs/BOUNDED.md` has the new figures (its previous ones were already stale).
 - **`tools/gptps_conformance` tests every ABI rung up to 2.12.** Its ladder now has
   rungs at 2.1, 2.8, 2.10 and 2.12.
 
