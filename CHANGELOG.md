@@ -15,6 +15,13 @@ the release version and is documented in `include/gptps.h`.
   The mouse wheel scrolled the terminal instead of the dashboard. A window resize in
   VTE-based terminals such as GNOME Terminal rewrapped and shifted the frame. The last
   frame also stayed in the shell after quit.
+- **A killed dashboard gives the terminal back.** While `gptps_tui_run` runs, SIGINT, SIGTERM,
+  SIGHUP and SIGQUIT (on Windows: Ctrl-C, Ctrl-Break, closing the console) first restore the
+  terminal: the main screen, the cursor and the input mode. The signal then goes where it
+  went before: the host's own handler, or the default, which ends the process as it always
+  did. A signal the host ignores stays ignored. The loop also stops, so a host whose handler
+  does not exit gets `gptps_tui_run` back. Before, Ctrl-C left the shell with no echo and
+  no cursor.
 - **The dashboard spans a wide terminal.** A frame is now fitted to up to 1000 columns
   (1.15.1: 200). On a wider terminal the title bar and the rule under it stopped short of
   the right edge. Memory is unchanged: the rule still caches its first 200 columns and

@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <errno.h>
+#include <signal.h>   /* the live loop gives the terminal back on SIGINT / SIGTERM / SIGHUP / SIGQUIT */
 
 /* GCC 16: no IPA known-bits propagation in this file. MSYS2's gcc 16.2 (x86_64, UCRT)
  * miscompiles it here: at -O3 it cloned rows_marker and, in the clone, used the constant
@@ -5241,6 +5242,109 @@ static size_t term_write(FILE *out, const char *b, size_t n)
 }
 #endif
 
+/* ---- the terminal given back on a signal (Ctrl-C, a kill, the window closed) ----------
+ * While gptps_tui_run runs, SIGINT / SIGTERM / SIGHUP / SIGQUIT (Windows: Ctrl-C, Ctrl-Break,
+ * the console closed) first give the terminal back - the main screen, the cursor, the input
+ * mode - and then go where they went before: the handler the host had (re-raised), or the
+ * default, which ends the process as it always did. 1.15.1 and before left a killed
+ * dashboard's terminal with no echo and no cursor (and, with the alternate screen, on that
+ * screen). A signal the host ignores stays ignored. The loop also stops (sig_hit), so a host
+ * whose handler does not exit gets gptps_tui_run back. One live loop at a time holds these
+ * (statics: the handler can reach nothing else); a second, concurrent loop installs none.
+ * What the handler does is async-signal-safe: write, tcsetattr, sigaction, raise. */
+static volatile sig_atomic_t tui_sig_hit, tui_sig_entered;
+static int tui_sig_on;
+#if !defined(_WIN32)
+static const int TUI_SIGS[4] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT };
+static struct sigaction tui_sig_old[4];
+static volatile sig_atomic_t tui_sig_set[4];
+static int tui_sig_out = -1, tui_sig_wake = -1, tui_sig_tty;
+static struct termios tui_sig_tio;
+static void tui_sig_handler(int sig)
+{
+    static const char back[] = "\x18\x1b[0m\x1b[?25h\x1b[?1049l";   /* CAN: ends a sequence cut mid-frame */
+    int k, e = errno;
+    if (!tui_sig_hit) {
+        tui_sig_hit = 1;
+        if (tui_sig_entered && tui_sig_out >= 0 && write(tui_sig_out, back, sizeof back - 1) < 0) { }
+        if (tui_sig_tty) tcsetattr(STDIN_FILENO, TCSANOW, &tui_sig_tio);
+        if (tui_sig_wake >= 0 && write(tui_sig_wake, "s", 1) < 0) { }   /* the loop: stop */
+    }
+    for (k = 0; k < 4; ++k)
+        if (TUI_SIGS[k] == sig && tui_sig_set[k]) { sigaction(sig, &tui_sig_old[k], NULL); tui_sig_set[k] = 0; }
+    errno = e;
+    raise(sig);                       /* blocked until this returns: then the host's, or the default */
+}
+static void sig_arm(gptps_tui *t)
+{
+    struct sigaction sa;
+    long h = sc_get(&t->wake_h);
+    int k;
+    if (tui_sig_on) return;
+    tui_sig_on = 1; tui_sig_hit = 0; tui_sig_entered = 0;
+    tui_sig_out = fileno(t->cfg.out);
+    tui_sig_wake = h > 0 ? (int)(h - 1) : -1;
+    tui_sig_tty = t->raw_active;
+    if (tui_sig_tty) tui_sig_tio = t->saved_termios;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = tui_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    for (k = 0; k < 4; ++k) sigaddset(&sa.sa_mask, TUI_SIGS[k]);   /* one at a time */
+    for (k = 0; k < 4; ++k) {
+        tui_sig_set[k] = 0;
+        if (sigaction(TUI_SIGS[k], NULL, &tui_sig_old[k]) != 0) continue;
+        if (!(tui_sig_old[k].sa_flags & SA_SIGINFO) && tui_sig_old[k].sa_handler == SIG_IGN) continue;
+        if (sigaction(TUI_SIGS[k], &sa, NULL) == 0) tui_sig_set[k] = 1;
+    }
+}
+static void sig_disarm(gptps_tui *t)
+{
+    int k;
+    (void)t;
+    if (!tui_sig_on) return;
+    for (k = 0; k < 4; ++k)
+        if (tui_sig_set[k]) { tui_sig_set[k] = 0; sigaction(TUI_SIGS[k], &tui_sig_old[k], NULL); }
+    tui_sig_wake = -1; tui_sig_on = 0;
+}
+#else
+static HANDLE tui_sig_wake_ev;
+static DWORD tui_sig_out_mode, tui_sig_in_mode;
+static UINT tui_sig_cp;
+static int tui_sig_has_out, tui_sig_has_in;
+static BOOL WINAPI tui_sig_ctrl(DWORD type)
+{
+    static const char back[] = "\x18\x1b[0m\x1b[?25h\x1b[?1049l";   /* CAN: ends a sequence cut mid-frame */
+    DWORD w;
+    if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT && type != CTRL_CLOSE_EVENT) return FALSE;
+    if (!tui_sig_hit) {
+        tui_sig_hit = 1;
+        if (tui_sig_entered) WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), back, (DWORD)(sizeof back - 1), &w, NULL);
+        if (tui_sig_has_out) SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), tui_sig_out_mode);
+        if (tui_sig_has_in) SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), tui_sig_in_mode);
+        if (tui_sig_cp) SetConsoleOutputCP(tui_sig_cp);
+        if (tui_sig_wake_ev) SetEvent(tui_sig_wake_ev);   /* the loop: stop */
+    }
+    return FALSE;                     /* on to the host's handler, or the default (the process ends) */
+}
+static void sig_arm(gptps_tui *t)
+{
+    if (tui_sig_on) return;
+    tui_sig_on = 1; tui_sig_hit = 0; tui_sig_entered = 0;
+    tui_sig_wake_ev = sc_get(&t->wake_h) ? t->wake_ev : NULL;
+    tui_sig_has_out = t->modes_saved; tui_sig_out_mode = t->saved_out_mode;
+    tui_sig_has_in = t->in_mode_saved; tui_sig_in_mode = t->saved_in_mode;
+    tui_sig_cp = t->saved_cp;
+    if (!SetConsoleCtrlHandler(tui_sig_ctrl, TRUE)) tui_sig_on = 0;
+}
+static void sig_disarm(gptps_tui *t)
+{
+    (void)t;
+    if (!tui_sig_on) return;
+    SetConsoleCtrlHandler(tui_sig_ctrl, FALSE);
+    tui_sig_wake_ev = NULL; tui_sig_on = 0;
+}
+#endif
+
 /* The size, stored only when it changed, and then under rmu: a host's render on another
  * thread reads it while it formats (the loop, its only writer, reads it unlocked). */
 static int term_size_set(gptps_tui *t, int c, int r)
@@ -5402,6 +5506,7 @@ void gptps_tui_run(gptps_tui *t)
     }
     mu_lock(&t->mu); t->run_on = 1; mu_unlock(&t->mu);   /* ARM: a view while it runs, idle or not */
     term_enable(t);
+    sig_arm(t);                         /* a Ctrl-C gives the terminal back first */
     for (;;) {
         int q, md, dirty, paint, eof = 0, rz = 0, w;
         uint32_t rms;
@@ -5409,7 +5514,7 @@ void gptps_tui_run(gptps_tui *t)
         long ms;
         mu_lock(&t->mu); q = t->quit; md = t->mode; rms = t->cfg.refresh_ms; gen = t->gen; dirty = t->dirty;
         lost = t->h_trunc + t->h_nomem; mu_unlock(&t->mu);
-        if (q) break;
+        if (q || tui_sig_hit) break;     /* tui_sig_hit: a signal, the terminal already given back */
         now = TUI_NOW_MS();
         if (sc_get(&t->wake_req)) { sc_set(&t->wake_req, 0); resized |= 2; }   /* gptps_tui_wake: look again */
         paint = first || kp || resized;
@@ -5452,9 +5557,11 @@ void gptps_tui_run(gptps_tui *t)
                 olen = frame_diff(fb.b, first ? NULL : pv.b, full, ob + (first ? sizeof TUI_ENTER - 1 : 0))
                      + (first ? sizeof TUI_ENTER - 1 : 0);
                 if (olen) wrote = term_write(t->cfg.out, ob, olen);
+                if (first) tui_sig_entered = 1;   /* on the alternate screen: a signal leaves it */
             } else {                            /* no room to build it: the frame as it is, in pieces */
                 fputs(first ? TUI_ENTER "\x1b[H" : "\x1b[H", t->cfg.out);
                 fputs(fb.b, t->cfg.out); fputs("\x1b[J", t->cfg.out); fflush(t->cfg.out);
+                if (first) tui_sig_entered = 1;
                 wrote = n;
             }
             mu_lock(&t->mu);
@@ -5503,7 +5610,8 @@ void gptps_tui_run(gptps_tui *t)
             }
         }
     }
-    {
+    sig_disarm(t);
+    if (!tui_sig_hit) {                 /* a signal's handler already did this */
         static const char show[] = "\x1b[?25h\x1b[?1049l";   /* show the cursor, back to the main screen */
         term_write(t->cfg.out, show, sizeof show - 1);
     }
