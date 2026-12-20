@@ -112,18 +112,28 @@
  * now, and a shed-late constraint (addons/gptps_sched) can then refuse it. Moving the
  * wall clock between the two runs moves the due time with it.
  *
- * Body, little-endian, 40 bytes; a reader takes the first 40 of a longer one, so a
+ * A start time (GPTPS_SUBMIT_NOT_BEFORE, ABI 2.12) is journaled the same way, on the
+ * wall clock: a record recovered before its start waits for what is left of it, and
+ * one whose start passed while the host was down starts at once.
+ *
+ * Body, little-endian, 48 bytes; a reader takes the first 40 of a longer one, so a
  * later version may append:
  *   [u32 flags][i32 priority][u32 timeout_s][u32 max_retries][u32 backoff_s]
- *   [u32 on_failure][u32 timeout_ms][u32 reserved = 0][u64 due, wall-clock ms] */
-#define DQ_OPTS_LEN   40u
-#define DQ_OPTS_KNOWN (GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_POLICY | GPTPS_SUBMIT_TIMEOUT_MS | GPTPS_SUBMIT_DEADLINE)
+ *   [u32 on_failure][u32 timeout_ms][u32 reserved = 0][u64 due, wall-clock ms]
+ *   [u64 start, wall-clock ms]  (since ABI 2.12; a 40-byte body has no start)
+ * A build from before the start was journaled reads the first 40 and masks the flag
+ * it does not know, so it recovers the record to start at once rather than misread it. */
+#define DQ_OPTS_LEN   40u         /* the least a reader takes */
+#define DQ_OPTS_OUT   48u         /* what this build writes */
+#define DQ_OPTS_KNOWN (GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_POLICY | GPTPS_SUBMIT_TIMEOUT_MS | \
+                       GPTPS_SUBMIT_DEADLINE | GPTPS_SUBMIT_NOT_BEFORE)
 typedef struct {
     uint32_t flags;           /* GPTPS_SUBMIT_* this record applies; 0 = no options */
     int32_t  priority;
     uint32_t timeout_s, max_retries, backoff_s, on_failure;
     uint32_t timeout_ms;
     uint64_t due_wall_ms;     /* GPTPS_SUBMIT_DEADLINE: when it is due, wall clock */
+    uint64_t start_wall_ms;   /* GPTPS_SUBMIT_NOT_BEFORE: when it may start, wall clock */
 } dq_opts;
 
 typedef struct {
@@ -249,13 +259,23 @@ static void opts_take(dq_opts *o, const gptps_submit_options *in, uint64_t now_w
     o->timeout_ms  = in->timeout_ms;
     if (o->flags & GPTPS_SUBMIT_DEADLINE)   /* saturate: a huge "due in" stays latest */
         o->due_wall_ms = (in->deadline_in_ms > UINT64_MAX - now_wall) ? UINT64_MAX : now_wall + in->deadline_in_ms;
+    /* The start lives in a gptps_submit_ext, which begins with `in`: only a struct_size
+     * that covers it says the caller's struct is one (see gptps_submit_ext). */
+    if (in->struct_size < offsetof(gptps_submit_ext, not_before_in_ms) + sizeof(uint64_t))
+        o->flags &= ~(uint32_t)GPTPS_SUBMIT_NOT_BEFORE;
+    if (o->flags & GPTPS_SUBMIT_NOT_BEFORE) {
+        uint64_t nb = ((const gptps_submit_ext *)(const void *)in)->not_before_in_ms;
+        o->start_wall_ms = (nb > UINT64_MAX - now_wall) ? UINT64_MAX : now_wall + nb;
+    }
 }
 
-/* Back into the engine's form, against the wall clock of THIS run. */
-static void opts_give(const dq_opts *o, gptps_submit_options *out, uint64_t now_wall)
+/* Back into the engine's form, against the wall clock of THIS run. A gptps_submit_ext,
+ * so a start comes back with the rest; pass &out->base. */
+static void opts_give(const dq_opts *o, gptps_submit_ext *ext, uint64_t now_wall)
 {
-    memset(out, 0, sizeof *out);
-    out->struct_size = sizeof *out;
+    gptps_submit_options *out = &ext->base;
+    memset(ext, 0, sizeof *ext);
+    out->struct_size = sizeof *ext;
     out->flags       = o->flags;
     out->priority    = o->priority;
     out->policy.struct_size            = sizeof out->policy;
@@ -265,6 +285,7 @@ static void opts_give(const dq_opts *o, gptps_submit_options *out, uint64_t now_
     out->policy.on_failure             = (gptps_on_failure)o->on_failure;
     out->timeout_ms  = o->timeout_ms;
     out->deadline_in_ms = (o->due_wall_ms > now_wall) ? o->due_wall_ms - now_wall : 0u;   /* late: due now */
+    ext->not_before_in_ms = (o->start_wall_ms > now_wall) ? o->start_wall_ms - now_wall : 0u; /* passed: now */
 }
 
 static void opts_encode(unsigned char *b, const dq_opts *o)
@@ -273,15 +294,20 @@ static void opts_encode(unsigned char *b, const dq_opts *o)
     put32(b + 8, o->timeout_s); put32(b + 12, o->max_retries); put32(b + 16, o->backoff_s);
     put32(b + 20, o->on_failure); put32(b + 24, o->timeout_ms); put32(b + 28, 0);
     put64(b + 32, o->due_wall_ms);
+    put64(b + 40, o->start_wall_ms);
 }
 
-static void opts_decode(dq_opts *o, const unsigned char *b)
+/* `n` >= DQ_OPTS_LEN: the body's length, which says whether it carries a start. */
+static void opts_decode(dq_opts *o, const unsigned char *b, size_t n)
 {
     o->flags = get32(b) & DQ_OPTS_KNOWN;   /* a later version's flags: not ours to apply */
     o->priority = (int32_t)get32(b + 4);
     o->timeout_s = get32(b + 8); o->max_retries = get32(b + 12); o->backoff_s = get32(b + 16);
     o->on_failure = get32(b + 20); o->timeout_ms = get32(b + 24);
     o->due_wall_ms = get64(b + 32);
+    o->start_wall_ms = 0;
+    if (n >= DQ_OPTS_OUT) o->start_wall_ms = get64(b + 40);
+    else o->flags &= ~(uint32_t)GPTPS_SUBMIT_NOT_BEFORE;   /* a flag with no start behind it */
 }
 
 /* fsync the directory holding `path` so a rename of a file in it is durable. */
@@ -518,7 +544,7 @@ static int write_durable(gptps_dq *dq, dq_waiter *w, char type, uint64_t seq,
                          const char *name, const void *payload, size_t plen, const dq_opts *o)
 {
     apx_off start;
-    unsigned char ob[DQ_OPTS_LEN];
+    unsigned char ob[DQ_OPTS_OUT];
     if (!dq->fp || dq->broken) return -2;   /* see "a broken queue" */
     /* Seek to EOF before sampling the rollback point. C99 leaves an append
      * stream's initial position implementation-defined and the Windows CRT
@@ -545,7 +571,7 @@ static int write_durable_batch(gptps_dq *dq, dq_waiter *w, const gptps_dq_item *
 {
     apx_off start;
     size_t i;
-    unsigned char ob[DQ_OPTS_LEN];
+    unsigned char ob[DQ_OPTS_OUT];
     if (o && o->flags) opts_encode(ob, o);
     if (!dq->fp || dq->broken) return -2;
     apx_fseek(dq->fp, 0, SEEK_END);   /* see write_durable */
@@ -926,7 +952,7 @@ static int apply_rec(gptps_dq *dq, const dq_raw *r)
     case 'S': rc->inflight = 1; break;
     case 'F': rc->inflight = 0; rc->crashes = 0; break;
     case 'K': if (r->plen == 4 && r->nlen == 0) rc->crashes = get32(r->body); break;
-    case 'O': if (r->plen >= DQ_OPTS_LEN && r->nlen == 0) opts_decode(&rc->opts, r->body); break;
+    case 'O': if (r->plen >= DQ_OPTS_LEN && r->nlen == 0) opts_decode(&rc->opts, r->body, r->plen); break;
     default: break;                          /* a later version's type: skip it */
     }
     return 0;
@@ -1163,7 +1189,7 @@ static gptps_status do_rewrite(gptps_dq *dq, int *replaced)
     apx_mutex_lock(&dq->smu);         /* waiter_state below; nothing can change it now */
     for (i = 0; i < dq->n; ++i) {
         const dq_rec *rc = &dq->recs[i];
-        unsigned char kb[4], ob[DQ_OPTS_LEN];
+        unsigned char kb[4], ob[DQ_OPTS_OUT];
         if (rc->done) continue;
         /* A submit still finishing up is written only if its 'P' became durable, and a
          * record whose retraction did is gone already: the file agrees with what those
@@ -1257,9 +1283,9 @@ static gptps_status resubmit(gptps_dq *dq, dq_rec *rc)
     gptps_status st;
     if (map_reserve(dq, 1) != 0) return GPTPS_E_NOMEM;
     if (rc->opts.flags) {             /* journaled with options: they come back with it */
-        gptps_submit_options so;
+        gptps_submit_ext so;
         opts_give(&rc->opts, &so, dq_wall_ms());
-        st = gptps_submit_ex(dq->e, rc->name, rc->payload, rc->len, &so, &h);
+        st = gptps_submit_ex(dq->e, rc->name, rc->payload, rc->len, &so.base, &h);
     } else {
         st = gptps_submit(dq->e, rc->name, rc->payload, rc->len, &h);
     }

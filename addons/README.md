@@ -216,7 +216,9 @@ anything a prior run left pending.
   due time is journaled on the **wall clock**, since the engine's clock does not outlive
   the process, and recovery turns it back into "due in N ms" — an item whose due time
   passed while the host was down comes back due now, where `gptps_sched_shed_late` can
-  refuse it. Journals stay readable both ways: one written without options recovers as
+  refuse it. A start time (`GPTPS_SUBMIT_NOT_BEFORE`, passed in a `gptps_submit_ext`)
+  is journaled the same way: recovered before its start, a record waits for what is
+  left of it. Journals stay readable both ways: one written without options recovers as
   before, and an older build skips the options and recovers the work.
 - **Journaling does not stall the engine.** Only the submitting thread waits for the
   disk: no lock the engine's threads need is held across the fsync, and submits made at

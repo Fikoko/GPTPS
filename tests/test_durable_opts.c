@@ -17,6 +17,10 @@
  *     write it - recovers with none.
  *  5) gptps_dq_submit_batch_ex journals the batch's options for every item.
  *  6) An undersized options struct is refused before anything is written.
+ *  7) A start time (GPTPS_SUBMIT_NOT_BEFORE, ABI 2.12, from a gptps_submit_ext) is
+ *     journaled on the wall clock: a record recovered before its start waits for what
+ *     is left of it - restart after restart - and one whose start passed while the
+ *     host was down runs at once.
  */
 #if !defined(_WIN32)
 #  define _POSIX_C_SOURCE 200809L
@@ -87,6 +91,24 @@ static gptps *open_engine(void)
     CHECK(gptps_register_task(e, &d) == GPTPS_OK);
     CHECK(gptps_set_scheduler(e, spy, NULL) == GPTPS_OK);
     return e;
+}
+
+static gptps_submit_ext start_in(uint64_t ms)
+{
+    gptps_submit_ext x;
+    memset(&x, 0, sizeof x);
+    x.base.struct_size = sizeof x;
+    x.base.flags = GPTPS_SUBMIT_NOT_BEFORE;
+    x.not_before_in_ms = ms;
+    return x;
+}
+
+static uint64_t parked(gptps *e)
+{
+    gptps_engine_totals t;
+    memset(&t, 0, sizeof t); t.struct_size = sizeof t;
+    CHECK(gptps_engine_counts(e, &t) == GPTPS_OK);
+    return t.delayed;
 }
 
 static void reset_seen(void)
@@ -165,7 +187,15 @@ int main(void)
         t = 'o';
         CHECK(gptps_dq_submit_ex(dq, "ok", &t, 1, &old, NULL) == GPTPS_OK);
     }
-    CHECK(gptps_dq_pending(dq) == 7);
+    {   /* 7) one starts in ten minutes, one in a millisecond - long gone by run 3 */
+        gptps_submit_ext x = start_in(600000);
+        t = 's';
+        CHECK(gptps_dq_submit_ex(dq, "ok", &t, 1, &x.base, NULL) == GPTPS_OK);
+        x = start_in(1);
+        t = 'p';
+        CHECK(gptps_dq_submit_ex(dq, "ok", &t, 1, &x.base, NULL) == GPTPS_OK);
+    }
+    CHECK(gptps_dq_pending(dq) == 9);
     CHECK(gptps_shutdown(e) == GPTPS_OK);               /* unstepped: stays pending */
     gptps_dq_close(dq);
 
@@ -173,7 +203,7 @@ int main(void)
      * the compaction for run 3 to see them */
     e = open_engine();
     dq = gptps_dq_open(e, JOURNAL); CHECK(dq != NULL);
-    CHECK(gptps_dq_pending(dq) == 7);
+    CHECK(gptps_dq_pending(dq) == 9);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
     gptps_dq_close(dq);
 
@@ -181,7 +211,7 @@ int main(void)
     reset_seen();
     e = open_engine();
     dq = gptps_dq_open(e, JOURNAL); CHECK(dq != NULL);
-    CHECK(gptps_dq_recover(dq) == 7);
+    CHECK(gptps_dq_recover(dq) == 9);
     drain(e);
 
     /* 1) and 3): priority and what is left of the due time */
@@ -198,7 +228,21 @@ int main(void)
     CHECK(left_about('x', 300000) && left_about('y', 300000));
     CHECK(g_seen['o'] && g_prio['o'] == 2 && g_dl['o'] == 0);
     CHECK(g_runs['a'] == 1 && g_runs['l'] == 1 && g_runs['n'] == 1 && g_runs['x'] == 1 && g_runs['y'] == 1);
-    CHECK(gptps_dq_pending(dq) == 0);
+    /* 7) the start: the passed one ran, the other still waits, holding nothing */
+    CHECK(g_runs['p'] == 1);
+    CHECK(g_runs['s'] == 0 && !g_seen['s']);
+    CHECK(parked(e) == 1);
+    CHECK(gptps_dq_pending(dq) == 1);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);               /* ends it GPTPS_E_SHUTDOWN: kept */
+    gptps_dq_close(dq);
+
+    /* run 4: still before its start, it waits again */
+    reset_seen();
+    e = open_engine();
+    dq = gptps_dq_open(e, JOURNAL); CHECK(dq != NULL);
+    CHECK(gptps_dq_recover(dq) == 1);
+    drain(e);
+    CHECK(g_runs['s'] == 0 && parked(e) == 1);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
     gptps_dq_close(dq);
     remove(JOURNAL);

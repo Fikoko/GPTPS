@@ -22,6 +22,11 @@ the release version and is documented in `include/gptps.h`.
   more: `gptps_dead_letter` embeds it by value with fields after it. Options added from
   now on go in `gptps_submit_ext`, which starts with a `gptps_submit_options`, so
   `gptps_submit_ex`'s signature and the host table are unchanged.
+- **`gptps_durable_queue` journals the start time** on the wall clock, as it does a due
+  time: a record recovered before its start waits for what is left of it, and one whose
+  start passed while the host was down starts at once. The options record grows from
+  40 to 48 bytes; older builds read the first 40, ignore the flag and recover the work to
+  start at once.
 - **`tests/test_not_before.c`** (start time: order, cancel, depth bound, shutdown
   hand-back and re-drive, MANUAL and THREADED) and **`tests/test_delayed_perf.c`**, a
   complexity gate: a dispatcher pass over 8x the parked work costs the same, and parking

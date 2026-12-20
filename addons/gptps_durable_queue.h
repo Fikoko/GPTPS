@@ -185,7 +185,11 @@ gptps_status gptps_dq_submit(gptps_dq *dq, const char *task_name,
  * This run's engine gets `opts` exactly as given. GPTPS_E_INVAL, before anything is
  * written, for an `opts` smaller than gptps_submit_ex accepts. A journal with options
  * still opens in a build without this call: it skips them and recovers the work as
- * gptps_dq_submit journaled it. */
+ * gptps_dq_submit journaled it.
+ * A start time (GPTPS_SUBMIT_NOT_BEFORE, ABI 2.12 - pass a gptps_submit_ext's &base)
+ * is journaled on the wall clock too: a record recovered before its start waits for
+ * what is left of it, and one whose start passed while the host was down starts at
+ * once. An older build recovers such a record to start at once. */
 gptps_status gptps_dq_submit_ex(gptps_dq *dq, const char *task_name, const void *payload,
                                 size_t len, const gptps_submit_options *opts,
                                 gptps_handle *out_handle);
