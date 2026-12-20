@@ -670,7 +670,9 @@ gptps_xport_close(xp);                                      /* graceful drain */
 
 `gptps_xport_open(n, handler, ud)` still gives you the bare-handler transport (no engine
 in the worker) for plain crash-isolated RPC. Watch either with `gptps_stats`: install it
-from the `child_init` hook and each worker keeps its own counters.
+from the `child_init` hook and each worker keeps its own counters. Set
+`xc.respawn_max` and a worker that crashes is replaced after a backoff (requests it held
+still fail with `GPTPS_E_IO`; they are never resent).
 
 **Going cross-machine is not a socket swap, and `addons/gptps_remote` says why.** It is the
 wire *codec* — versioned header, fixed big-endian byte order, a request id, stable status

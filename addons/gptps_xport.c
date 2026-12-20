@@ -25,16 +25,37 @@
  * it exits. open_ex reads every hello before it starts a reader or returns, so a
  * worker whose setup failed fails the open instead of leaving a dead link behind.
  *
- * PARENT: submit() registers a pending record under the link's pmu (bounded by
- * max_in_flight -> E_FULL), writes the frame under the link's wmu, and either waits
- * on the link's condvar (blocking) or returns (async). The reader thread reads
- * replies, matches them by id, and completes the record: fills + broadcasts for a
- * blocking waiter, or invokes the callback for an async one. On EOF/error it marks
- * the link dead and fails every outstanding record with E_IO.
+ * PARENT: submit() appends a pending record to the link's list under pmu (bounded
+ * by max_in_flight -> E_FULL), writes the frame under the link's wmu, and either
+ * waits on the record's own condvar (blocking) or returns (async). The reader thread
+ * reads replies, matches them by id, and completes the record: fills + signals that
+ * one waiter, or invokes the callback for an async one. On EOF/error it marks the
+ * link dead and fails every outstanding record with E_IO.
+ *   Matching walks the list from its oldest record. Records are appended at the tail,
+ * so the reply a link sends next - in handler mode always, in engine mode whenever
+ * work finishes in roughly the order it came - is at or near the head: O(1) per
+ * reply, not O(in flight). A hash keyed by id would make the out-of-order case O(1)
+ * too, but would cost a table sized by max_in_flight, which a caller may set to
+ * anything; the list costs nothing beyond the records themselves.
+ *   A blocking waiter waits on a condvar of its own, not one per link: a completion
+ * wakes the one thread it is for, where a broadcast woke every blocked submitter on
+ * the link to re-check and sleep again - O(waiters) wakeups per reply.
+ *
+ * RESPAWN (opt-in, gptps_xport_config.respawn_max): a SPAWNER process is forked
+ * first, before any worker or thread. It stays single-threaded, so it can still
+ * fork safely when the parent cannot; it forks each replacement worker from its
+ * open-time image and passes the new link back with SCM_RIGHTS. A dead link's reader
+ * waits out a backoff, asks for a replacement, reads its hello like open does, and
+ * installs it in the same slot under a new link generation (see send_request for
+ * why a generation). The spawner reaps its own children and, when close() ends it,
+ * reports to the parent those that did not exit cleanly, so their exits reach the
+ * host's log sink like the first workers' do.
  *
  * Locks: wmu (frame writes) and pmu (pending list + liveness) are never held at the
  * same time by anyone, and cursor_lock (rotation) is never held while acquiring
- * either. The reader takes pmu only. A callback runs with no lock held.
+ * either. The reader takes pmu only - and wmu to install a replacement link. zmu
+ * (the spawner's socket) is taken with none of the others held. A callback runs with
+ * no lock held.
  *
  * WORKER, engine mode: the main thread reads requests and gptps_submit()s them to
  * the worker's own engine, recording handle -> request id. An OBSERVER on that
@@ -74,7 +95,9 @@ typedef int gptps_xport_unavailable_on_win32;
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>     /* kill: a replacement still in setup when close begins */
 #include <sys/socket.h>
+#include <sys/uio.h>    /* struct iovec: SCM_RIGHTS */
 #include <sys/wait.h>
 
 #ifndef MSG_NOSIGNAL
@@ -248,7 +271,8 @@ static int send_hello(int fd, gptps_status st, uint32_t step, uint32_t index)
 }
 
 /* Read worker `i`'s hello. 0: ready. -1: not, with why in msg. */
-static int read_hello(int fd, size_t i, const gptps_xport_config *cfg, char *msg, size_t cap)
+static int read_hello(int fd, size_t i, const gptps_xport_config *cfg, const char *outcome,
+                      char *msg, size_t cap)
 {
     uint32_t f[4];
     const char *what;
@@ -256,13 +280,11 @@ static int read_hello(int fd, size_t i, const gptps_xport_config *cfg, char *msg
     gptps_status st;
     if (sock_read_all(fd, f, sizeof f) != 0) {
         snprintf(msg, cap, "gptps_xport: worker %lu exited before it was set up "
-                 "(gptps_xport_close reports how); the transport was not opened",
-                 (unsigned long)i);
+                 "(gptps_xport_close reports how); %s", (unsigned long)i, outcome);
         return -1;
     }
     if (f[0] != XP_HELLO_MAGIC) {
-        snprintf(msg, cap, "gptps_xport: worker %lu sent no hello; the transport was not opened",
-                 (unsigned long)i);
+        snprintf(msg, cap, "gptps_xport: worker %lu sent no hello; %s", (unsigned long)i, outcome);
         return -1;
     }
     st = (gptps_status)(int32_t)f[1];
@@ -278,8 +300,8 @@ static int read_hello(int fd, size_t i, const gptps_xport_config *cfg, char *msg
     case XP_STEP_INIT:     what = "child_init_ex"; break;
     default:               what = "its setup"; break;
     }
-    snprintf(msg, cap, "gptps_xport: worker %lu could not be set up: %s returned %s (%d); "
-             "the transport was not opened", (unsigned long)i, what, gptps_strerror(st), (int)st);
+    snprintf(msg, cap, "gptps_xport: worker %lu could not be set up: %s returned %s (%d); %s",
+             (unsigned long)i, what, gptps_strerror(st), (int)st, outcome);
     return -1;
 }
 
@@ -548,6 +570,162 @@ static void worker_engine_main(int fd, const gptps_xport_config *cfg)
 }
 
 /* ============================================================================
+ * SPAWNER (respawn only; runs in its own forked process, never returns)
+ * ==========================================================================*/
+/* Requests, parent -> spawner: [u32 op][u32 pad][i64 pid].
+ * SPAWN answers [i32 ok][u32 pad][i64 pid], with the parent's end of the new link
+ * attached (SCM_RIGHTS) when ok. KILL has no answer: close() sends it and must not
+ * wait on it. When the parent's side closes, the spawner waits for its children and
+ * sends the report: [u32 n][u32 more] then n x [i64 pid][i32 wait status][u32 pad]
+ * - the children that did not exit cleanly, the first XP_SPAWN_REPORT of them, and
+ * how many more. */
+#define XP_OP_SPAWN     1u
+#define XP_OP_KILL      2u
+#define XP_SPAWN_REPORT 32u
+
+typedef struct { uint32_t op, pad; int64_t pid; } spawn_req;
+typedef struct { int32_t ok; uint32_t pad; int64_t pid; } spawn_ans;
+typedef struct { int64_t pid; int32_t st; uint32_t pad; } spawn_exit;
+
+static int send_fd(int s, const void *data, size_t len, int fd)
+{
+    struct msghdr msg;
+    struct iovec iov;
+    union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
+    struct cmsghdr *c;
+    ssize_t w;
+    memset(&msg, 0, sizeof msg); memset(&u, 0, sizeof u);
+    iov.iov_base = (void *)(uintptr_t)data; iov.iov_len = len;
+    msg.msg_iov = &iov; msg.msg_iovlen = 1;
+    msg.msg_control = u.buf; msg.msg_controllen = sizeof u.buf;
+    c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof fd);
+    do { w = sendmsg(s, &msg, MSG_NOSIGNAL); } while (w < 0 && errno == EINTR);
+    if (w < 0) return -1;
+    /* The descriptor travelled with the first byte; the rest, if the call was cut
+     * short, goes as plain bytes. */
+    return (size_t)w == len ? 0 : sock_write_all(s, (const char *)data + w, len - (size_t)w);
+}
+
+/* Read `len` bytes, the first of which may carry a descriptor: *fd gets it, or -1. */
+static int recv_fd(int s, void *data, size_t len, int *fd)
+{
+    struct msghdr msg;
+    struct iovec iov;
+    union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
+    struct cmsghdr *c;
+    ssize_t r;
+    *fd = -1;
+    memset(&msg, 0, sizeof msg); memset(&u, 0, sizeof u);
+    iov.iov_base = data; iov.iov_len = len;
+    msg.msg_iov = &iov; msg.msg_iovlen = 1;
+    msg.msg_control = u.buf; msg.msg_controllen = sizeof u.buf;
+    do { r = recvmsg(s, &msg, 0); } while (r < 0 && errno == EINTR);
+    if (r <= 0) return -1;
+    for (c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
+            memcpy(fd, CMSG_DATA(c), sizeof *fd);
+    if ((size_t)r < len && sock_read_all(s, (char *)data + r, len - (size_t)r) != 0) {
+        if (*fd >= 0) { close(*fd); *fd = -1; }
+        return -1;
+    }
+    return 0;
+}
+
+typedef struct {
+    pid_t      *kids;        /* children not yet reaped: only these may be killed, so a
+                              * pid the kernel has handed to someone else never is */
+    size_t      n, cap;
+    spawn_exit  bad[XP_SPAWN_REPORT];
+    uint32_t    nbad, more;
+} spawner_state;
+
+static void spawner_note(spawner_state *z, pid_t pid, int st)
+{
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return;
+    if (z->nbad < XP_SPAWN_REPORT) {
+        z->bad[z->nbad].pid = (int64_t)pid; z->bad[z->nbad].st = (int32_t)st; z->bad[z->nbad].pad = 0;
+        z->nbad += 1;
+    } else {
+        z->more += 1;
+    }
+}
+
+/* Reap children. `block`: wait for every one (the end); else only those already gone. */
+static void spawner_reap(spawner_state *z, int block)
+{
+    size_t i = 0;
+    while (i < z->n) {
+        int st = 0;
+        pid_t r;
+        while ((r = waitpid(z->kids[i], &st, block ? 0 : WNOHANG)) < 0 && errno == EINTR) { }
+        if (r == z->kids[i] || r < 0) {        /* gone (r < 0: not ours to wait for) */
+            if (r == z->kids[i]) spawner_note(z, r, st);
+            z->kids[i] = z->kids[--z->n];
+        } else {
+            ++i;
+        }
+    }
+}
+
+static void spawner_main(int cfd, const gptps_xport_config *cfg, int engine_mode)
+{
+    spawner_state z;
+    memset(&z, 0, sizeof z);
+    for (;;) {
+        spawn_req q;
+        spawner_reap(&z, 0);
+        if (sock_read_all(cfd, &q, sizeof q) != 0) break;   /* the parent closed: finish */
+        if (q.op == XP_OP_KILL) {
+            size_t i;
+            for (i = 0; i < z.n; ++i)
+                if ((int64_t)z.kids[i] == q.pid) { kill(z.kids[i], SIGKILL); break; }
+        } else if (q.op == XP_OP_SPAWN) {
+            spawn_ans a;
+            int sp[2], sent;
+            pid_t pid = -1;
+            memset(&a, 0, sizeof a);
+            if (z.n == z.cap) {
+                size_t nc = z.cap ? z.cap * 2 : 8;
+                pid_t *nk = (pid_t *)realloc(z.kids, nc * sizeof *nk);
+                if (nk) { z.kids = nk; z.cap = nc; }
+            }
+            if (z.n < z.cap && socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) {
+                set_nosigpipe(sp[0]); set_nosigpipe(sp[1]);
+                pid = fork();
+                if (pid == 0) {
+                    /* the replacement: keep only its end of the new link */
+                    close(cfd); close(sp[0]);
+                    free(z.kids);
+                    if (engine_mode) worker_engine_main(sp[1], cfg);    /* never returns */
+                    else             worker_handler_main(sp[1], cfg->run, cfg->user_data);
+                }
+                close(sp[1]);
+                if (pid > 0) z.kids[z.n++] = pid;
+                else         close(sp[0]);
+            }
+            a.ok = pid > 0; a.pid = (int64_t)pid;
+            if (pid > 0) { sent = send_fd(cfd, &a, sizeof a, sp[0]); close(sp[0]); }
+            else         sent = sock_write_all(cfd, &a, sizeof a);
+            if (sent != 0) break;
+        } else {
+            break;                                           /* not a frame this binary wrote */
+        }
+    }
+    /* Every link the parent had is closed by now, so a child still running is
+     * draining toward its exit (or was killed above): wait for each, then report. */
+    spawner_reap(&z, 1);
+    {   uint32_t hdr[2];
+        hdr[0] = z.nbad; hdr[1] = z.more;
+        if (sock_write_all(cfd, hdr, sizeof hdr) == 0 && z.nbad)
+            sock_write_all(cfd, z.bad, z.nbad * sizeof z.bad[0]); }
+    free(z.kids);
+    close(cfd);
+    _exit(0);
+}
+
+/* ============================================================================
  * PARENT
  * ==========================================================================*/
 typedef struct pending {
@@ -555,6 +733,7 @@ typedef struct pending {
     struct pending  *next;
     int              is_async;
     /* blocking: lives on the submitter's stack; completed under pmu */
+    apx_cond         cv;        /* signalled once, when `done` is set: this waiter's alone */
     int              done;
     gptps_status     io;        /* GPTPS_OK: answered; GPTPS_E_IO: link died */
     int32_t          st;
@@ -590,17 +769,28 @@ static void complete_async(pending *p, gptps_status io, gptps_status st, const v
 }
 
 typedef struct {
-    pid_t       pid;
+    pid_t       pid;             /* the worker on this slot now (for messages) */
+    pid_t       child_pid;       /* the first one, open's own child: close() reaps it; a
+                                  * replacement is the spawner's child, reaped there */
     int         fd;              /* parent side of the socketpair; closed in close() */
     apx_mutex   wmu;             /* serialises request frames */
     apx_mutex   pmu;             /* pending list, npend, dead */
-    apx_cond    pcv;             /* broadcast on every completion */
-    pending    *pend;
+    apx_cond    pcv;             /* close() wakes a reader waiting out a respawn backoff */
+    pending    *pend;            /* oldest first: replies mostly come in this order */
+    pending    *pend_tail;       /* where a new record goes: O(1) append */
     uint32_t    npend;
     int         dead;            /* link retired: reader has failed everything outstanding */
     int         closing;         /* under pmu: gptps_xport_close has begun; an EOF is expected */
     int         reader_started;
     pthread_t   reader;
+    /* respawn. `gen` changes under wmu, only while `dead` is set (see send_request).
+     * `setup_pid`, under pmu, is a replacement still reading toward its hello, which
+     * close() kills rather than wait for. The rest is the reader thread's own. */
+    uint64_t    gen;
+    pid_t       setup_pid;
+    uint32_t    respawns;        /* attempts on this slot */
+    uint32_t    streak;          /* attempts since a worker last stayed up a whole backoff_max */
+    uint64_t    up_ms;           /* when the current worker came up (gptps_now_ms) */
 } xport_worker;
 
 struct gptps_xport {
@@ -615,12 +805,28 @@ struct gptps_xport {
      * cursor_lock. */
     unsigned char *alive;
     size_t         nalive;
+    size_t         respawned;    /* under cursor_lock: replacements that came up */
+    /* respawn: the spawner, or zfd -1 when respawn is off */
+    int            zfd;
+    pid_t          zpid;
+    apx_mutex      zmu;          /* one request on the spawner's socket at a time */
+    int            zdead;        /* under zmu: the spawner is gone; no more respawns */
+    uint32_t       respawn_max, backoff_ms, backoff_max_ms;
+    gptps_xport_config hcfg;     /* read_hello's view of the config for a replacement:
+                                  * the caller's task table is not ours to read after open */
 };
 
 static void mark_dead(gptps_xport *xp, size_t idx)
 {
     apx_mutex_lock(&xp->cursor_lock);
     if (xp->alive && xp->alive[idx]) { xp->alive[idx] = 0; xp->nalive -= 1; }
+    apx_mutex_unlock(&xp->cursor_lock);
+}
+static void mark_alive(gptps_xport *xp, size_t idx)
+{
+    apx_mutex_lock(&xp->cursor_lock);
+    if (!xp->alive[idx]) { xp->alive[idx] = 1; xp->nalive += 1; }
+    xp->respawned += 1;
     apx_mutex_unlock(&xp->cursor_lock);
 }
 
@@ -647,12 +853,27 @@ static uint64_t new_id(gptps_xport *xp)
     return id;
 }
 
-/* Unlink by id. pmu held. */
+/* Append a record (pmu held). */
+static void pend_add(xport_worker *w, pending *p)
+{
+    p->next = NULL;
+    if (w->pend_tail) w->pend_tail->next = p; else w->pend = p;
+    w->pend_tail = p;
+    w->npend += 1;
+}
+
+/* Unlink by id, searching from the oldest (pmu held). See the file comment for why
+ * that makes the usual reply O(1). */
 static pending *pend_take(xport_worker *w, uint64_t id)
 {
-    pending **pp;
-    for (pp = &w->pend; *pp; pp = &(*pp)->next)
-        if ((*pp)->id == id) { pending *p = *pp; *pp = p->next; p->next = NULL; w->npend -= 1; return p; }
+    pending *p, *prev = NULL;
+    for (p = w->pend; p; prev = p, p = p->next)
+        if (p->id == id) {
+            if (prev) prev->next = p->next; else w->pend = p->next;
+            if (w->pend_tail == p) w->pend_tail = prev;
+            p->next = NULL; w->npend -= 1;
+            return p;
+        }
     return NULL;
 }
 
@@ -664,7 +885,7 @@ static void fail_all(gptps_xport *xp, size_t idx)
     xport_worker *w = &xp->w[idx];
     pending *p, *async_list = NULL;
     uint32_t lost;
-    int expected;
+    int expected, again;
     apx_mutex_lock(&w->pmu);
     w->dead = 1;
     lost = w->npend;
@@ -678,17 +899,26 @@ static void fail_all(gptps_xport *xp, size_t idx)
     while ((p = w->pend) != NULL) {
         w->pend = p->next;
         if (p->is_async) { p->next = async_list; async_list = p; }
-        else             { p->next = NULL; p->io = GPTPS_E_IO; p->done = 1; }
+        else             { p->next = NULL; p->io = GPTPS_E_IO; p->done = 1; apx_cond_signal(&p->cv); }
     }
+    w->pend_tail = NULL;
     w->npend = 0;
-    apx_cond_broadcast(&w->pcv);
     apx_mutex_unlock(&w->pmu);
     if (!expected) {                                /* never silent: a link that died */
-        char msg[256];
-        snprintf(msg, sizeof msg, "gptps_xport: worker %lu (pid %ld) broke its link; it is "
-                 "retired, not respawned, and the %lu request(s) outstanding on it failed with "
-                 "GPTPS_E_IO (gptps_xport_close reports how it exited)",
-                 (unsigned long)idx, (long)w->pid, (unsigned long)lost);
+        char msg[320];
+        again = xp->zfd >= 0 && w->respawns < xp->respawn_max;
+        if (again)
+            snprintf(msg, sizeof msg, "gptps_xport: worker %lu (pid %ld) broke its link; the %lu "
+                     "request(s) outstanding on it failed with GPTPS_E_IO and are not resent, and "
+                     "the slot will be respawned (attempt %lu of %lu)",
+                     (unsigned long)idx, (long)w->pid, (unsigned long)lost,
+                     (unsigned long)w->respawns + 1u, (unsigned long)xp->respawn_max);
+        else
+            snprintf(msg, sizeof msg, "gptps_xport: worker %lu (pid %ld) broke its link; it is "
+                     "retired, not respawned%s, and the %lu request(s) outstanding on it failed with "
+                     "GPTPS_E_IO (gptps_xport_close reports how it exited)",
+                     (unsigned long)idx, (long)w->pid,
+                     xp->zfd >= 0 ? " (its respawn_max is spent)" : "", (unsigned long)lost);
         gptps_log(NULL, GPTPS_LOG_WARN, msg);
     }
     while (async_list) {                            /* callbacks, no lock held */
@@ -701,13 +931,124 @@ static void fail_all(gptps_xport *xp, size_t idx)
 
 typedef struct { gptps_xport *xp; size_t idx; } reader_arg;
 
-static void *reader_main(void *arg)
+/* Ask the spawner for a replacement worker. 0 with its link and pid, -1 when it
+ * cannot (and then never will again: a spawner that failed once is not trusted). */
+static int spawner_spawn(gptps_xport *xp, int *fd, pid_t *pid)
 {
-    reader_arg *ra = (reader_arg *)arg;
-    gptps_xport *xp = ra->xp; size_t idx = ra->idx;
-    xport_worker *w = &xp->w[idx];
-    free(ra);
+    spawn_req q;
+    spawn_ans a;
+    int ok = 0;
+    *fd = -1; *pid = -1;
+    memset(&q, 0, sizeof q);
+    q.op = XP_OP_SPAWN;
+    apx_mutex_lock(&xp->zmu);
+    if (!xp->zdead) {
+        if (sock_write_all(xp->zfd, &q, sizeof q) == 0 && recv_fd(xp->zfd, &a, sizeof a, fd) == 0) {
+            ok = a.ok && *fd >= 0;
+            if (ok) *pid = (pid_t)a.pid;
+            else if (*fd >= 0) { close(*fd); *fd = -1; }
+        } else {
+            xp->zdead = 1;
+            gptps_log(NULL, GPTPS_LOG_WARN, "gptps_xport: the respawn process is gone; "
+                      "no worker will be respawned from now on");
+        }
+    }
+    apx_mutex_unlock(&xp->zmu);
+    return ok ? 0 : -1;
+}
 
+static void spawner_kill(gptps_xport *xp, pid_t pid)
+{
+    spawn_req q;
+    memset(&q, 0, sizeof q);
+    q.op = XP_OP_KILL; q.pid = (int64_t)pid;
+    apx_mutex_lock(&xp->zmu);
+    if (!xp->zdead && sock_write_all(xp->zfd, &q, sizeof q) != 0) xp->zdead = 1;
+    apx_mutex_unlock(&xp->zmu);
+}
+
+/* After fail_all on a dead link: refill the slot, if respawn allows. 1 when a new
+ * link is installed (the reader reads it), 0 when the reader is done. Runs on the
+ * slot's reader thread, which is why the backoff is a wait on pcv: close() must be
+ * able to cut it short, and joins this thread. */
+static int respawn(gptps_xport *xp, size_t idx)
+{
+    xport_worker *w = &xp->w[idx];
+    for (;;) {
+        uint64_t delay, now, until;
+        uint32_t k;
+        int nfd, closing, ok;
+        pid_t npid;
+        char msg[512];
+
+        if (xp->zfd < 0 || w->respawns >= xp->respawn_max) return 0;
+        now = gptps_now_ms(NULL);
+        /* A worker that stayed up a whole max backoff was healthy: start over. */
+        if (w->up_ms && now - w->up_ms >= xp->backoff_max_ms) w->streak = 0;
+        w->up_ms = 0;
+        delay = xp->backoff_ms;
+        for (k = 0; k < w->streak && delay < xp->backoff_max_ms; ++k) delay *= 2u;
+        if (delay > xp->backoff_max_ms) delay = xp->backoff_max_ms;
+        until = now + delay;
+
+        apx_mutex_lock(&w->pmu);
+        while (!w->closing && (now = gptps_now_ms(NULL)) < until)
+            apx_cond_wait_ms(&w->pcv, &w->pmu, (unsigned)(until - now));
+        closing = w->closing;
+        apx_mutex_unlock(&w->pmu);
+        if (closing) return 0;
+
+        w->respawns += 1; w->streak += 1;
+        if (spawner_spawn(xp, &nfd, &npid) != 0) return 0;
+
+        apx_mutex_lock(&w->pmu);
+        closing = w->closing;
+        if (!closing) w->setup_pid = npid;      /* close() kills it rather than wait */
+        apx_mutex_unlock(&w->pmu);
+        if (closing) { spawner_kill(xp, npid); close(nfd); return 0; }
+
+        ok = read_hello(nfd, idx, &xp->hcfg, "the replacement is discarded", msg, sizeof msg) == 0;
+
+        apx_mutex_lock(&w->pmu);
+        w->setup_pid = 0;
+        closing = w->closing;
+        apx_mutex_unlock(&w->pmu);
+        if (!ok || closing) {
+            if (!ok && !closing) gptps_log(NULL, GPTPS_LOG_ERROR, msg);
+            spawner_kill(xp, npid);              /* it may be alive, stuck in its setup */
+            close(nfd);
+            if (closing) return 0;
+            continue;                            /* an attempt spent; back off again */
+        }
+
+        /* Install it. The old fd is shut and nobody writes to it: a writer that
+         * registered on the old link sees the generation change and writes nothing. */
+        apx_mutex_lock(&w->wmu);
+        close(w->fd);
+        w->fd = nfd;
+        w->gen += 1;
+        apx_mutex_unlock(&w->wmu);
+
+        apx_mutex_lock(&w->pmu);
+        closing = w->closing;
+        if (!closing) { w->dead = 0; w->pid = npid; w->up_ms = gptps_now_ms(NULL); }
+        apx_mutex_unlock(&w->pmu);
+        if (closing) {
+            /* close() may have shut the old fd before the swap: give the replacement
+             * its EOF here, and read the link to its end like any other. */
+            apx_mutex_lock(&w->wmu);
+            shutdown(w->fd, SHUT_WR);
+            apx_mutex_unlock(&w->wmu);
+            return 1;
+        }
+        mark_alive(xp, idx);
+        return 1;
+    }
+}
+
+/* Read one link's replies until its EOF or a frame that does not add up. */
+static void read_link(xport_worker *w)
+{
     for (;;) {
         uint64_t id, rl; int32_t st; void *res = NULL; pending *p;
         uint32_t ml = 0, tl = 0; unsigned char *mb = NULL; char *tail = NULL;
@@ -741,7 +1082,7 @@ static void *reader_main(void *arg)
             p->st = st; p->res = res; p->rlen = rl; p->io = GPTPS_OK; p->done = 1;
             p->meas = meas; p->nmeas = nmeas; p->cut = cut;
             p->tail = tail; p->tlen = tl;
-            apx_cond_broadcast(&w->pcv);
+            apx_cond_signal(&p->cv);
             res = NULL; meas = NULL; tail = NULL;
             p = NULL;                                 /* its stack may be gone after the unlock */
         }
@@ -754,10 +1095,23 @@ static void *reader_main(void *arg)
         free(meas);
         free(tail);
     }
-    /* EOF or a broken frame. Wake a writer that may be blocked on a dead socket and
-     * make sure nobody speaks to this link again, then fail what is outstanding. */
-    shutdown(w->fd, SHUT_RDWR);
-    fail_all(xp, idx);
+}
+
+static void *reader_main(void *arg)
+{
+    reader_arg *ra = (reader_arg *)arg;
+    gptps_xport *xp = ra->xp; size_t idx = ra->idx;
+    xport_worker *w = &xp->w[idx];
+    free(ra);
+
+    do {
+        read_link(w);
+        /* EOF or a broken frame. Wake a writer that may be blocked on a dead socket
+         * and make sure nobody speaks to this link again, then fail what is
+         * outstanding. */
+        shutdown(w->fd, SHUT_RDWR);
+        fail_all(xp, idx);
+    } while (respawn(xp, idx));                       /* a replacement: read its link */
     return NULL;
 }
 
@@ -787,6 +1141,33 @@ gptps_xport *gptps_xport_open_ex(const gptps_xport_config *ucfg)
     if (!xp->w || !xp->alive) { free(xp->w); free(xp->alive); free(xp); return NULL; }
     xp->max_in_flight = cfg->max_in_flight ? cfg->max_in_flight : GPTPS_XPORT_DEFAULT_IN_FLIGHT;
     apx_mutex_init(&xp->cursor_lock);
+    apx_mutex_init(&xp->zmu);
+    xp->zfd = -1;
+    xp->respawn_max    = cfg->respawn_max;
+    xp->backoff_ms     = cfg->respawn_backoff_ms     ? cfg->respawn_backoff_ms     : 100u;
+    xp->backoff_max_ms = cfg->respawn_backoff_max_ms ? cfg->respawn_backoff_max_ms : 10000u;
+    if (xp->backoff_max_ms < xp->backoff_ms) xp->backoff_max_ms = xp->backoff_ms;
+    xp->hcfg = *cfg;
+    xp->hcfg.tasks = NULL; xp->hcfg.ntasks = 0;
+
+    /* Phase 0 (respawn only): the spawner, FIRST - before any worker, so it holds no
+     * worker's link, and before any thread of ours, so it is born single-threaded and
+     * stays so: every fork it makes later is as safe as these. Its image is this
+     * moment's, `cfg` (on this stack frame, which it never leaves) included. */
+    if (cfg->respawn_max) {
+        int zp[2];
+        pid_t zpid;
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, zp) != 0) { gptps_xport_close(xp); return NULL; }
+        set_nosigpipe(zp[0]); set_nosigpipe(zp[1]);
+        zpid = fork();
+        if (zpid < 0) { close(zp[0]); close(zp[1]); gptps_xport_close(xp); return NULL; }
+        if (zpid == 0) {
+            close(zp[0]);
+            spawner_main(zp[1], cfg, engine_mode);              /* never returns */
+        }
+        close(zp[1]);
+        xp->zfd = zp[0]; xp->zpid = zpid;
+    }
 
     /* Phase 1: fork every worker. No xport thread exists yet, so each child is born
      * from a parent that holds none of this module's locks. */
@@ -803,12 +1184,14 @@ gptps_xport *gptps_xport_open_ex(const gptps_xport_config *ucfg)
             size_t j;
             close(sp[0]);
             for (j = 0; j < i; ++j) close(xp->w[j].fd);
+            if (xp->zfd >= 0) close(xp->zfd);      /* else the spawner never sees its EOF */
             if (engine_mode) worker_engine_main(sp[1], cfg);            /* never returns */
             else             worker_handler_main(sp[1], cfg->run, cfg->user_data);
         }
         /* PARENT */
         close(sp[1]);
-        xp->w[i].pid = pid; xp->w[i].fd = sp[0];
+        xp->w[i].pid = pid; xp->w[i].child_pid = pid; xp->w[i].fd = sp[0];
+        xp->w[i].up_ms = gptps_now_ms(NULL);
         apx_mutex_init(&xp->w[i].wmu);
         apx_mutex_init(&xp->w[i].pmu);
         apx_cond_init(&xp->w[i].pcv);
@@ -821,7 +1204,7 @@ gptps_xport *gptps_xport_open_ex(const gptps_xport_config *ucfg)
      * rest (they see EOF and exit). */
     for (i = 0; i < xp->n; ++i) {
         char msg[512];
-        if (read_hello(xp->w[i].fd, i, cfg, msg, sizeof msg) != 0) {
+        if (read_hello(xp->w[i].fd, i, cfg, "the transport was not opened", msg, sizeof msg) != 0) {
             gptps_log(NULL, GPTPS_LOG_ERROR, msg);
             gptps_xport_close(xp);
             return NULL;
@@ -864,6 +1247,16 @@ size_t gptps_xport_live(gptps_xport *xp)
     return n;
 }
 
+size_t gptps_xport_respawns(gptps_xport *xp)
+{
+    size_t n;
+    if (!xp) return 0;
+    apx_mutex_lock(&xp->cursor_lock);
+    n = xp->respawned;
+    apx_mutex_unlock(&xp->cursor_lock);
+    return n;
+}
+
 size_t gptps_xport_in_flight(gptps_xport *xp)
 {
     size_t i, n = 0;
@@ -889,8 +1282,8 @@ static gptps_status send_request(gptps_xport *xp, const char *task, const void *
     size_t tl, wi;
     uint32_t tlen, olen = 0;
     gptps_submit_ext o;
-    uint64_t plen, id;
-    int ok, is_async;
+    uint64_t plen, id, gen;
+    int ok, stale, is_async;
 
     if (!xp || !task) return GPTPS_E_INVAL;
     if (len && !payload) return GPTPS_E_INVAL;   /* would send() from a NULL buffer */
@@ -938,18 +1331,27 @@ static gptps_status send_request(gptps_xport *xp, const char *task, const void *
     apx_mutex_lock(&w->pmu);
     if (w->dead) { apx_mutex_unlock(&w->pmu); return GPTPS_E_IO; }
     if (w->npend >= xp->max_in_flight) { apx_mutex_unlock(&w->pmu); return GPTPS_E_FULL; }
-    p->next = w->pend; w->pend = p; w->npend += 1;
+    pend_add(w, p);
+    /* The link this record is registered on. `gen` only changes while `dead` is set,
+     * and dead was clear just now under this lock, so the read is not racy. */
+    gen = w->gen;
     apx_mutex_unlock(&w->pmu);
 
     apx_mutex_lock(&w->wmu);
-    ok = sock_write_all(w->fd, &id, sizeof id) == 0 &&
+    /* With respawn, the link may have died AND been replaced since the unlock: its
+     * fail_all already failed this record with E_IO. Writing the frame to the
+     * replacement would run a request whose caller was told it failed - so a stale
+     * writer writes nothing, and must not shut the new link down either. */
+    stale = w->gen != gen;
+    ok = !stale &&
+         sock_write_all(w->fd, &id, sizeof id) == 0 &&
          sock_write_all(w->fd, &tlen, sizeof tlen) == 0 &&
          sock_write_all(w->fd, task, tlen) == 0 &&
          sock_write_all(w->fd, &plen, sizeof plen) == 0 &&
          (len == 0 || sock_write_all(w->fd, payload, len) == 0) &&
          sock_write_all(w->fd, &olen, sizeof olen) == 0 &&
          (olen == 0 || sock_write_all(w->fd, &o, olen) == 0);
-    if (!ok) shutdown(w->fd, SHUT_RDWR);          /* half a frame is on the wire: retire the link */
+    if (!ok && !stale) shutdown(w->fd, SHUT_RDWR);   /* half a frame is on the wire: retire the link */
     apx_mutex_unlock(&w->wmu);
 
     if (!ok) {
@@ -1015,12 +1417,16 @@ gptps_status gptps_xport_submit(gptps_xport *xp, const char *task,
     if (xp && on_reader_thread(xp)) return GPTPS_E_BUSY;
 
     memset(&p, 0, sizeof p);
+    apx_cond_init(&p.cv);
     st = send_request(xp, task, payload, len, NULL, &p, &w, &id);
-    if (st != GPTPS_OK) return st;
+    if (st != GPTPS_OK) { apx_cond_destroy(&p.cv); return st; }
 
+    /* Whoever completes the record signals p.cv with pmu held, so once `done` is seen
+     * here under pmu the signal is over and the condvar can go. */
     apx_mutex_lock(&w->pmu);
-    while (!p.done) apx_cond_wait_ms(&w->pcv, &w->pmu, 1000u);   /* periodic re-check only; no timeout */
+    while (!p.done) apx_cond_wait_ms(&p.cv, &w->pmu, 1000u);   /* periodic re-check only; no timeout */
     apx_mutex_unlock(&w->pmu);
+    apx_cond_destroy(&p.cv);
 
     free(p.meas);                                  /* this form does not report them */
     free(p.tail);
@@ -1058,12 +1464,14 @@ gptps_status gptps_xport_submit_opts(gptps_xport *xp, const char *task,
     if (xp && on_reader_thread(xp)) return GPTPS_E_BUSY;   /* see gptps_xport_submit */
 
     memset(&p, 0, sizeof p);
+    apx_cond_init(&p.cv);
     st = send_request(xp, task, payload, len, opts, &p, &w, &id);
-    if (st != GPTPS_OK) return st;
+    if (st != GPTPS_OK) { apx_cond_destroy(&p.cv); return st; }
 
     apx_mutex_lock(&w->pmu);
-    while (!p.done) apx_cond_wait_ms(&w->pcv, &w->pmu, 1000u);
+    while (!p.done) apx_cond_wait_ms(&p.cv, &w->pmu, 1000u);   /* see gptps_xport_submit */
     apx_mutex_unlock(&w->pmu);
+    apx_cond_destroy(&p.cv);
 
     out->request_id = id;
     if (p.io != GPTPS_OK) { free(p.res); free(p.meas); free(p.tail); return GPTPS_E_IO; }
@@ -1145,6 +1553,22 @@ gptps_status gptps_xport_submit_async_opts(gptps_xport *xp, const char *task,
     return GPTPS_OK;
 }
 
+/* Never silent: how a worker ended, unless cleanly. `slot` is (size_t)-1 for a
+ * replacement, whose slot the spawner does not know. */
+static void report_exit(size_t slot, pid_t pid, int st)
+{
+    char msg[200], who[64];
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return;
+    if (slot == (size_t)-1) snprintf(who, sizeof who, "a respawned worker (pid %ld)", (long)pid);
+    else                    snprintf(who, sizeof who, "worker %lu (pid %ld)", (unsigned long)slot, (long)pid);
+    if (WIFSIGNALED(st))
+        snprintf(msg, sizeof msg, "gptps_xport: %s was killed by signal %d", who, WTERMSIG(st));
+    else
+        snprintf(msg, sizeof msg, "gptps_xport: %s exited with status %d", who,
+                 WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    gptps_log(NULL, GPTPS_LOG_WARN, msg);
+}
+
 void gptps_xport_close(gptps_xport *xp)
 {
     size_t i;
@@ -1153,9 +1577,15 @@ void gptps_xport_close(gptps_xport *xp)
      * (engine mode: gptps_shutdown, bounded by its grace), sends what it still owes,
      * and exits. Retired links are already shut. */
     for (i = 0; i < xp->n; ++i) {
+        pid_t setup;
         apx_mutex_lock(&xp->w[i].pmu);
         xp->w[i].closing = 1;                    /* the EOF that follows is expected */
+        setup = xp->w[i].setup_pid;
+        apx_cond_broadcast(&xp->w[i].pcv);       /* a reader in a respawn backoff stops */
         apx_mutex_unlock(&xp->w[i].pmu);
+        /* A replacement still in its setup (child_init, say) is killed, not waited
+         * for: its reader is blocked on the hello and close joins that reader. */
+        if (setup > 0) spawner_kill(xp, setup);
         apx_mutex_lock(&xp->w[i].wmu);
         if (xp->w[i].fd >= 0) shutdown(xp->w[i].fd, SHUT_WR);
         apx_mutex_unlock(&xp->w[i].wmu);
@@ -1163,26 +1593,43 @@ void gptps_xport_close(gptps_xport *xp)
     /* Phase 2: readers run until the worker's EOF, completing the last replies. */
     for (i = 0; i < xp->n; ++i)
         if (xp->w[i].reader_started) pthread_join(xp->w[i].reader, NULL);
-    /* Phase 3: reap and free. */
+    /* Phase 3: reap and free. A slot's first worker is our child; a replacement is
+     * the spawner's, and comes back in its report below. */
     for (i = 0; i < xp->n; ++i) {
         int st = 0;
         pid_t r;
         if (xp->w[i].fd >= 0) close(xp->w[i].fd);
-        while ((r = waitpid(xp->w[i].pid, &st, 0)) < 0 && errno == EINTR) { }
-        if (r == xp->w[i].pid && !(WIFEXITED(st) && WEXITSTATUS(st) == 0)) {
-            char msg[200];                       /* never silent: how a worker ended */
-            if (WIFSIGNALED(st))
-                snprintf(msg, sizeof msg, "gptps_xport: worker %lu (pid %ld) was killed by signal %d",
-                         (unsigned long)i, (long)xp->w[i].pid, WTERMSIG(st));
-            else
-                snprintf(msg, sizeof msg, "gptps_xport: worker %lu (pid %ld) exited with status %d",
-                         (unsigned long)i, (long)xp->w[i].pid, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
-            gptps_log(NULL, GPTPS_LOG_WARN, msg);
-        }
+        while ((r = waitpid(xp->w[i].child_pid, &st, 0)) < 0 && errno == EINTR) { }
+        if (r == xp->w[i].child_pid) report_exit(i, r, st);
         apx_mutex_destroy(&xp->w[i].wmu);
         apx_mutex_destroy(&xp->w[i].pmu);
         apx_cond_destroy(&xp->w[i].pcv);
     }
+    /* Phase 4: the spawner. Its EOF tells it to wait for its children - every link is
+     * closed, so each is on its way out - and send back the ones that did not exit
+     * cleanly. */
+    if (xp->zfd >= 0) {
+        uint32_t hdr[2];
+        int st = 0;
+        shutdown(xp->zfd, SHUT_WR);
+        if (sock_read_all(xp->zfd, hdr, sizeof hdr) == 0 && hdr[0] <= XP_SPAWN_REPORT) {
+            uint32_t k;
+            for (k = 0; k < hdr[0]; ++k) {
+                spawn_exit x;
+                if (sock_read_all(xp->zfd, &x, sizeof x) != 0) break;
+                report_exit((size_t)-1, (pid_t)x.pid, (int)x.st);
+            }
+            if (hdr[1]) {
+                char msg[160];
+                snprintf(msg, sizeof msg, "gptps_xport: %lu more respawned worker(s) did not exit "
+                         "cleanly", (unsigned long)hdr[1]);
+                gptps_log(NULL, GPTPS_LOG_WARN, msg);
+            }
+        }
+        close(xp->zfd);
+        while (waitpid(xp->zpid, &st, 0) < 0 && errno == EINTR) { }
+    }
+    apx_mutex_destroy(&xp->zmu);
     apx_mutex_destroy(&xp->cursor_lock);
     free(xp->alive);
     free(xp->w);

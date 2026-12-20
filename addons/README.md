@@ -1573,10 +1573,26 @@ gptps_xport_close(xp);                                                          
   what the box can bear, exactly as with `pool` shards. The worker's
   `limits.shutdown_grace_ms` bounds how long `gptps_xport_close` waits for its drain.
 - **A broken link retires its worker, and the rotation skips it.** Everything
-  outstanding on it fails with `GPTPS_E_IO`. It is not respawned — the parent now has
-  reader threads, and `fork()` from a multi-threaded process is only safe before those
-  exist. `gptps_xport_count()` is the pool size and never changes; `gptps_xport_live()`
-  is the remaining capacity and only falls. At 0, every submit returns `GPTPS_E_IO`.
+  outstanding on it fails with `GPTPS_E_IO`, and is never resent: it may have run.
+  `gptps_xport_count()` is the pool size and never changes; `gptps_xport_live()` is the
+  capacity up right now. At 0, every submit returns `GPTPS_E_IO`.
+- **Respawn is opt-in (2.12).** Set `respawn_max` (and, if the defaults of 100 ms
+  doubling to 10 s do not suit, `respawn_backoff_ms` / `respawn_backoff_max_ms`) and a
+  dead worker's slot is refilled after a backoff, up to `respawn_max` times per slot;
+  `gptps_xport_respawns()` counts the replacements. `fork()` from a parent that now has
+  reader threads is not safe, so the replacement does not come from the parent: open
+  forks a *spawner* first, before any worker or thread, and that single-threaded process
+  forks each replacement from its open-time image and hands the link back over the
+  socket (`SCM_RIGHTS`). A replacement sets up exactly as a first worker does (engine
+  mode: a fresh engine, the task table, `child_init`, `child_init_ex`); one whose setup
+  fails is discarded, logged as an ERROR, and counts as an attempt. Close never waits on
+  a respawn: it ends a backoff, kills a replacement still in its setup, and logs how
+  replacements that did not exit cleanly ended. The cost is one idle process, only with
+  respawn on. Without it a worker is retired for good, as before.
+- **Reply matching and wakeups.** Requests are appended to their link's list and replies
+  matched from the oldest, so an in-order reply (handler mode always, engine mode
+  usually) is found at the head: O(1), not O(in flight). A blocking submit sleeps on a
+  condvar of its own, so a reply wakes only its own caller.
 - **Graceful close.** `close()` shuts the request side of each link; a worker sees EOF,
   drains (engine mode: `gptps_shutdown`, bounded by its grace), sends what it still
   owes, and exits. Blocking submits outstanding at close get real answers; async ones

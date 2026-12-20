@@ -359,6 +359,18 @@ the release version and is documented in `include/gptps.h`.
   `GPTPS_E_NOTFOUND`, as `gptps_submit` would answer. One registry lookup under one
   engine lock, where checking both took the lock twice. Appended to the host table as
   `task_lookup`, with a poison stub in `tools/gptps_conformance`.
+- **`gptps_xport` can respawn a crashed worker (opt-in).** `gptps_xport_config` gains
+  `respawn_max`, `respawn_backoff_ms` and `respawn_backoff_max_ms` (appended; a struct
+  ending at `child_init_ex` still opens, with respawn off). With `respawn_max` > 0 a slot
+  whose link breaks is refilled after a backoff that doubles per attempt (100 ms to 10 s
+  by default, reset once a worker has stayed up a whole maximum), up to that many times.
+  The fork comes from a spawner process that open forks first, before any thread exists,
+  so a replacement is born exactly as the first workers were; one whose setup fails is
+  discarded and counts as an attempt. Requests outstanding on the dead worker still fail
+  with `GPTPS_E_IO` and are never resent - they may have run. `gptps_xport_close` cuts a
+  backoff short and kills a replacement stuck in its setup, and reports how replacements
+  exited, like the first workers. New `gptps_xport_respawns()` counts replacements;
+  `gptps_xport_live()` now rises again as they come up. `tests/test_xport_respawn.c`.
 
 ### Changed
 
@@ -531,6 +543,13 @@ the release version and is documented in `include/gptps.h`.
   an `fseek` + `ftell` before every write, so a marker is one `write` rather than two or
   three system calls. The journal format is unchanged; crash and torn-write handling are
   too (`test_durable_crash`, `test_durable_offset`). New test: `durable_mem`.
+
+- **perf(addons): `gptps_xport` matches a reply in O(1) when it comes in order, and wakes
+  only its own waiter.** Pending requests are appended at the tail and matched from the
+  oldest, so handler mode (always in order) and engine mode in the usual case find the
+  record at the head instead of walking every request in flight. A blocking submit waits
+  on a condvar of its own: a reply used to broadcast to every blocked submitter on the
+  link, each of which woke, re-checked and slept again.
 
 ### Fixed
 
