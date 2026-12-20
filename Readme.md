@@ -197,7 +197,7 @@ calls `dlopen`, so it needs `-ldl`). Pick which add-ons get built with
 | `gptps_define_global/define_task_setting(e, …)` | declare a custom typed global / per-task setting |
 | `gptps_task_setting_int/str(ctx, key, …)` | read this task's per-task setting from inside `run()` |
 | `gptps_set_event_cb(e, cb, ud)` | observe lifecycle events (results arrive on `FINISHED`) |
-| `gptps_register_constraint(e, fn, ud)` | gate admission (rate limit, quota, time window) |
+| `gptps_register_constraint(e, fn, ud)` | gate admission (rate limit, quota, time window); rate limits ship as [`gptps_ratelimit`](addons/README.md#ratelimit--token-bucket-rate-limits-at-admission) |
 | `gptps_set_scheduler(e, fn, ud)` | swap the admission *ordering* (deadline-first, fair-share, …) over the fixed mechanism |
 | `gptps_register_observer(e, cb, ud)` | extra event sink (e.g. analytics) |
 | `gptps_dead_letter_count(e)` / `gptps_dead_letter_drain(e, cb, ud)` | inspect / reprocess retained failures |

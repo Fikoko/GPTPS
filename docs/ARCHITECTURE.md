@@ -465,7 +465,9 @@ The core is mechanism-only; variety lives in add-ons. There are **four called se
 
 - **task** — register task types (frozen v1.0);
 - **constraint** — an admission hook (`ADMIT` / `DENY` / `DEFER`), consulted in
-  the dispatcher so it MUST be non-blocking; used for rate limits, quotas,
+  the dispatcher so it MUST be non-blocking; used for rate limits
+  ([`gptps_ratelimit`](../addons/README.md#ratelimit--token-bucket-rate-limits-at-admission):
+  token buckets per task, tag or key, `DEFER` until the next token), quotas,
   time-of-day windows, GPU caps;
 - **observer** — an extra event sink (analytics, durable queue, dead-letter sink),
   run with the engine lock RELEASED so it MAY call back into the engine;
