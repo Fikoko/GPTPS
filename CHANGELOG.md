@@ -199,6 +199,32 @@ the release version and is documented in `include/gptps.h`.
   handle it did not hold used to take a table entry as a live event - and the TUI does
   the same; `gptps_durable_queue` skips SAMPLE and PROGRESS without its lock.
   `tests/test_stats_unit.c` holds stats to it.
+- **Latency percentiles and the oldest wait in `gptps_stats` (with ABI 2.12).** Each row
+  (and the engine's) keeps a log-linear histogram of its queue waits and one of its run
+  times - 128 buckets of ms, exact below 8 ms, every power of two above split in 4, up
+  to 2^33 ms - appended to `gptps_stats_counters` as `wait_hist` / `run_hist`, so every
+  getter and `gptps_stats_snapshot` copies them and `gptps_stats_merge` adds them
+  exactly across `gptps_pool` shards. The new `gptps_stats_percentile(&c, which, q,
+  &ms)` reads any quantile (p50 / p90 / p99, q = 1 the max) off any counters struct:
+  never under the true figure and less than 25% over it. `gptps_stats_hist_bucket`
+  gives a bucket's bounds for exporters. Fixed memory - 2 KiB a row from a pool made at
+  install (`gptps_stats_config.hist_tables`, default 32; a row past it is counted in
+  `health.hist_tables_refused` and WARNed; `GPTPS_STATS_NO_HISTOGRAMS` keeps none) - and
+  O(1) per sample. `oldest_pending_age_ms` (appended too) is how long each row's
+  longest-waiting pending handle has waited, kept in O(1) by a list of pending handles
+  threaded through the handle table. A caller whose `struct_size` is the 1.7 size gets
+  exactly what it got before.
+- **`gptps_statslog` writes them:** each counters object gains `oldest_pending_age_ms`
+  and `wait_p50_ms` / `wait_p90_ms` / `wait_p99_ms` / `run_p50_ms` / `run_p90_ms` /
+  `run_p99_ms` (when that histogram has a sample), and `stats` gains
+  `hist_tables_refused` - appended keys, the line stays format `v: 1`.
+- **`examples/stats_prometheus.c`:** a snapshot as Prometheus text - counters, gauges,
+  the oldest wait, cumulative histogram buckets at each power of two, `_sum` / `_count`,
+  quantiles - in host code with no sockets; a ctest.
+- `tests/test_stats_hist.c`: the bucket layout and its error bound, percentiles against
+  exact quantiles, merging, fixed memory with no allocation over a million samples, the
+  pool, and the oldest wait against a brute-force scan through random lives, deletes and
+  rehashes.
 
 ### Changed
 
@@ -296,6 +322,17 @@ the release version and is documented in `include/gptps.h`.
   with no PR runs from the Actions tab (`workflow_dispatch`). A newer push to a PR cancels
   the run it makes obsolete; `main`, tags (and so the release gate), the weekly run and
   manual runs are never cancelled.
+- **`gptps_stats` rows and slots grew** for the histograms' pool pointer and the pending
+  list: a task row is about 336 bytes (was 312), a handle-table slot 64 (was 56); the
+  default object is about 0.35 MiB (was 0.25), the 33 histogram tables included.
+  `gptps_stats_counters` and so `gptps_stats_row` are larger (2208 / 2352 bytes on
+  64-bit): `gptps_stats_snapshot` still accepts the 1.12 `row_size`, and fills it only
+  that far.
+- **`gptps_tui`'s percentile histogram uses the shared bucket code**
+  (`addons/addon_hist.h`, the same layout with no sub-buckets): identical buckets and
+  sizes (`tests/test_tui_budget.c` unchanged). `tools/amalgamate.sh` inlines any
+  `addons/addon_*.h` an add-on includes, so each shipped add-on is still one `.c` and
+  one `.h`.
 
 ### Fixed
 

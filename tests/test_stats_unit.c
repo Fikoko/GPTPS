@@ -193,9 +193,9 @@ static void test_switch(void)
     h = health(s);
     CHECK(h.enabled == 1 && h.resumes == 1 && h.gauges_since_ms != 0);
     CHECK(h.handles_live == 0 && h.markers == 0);    /* the table was dropped */
-    /* the default sizing's memory, as addons/README.md states it ("about 0.25 MiB") */
+    /* the default sizing's memory, as addons/README.md states it ("about 0.35 MiB") */
     printf("default object: %llu bytes\n", (unsigned long long)h.memory_bytes);
-    CHECK(h.memory_bytes > 128 * 1024 && h.memory_bytes < 384 * 1024);
+    CHECK(h.memory_bytes > 256 * 1024 && h.memory_bytes < 448 * 1024);
     c = total(s);
     CHECK(c.pending == 0 && c.in_flight == 0);       /* the gauges restart from zero */
     {   gptps_stats_counters tc; memset(&tc, 0, sizeof tc); tc.struct_size = sizeof tc;
@@ -404,7 +404,9 @@ static void test_struct_size(void)
     memset(buf, 0xAB, sizeof buf);
     c->struct_size = 0;
     CHECK(gptps_stats_total(s, c) == GPTPS_OK);
-    CHECK(c->struct_size == sizeof(gptps_stats_counters) && c->measures_dropped == 5);
+    CHECK(c->struct_size == ST_CNT_FLOOR && c->measures_dropped == 5);
+    for (i = ST_CNT_FLOOR; i < sizeof buf; ++i) if (buf[i] != 0xAB) break;
+    CHECK(i == sizeof buf);                           /* not the 2.12 fields: it never asked */
     /* a later, larger caller: what exists now, its tail untouched */
     memset(buf, 0xAB, sizeof buf);
     c->struct_size = sizeof buf;
@@ -419,9 +421,9 @@ static void test_struct_size(void)
         CHECK(c->queued == 1 && c->struct_size == ST_CNT_V1);
         for (i = ST_CNT_V1; i < sizeof buf; ++i) if (buf[i] != 0xAB) break;
         CHECK(i == sizeof buf);
-        memset(buf, 0, sizeof buf);                   /* zeroed (struct_size 0): as before, all of it */
+        memset(buf, 0, sizeof buf);                   /* zeroed (struct_size 0): the 1.7 fields, as before */
         gptps_stats_merge(c, &a);
-        CHECK(c->struct_size == sizeof(gptps_stats_counters) && c->measures_dropped == 5);
+        CHECK(c->struct_size == ST_CNT_FLOOR && c->measures_dropped == 5);
         /* a src from a 1.2-1.6 caller: its measures_dropped is not there to read */
         {   unsigned char sb[sizeof(gptps_stats_counters)];
             gptps_stats_counters *src = (gptps_stats_counters *)(void *)sb;
@@ -514,7 +516,7 @@ static void test_snapshot(void)
     CHECK(gptps_stats_snapshot(s, NULL, NULL, &rows[0].r, sizeof rows[0], 2, &need) == GPTPS_E_FULL && need == 5);
     need = 0;
     CHECK(gptps_stats_snapshot(s, NULL, NULL, NULL, 0, 0, &need) == GPTPS_E_FULL && need == 5);
-    CHECK(gptps_stats_snapshot(s, NULL, NULL, &rows[0].r, sizeof(gptps_stats_row) - 1, 2, &need) == GPTPS_E_INVAL);
+    CHECK(gptps_stats_snapshot(s, NULL, NULL, &rows[0].r, ST_ROW_MIN - 1, 2, &need) == GPTPS_E_INVAL);
     CHECK(gptps_stats_snapshot(s, NULL, NULL, NULL, sizeof(gptps_stats_row), 2, &need) == GPTPS_E_INVAL);
     CHECK(gptps_stats_snapshot(NULL, NULL, NULL, NULL, 0, 0, &need) == GPTPS_E_INVAL);
     h.struct_size = 8;
@@ -882,7 +884,7 @@ static void test_grow_on_event(void)
     uint64_t r_pending = 0, r_flight = 0, r_wait = 0, r_run = 0;
     int i, a0;
     /* the flag is accepted; an unknown one is still refused */
-    CHECK(mkf(4, 0, GPTPS_STATS_GROW_ON_EVENT | 0x4u) == NULL);
+    CHECK(mkf(4, 0, GPTPS_STATS_GROW_ON_EVENT | 0x8u) == NULL);
     /* a burst before any read, by hand: every handle tracked, the gauges equal a reference */
     s = mkf(4, 0, GPTPS_STATS_GROW_ON_EVENT);
     CHECK(s != NULL); if (!s) return;
