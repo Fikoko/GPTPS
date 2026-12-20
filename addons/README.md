@@ -42,6 +42,7 @@ calling everything an add-on.
 | `sched` | module | scheduler (EDF, aging; fair share adds an observer) + constraint (shed late) | all | `gptps::sched` | `gptps-sched` |
 | `stats` | module | observer | all | `gptps::stats` | `gptps-stats` |
 | `statslog` | module | none — host calls + settings (reads a `stats` object) | all | `gptps::statslog` | `gptps-statslog` |
+| `timer` | module | observer (+ submits with start times and tags; one thread of its own if asked) | all | `gptps::timer` | `gptps-timer` |
 | `tui` | module | observer + settings | all | `gptps::tui` | `gptps-tui` |
 | `wasm_exec` | module | task | all | `gptps::wasm_exec` | `gptps-wasm_exec` |
 | `xport` | *composition* | observer (on each worker's own engine) — owns an engine per worker | **POSIX** | `gptps::xport` | `gptps-xport` |
@@ -733,6 +734,76 @@ gptps_stats_close(st);
 Tested by `test_statslog` (fake clock and local zone, decoy files, failure injection,
 threads) on POSIX and Windows; [`examples/stats_log.c`](../examples/stats_log.c) is a
 ctest.
+
+## timer — interval and cron schedules
+
+`gptps_timer.c` / `gptps_timer.h` (ABI 2.12). Recurring work: a schedule submits one
+named task, with its own payload, at a series of **release times** — every P ms
+(`gptps_timer_add_interval`), or on a 5-field cron spec (`gptps_timer_add_cron`).
+Schedules are added and removed at runtime.
+
+```c
+gptps_timer *tm = gptps_timer_create(e, NULL);        // BEFORE you submit anything
+gptps_timer_job j = { sizeof j };
+j.task_name = "report"; j.payload = "daily"; j.len = 5;
+j.overlap = GPTPS_TIMER_OVERLAP_SKIP;                   // or ALLOW (default), QUEUE_ONE
+gptps_timer_add_cron(tm, &j, "30 2 * * *", 0, &id);     // 02:30 UTC every day
+gptps_timer_add_interval(tm, &j, 60000, 0, &id2);       // every minute, from now
+gptps_timer_start(tm);                                  // THREADED: one timer thread
+...                                                     // MANUAL: gptps_timer_tick before gptps_step
+gptps_timer_stop(tm, 0);                                // BEFORE shutdown
+gptps_shutdown(e); gptps_timer_close(tm);               // close AFTER shutdown
+```
+
+- **Drift-free.** Release k of an interval schedule is `t0 + k*P`, computed from `t0`
+  on the engine's monotonic clock — never from the previous run's end — so a slow body
+  or a late tick does not move the grid.
+- **Submitted ahead, with a start time.** Each occurrence is submitted up to `lead_ms`
+  (1000) before its release with `GPTPS_SUBMIT_NOT_BEFORE`, so it waits in the engine's
+  delayed queue holding no slot or budget, and the engine's dispatcher — not the timer
+  thread — admits it at the release; it never starts early. At most one occurrence per
+  schedule waits for its release. Each carries `GPTPS_SUBMIT_TAG` = (schedule id << 32) |
+  occurrence number (`GPTPS_TIMER_TAG_ID` / `_SEQ`), which is how a body or an observer
+  tells which schedule it is, and how the timer's observer finds its own items in O(1).
+- **No catch-up storm.** Releases missed (a host that did not tick, a suspended
+  machine) are settled in one go: `GPTPS_TIMER_MISFIRE_COALESCE` (default) runs **one**
+  occurrence for all of them, `GPTPS_TIMER_MISFIRE_SKIP` runs none; then the schedule
+  continues on its grid. A release up to `misfire_grace_ms` (1000) late is just run.
+  `missed` / `misfires` count them.
+- **Overlap.** An occurrence is outstanding until its terminal event. `ALLOW` submits
+  regardless; `SKIP` skips a release reached while the previous is outstanding;
+  `QUEUE_ONE` holds one such release and submits it the moment the previous ends, and
+  skips any further one — at most one run is ever owed.
+- **Cron subset.** `minute hour day-of-month month day-of-week`; `*`, `N`, `A-B`, `/S`
+  steps, lists, `JAN..DEC` and `SUN..SAT`, `0` or `7` for Sunday, Vixie's OR rule when both
+  day fields are restricted, and `@yearly @monthly @weekly @daily @hourly`. UTC plus a fixed
+  offset in minutes; daylight-saving local time is deliberately not offered (it makes
+  some local times happen twice and others never). A spec over 255 bytes, outside the
+  subset, or that no date can match (`0 0 30 2 *`) is `GPTPS_E_INVAL`;
+  `gptps_timer_cron_next` validates and computes without a timer. The parser is fuzzed
+  (`tests/fuzz/fuzz_cron.c`, corpus replayed as `fuzz_corpus_cron`).
+- **Bounded.** `max_schedules` slots (64, up to 65535) and `max_payload` bytes (4096)
+  per schedule, set at create; nothing is allocated per occurrence. Schedules sit in a
+  binary heap by next decision time: an idle tick is O(1), a due one O(log S) per
+  schedule; add and remove are O(log S). A submit the engine refuses (`GPTPS_E_FULL`, a
+  type not registered) is counted in `submit_errors` and that release is lost — never
+  retried at every tick.
+- **Remove** stops a schedule and cancels its occurrence still waiting for its release
+  (one `FAILED`/`GPTPS_E_CANCELLED`, as any cancel); released ones run on. It never
+  waits, so it may be called from anywhere, including a task body or an event callback.
+  `gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL)` does the same for every schedule.
+- **MANUAL / tickless.** `gptps_timer_tick` returns ms until it next has work;
+  `gptps_timer_next_ms` after the step (a step's terminal events can make a held
+  `QUEUE_ONE` occurrence due), combined with `gptps_next_wake_ms`, gives the sleep.
+- **Test clocks.** `gptps_timer_config.mono_ms` / `wall_ms` replace the clocks, which is
+  how `test_timer` runs every case deterministically; in production `mono_ms` must be the
+  engine's clock, since start times are handed to it as "ms from now".
+
+Tested by `test_timer` (MANUAL, fake clocks: cron against a brute-force oracle,
+drift, misfires, every overlap policy, 300 schedules on one heap, a wall-clock jump),
+`timer_perf` (an idle tick is O(1) in the number of schedules) and `test_timer_threaded`
+(its own thread on a THREADED engine and the real clock: no occurrence starts before its
+release).
 
 ## tui — real-time terminal dashboard
 

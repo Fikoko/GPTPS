@@ -1068,6 +1068,7 @@ gptps/
 │   ├── gptps_balance.c  late-binding load balancer above pool (join-shortest-queue; any task size)
 │   ├── gptps_stats.c    counters / gauges / latency on the observer seam (per engine, per task, mergeable)
 │   ├── gptps_statslog.c statistics history on disk: stats snapshots as JSON lines, rotated + retained
+│   ├── gptps_timer.c    recurring work: interval + cron schedules, submitted ahead with a start time
 │   ├── gptps_sched.c    EDF / aging / weighted fair share orderings + shed-late;  gptps_adapt.c  mem_bytes from measured peaks
 │   ├── gptps_retry.c    retry rules by exit code: never, or after a wait
 │   ├── gptps_await.c    blocking wait(handle);  gptps_orch.c  run-after / fan-in dependencies
@@ -1117,7 +1118,9 @@ weighted fair share, shed-late) over a per-item **due time**, **CPU and I/O caps
 jobs, **declarations from evidence** (`gptps_adapt`), **retry rules by exit code** (`gptps_retry`),
 **observer-seam stats** (`gptps_stats`: totals, gauges,
 latency, per task, mergeable across shards) and their **history on disk** (`gptps_statslog`:
-a JSON line per snapshot, rotated and retained by duration), **measurements** of what each process job
+a JSON line per snapshot, rotated and retained by duration), **recurring schedules**
+(`gptps_timer`: drift-free intervals and cron specs, submitted ahead with a start time, with
+misfire and overlap policies), **measurements** of what each process job
 actually used (peak memory, CPU, I/O, cap hit; sampled while it runs if asked; carried
 back from `gptps_xport` workers), the examples + benchmark, CMake + CI + single-file
 amalgamation.

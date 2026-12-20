@@ -238,5 +238,7 @@ jobs:
             dist/gptps_stats.h
             dist/gptps_statslog.c
             dist/gptps_statslog.h
+            dist/gptps_timer.c
+            dist/gptps_timer.h
             dist/gptps_xport.c
             dist/gptps_xport.h

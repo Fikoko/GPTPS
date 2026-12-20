@@ -172,7 +172,8 @@ test that fails on a seed may have found a race - the job found one in `test_orc
 so read the seed's log before you exclude it.
 
 The code that reads files is fuzzed: the config parser, a config file's whole life
-(open, check, reload, save), the in-place save, and the durable queue's journal. The
+(open, check, reload, save), the in-place save, and the durable queue's journal - and
+so is the timer add-on's cron parser, which reads what a host may take from a user. The
 harnesses are in `tests/fuzz/`, and the inputs kept from fuzzing are in
 `tests/fuzz/corpus/<target>/`, which the `fuzz_corpus_*` tests replay in every build.
 To fuzz, with GCC or Clang:
