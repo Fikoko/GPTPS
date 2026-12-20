@@ -1079,6 +1079,13 @@ target_include_directories(test_await PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(test_await PRIVATE gptps_await)
 add_test(NAME await COMMAND test_await)
 set_tests_properties(await PROPERTIES TIMEOUT 30)
+if(UNIX)   # pthreads in the test itself
+add_executable(test_await_unit tests/test_await_unit.c)   # one wake-up per answer, not one per waiter (includes the source)
+target_include_directories(test_await_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_await_unit PRIVATE gptps Threads::Threads)
+add_test(NAME await_unit COMMAND test_await_unit)
+set_tests_properties(await_unit PROPERTIES TIMEOUT 60)
+endif()
 endif()
 
 if(TARGET gptps_wasm_exec)

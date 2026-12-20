@@ -322,6 +322,13 @@ the release version and is documented in `include/gptps.h`.
   A submit checks its type on shard 0 with one `gptps_task_lookup`, one engine lock
   where `gptps_task_exists` plus `gptps_task_flags` took two.
   `tests/test_balance_unit.c` checks the heap after every removal.
+- **perf(addons): `gptps_await` wakes only the thread an event answers.** Every terminal
+  event walked one list of all blocked waiters and broadcast one shared condvar, so W
+  threads each awaiting its own item woke each other about W^2/2 times. Each waiter now
+  has its own condvar, on its stack, found through a bucket of its handle, and only it is
+  signalled; `gptps_await_quiesce` callers have their own too and are looked at only when
+  the count reaches the lowest target. Still no allocation per wait.
+  `tests/test_await_unit.c` counts the needless wake-ups: 0 for 32 waiters (was ~440).
 
 ### Fixed
 

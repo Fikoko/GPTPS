@@ -116,6 +116,11 @@ the claim is backed by something you can link.
 - **Not for use inside a task body or callback** — blocking a worker on another item's
   completion invites deadlock.
 - **Ordering:** `gptps_await_close()` after `gptps_shutdown()`.
+- **Cost:** a terminal event finds its waiter through a bucket of its handle and wakes
+  that one thread (each waiter has its own condvar, on its own stack); quiesce callers
+  are looked at only once the count reaches the lowest target. Many threads waiting on
+  many items no longer wake each other: it was one broadcast per event, O(W^2) wake-ups
+  for W waiters.
 
 ```c
 gptps_await *aw = gptps_await_install(engine);      /* BEFORE submitting */
