@@ -200,6 +200,21 @@ the release version and is documented in `include/gptps.h`.
   the same; `gptps_durable_queue` skips SAMPLE and PROGRESS without its lock.
   `tests/test_stats_unit.c` holds stats to it.
 
+- **New add-on `gptps_dedup`: one item per key.** `gptps_dedup_submit(dd, key, ...)`
+  submits only if no item with that key is in flight; otherwise it submits nothing and
+  returns the existing item's handle (`GPTPS_DEDUP_INFLIGHT`) - where a constraint
+  hook's `DENY` would have dead-lettered the duplicate. Keys are strings or the ABI 2.12
+  tag (`gptps_dedup_submit_tag`, which also tags the item). A key is freed by its item's
+  terminal event, not by a failed attempt, backoff, requeue, snooze or preempt; an
+  optional recent window (`recent_ttl_ms`) keeps FINISHED keys for a time
+  (`GPTPS_DEDUP_RECENT`), all endings with `GPTPS_DEDUP_REMEMBER_FAILED`. An item that
+  ends before its submit returns is claimed from a small ring, or found gone through
+  `gptps_item_state`, so no key is stranded and no lock is held across
+  `gptps_submit`. Memory is fixed at install (`max_keys`, default 1024): a full table
+  evicts the oldest recent key, and refuses with `GPTPS_E_FULL` only when every entry
+  is in flight. A `submit` hook and `gptps_dedup_adopt` let it sit in front of
+  `gptps_durable_queue` and re-key recovered items. `tests/test_dedup.c`.
+
 ### Changed
 
 - **perf(settings): the settings registry and the config file stop being quadratic.**

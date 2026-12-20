@@ -32,6 +32,7 @@ calling everything an add-on.
 | `adapt` | module | observer (writes the `tasks.<name>.mem_bytes` setting) | all | `gptps::adapt` | `gptps-adapt` |
 | `await` | module | observer | all | `gptps::await` | `gptps-await` |
 | `balance` | *composition* | observer (on each shard) — routes above `pool` | all | `gptps::balance` | `gptps-balance` |
+| `dedup` | module | observer | all | `gptps::dedup` | `gptps-dedup` |
 | `durable_queue` | module | observer | all | `gptps::durable_queue` | `gptps-durable_queue` |
 | `gpu_quota` | module | *(named resources)* | all | `gptps::gpu_quota` | `gptps-gpu_quota` |
 | `gpu_quota_plugin` | **plug-in** | *(named resources + settings)* | all | *(MODULE, `.so`)* | — |
@@ -199,6 +200,50 @@ gptps_balance_submit_ex(b, "resize", buf, len, /*priority*/ 5, &h);
   Task bodies spin, so the bench needs ≥ 4 free cores to mean anything.
 - **Not** cross-process (`xport` in engine mode is a fine thing to put behind a
   shard) and **not** a scheduler for the shards' own queues.
+
+## dedup — one item per key: coalescing submit and a recent window
+
+`gptps_dedup.c` / `gptps_dedup.h`. Submit under a key; if an item with that key is
+queued or running, nothing is submitted and you get **its** handle back. A constraint
+hook could refuse the duplicate instead, but its refusal is `DENY`, which dead-letters
+the duplicate with `GPTPS_E_DENIED` and never tells the submitter which handle is doing
+the work.
+
+```c
+gptps_dedup *dd = gptps_dedup_install(engine, NULL);       /* BEFORE submitting */
+gptps_dedup_outcome how;
+gptps_dedup_submit(dd, "invoice-4711", "render", buf, len, NULL, &h, &how);
+/* how: GPTPS_DEDUP_NEW (submitted now), _INFLIGHT (h is the running one's),
+ *      _RECENT (h ended within recent_ttl_ms) */
+gptps_shutdown(engine); gptps_dedup_close(dd);
+```
+
+- **Keys:** a string (`gptps_dedup_submit`, up to `max_key_len` bytes, the item's tag
+  left alone) or the ABI 2.12 tag itself (`gptps_dedup_submit_tag`, which submits the
+  item with that tag, so the key shows on every event and in `gptps_ctx_tag`).
+- **A key is freed by the item's terminal event** — FINISHED, DROPPED, DEAD_LETTERED or
+  FAILED/`GPTPS_E_CANCELLED`. A failed attempt with a retry ahead, a backoff, a
+  REQUEUE, a snooze, a preempt or a pending completion keeps it. Service types are
+  refused (`GPTPS_E_INVAL`): their handle ends once per run.
+- **Recent window:** `recent_ttl_ms` keeps a key after a FINISHED item, so a retried
+  request inside the window gets `GPTPS_DEDUP_RECENT` instead of running again;
+  `GPTPS_DEDUP_REMEMBER_FAILED` keeps every ending. `gptps_dedup_lookup` says how it
+  ended; `gptps_dedup_forget` frees a key early.
+- **The submit/finish race is closed without holding a lock across `gptps_submit`:** an
+  end that arrives before the submit returns is kept in a small ring and claimed by
+  the submit; if the ring overflowed, the submit asks `gptps_item_state` and frees the
+  key (outcome unknown, so not remembered). No key is ever stranded. A second thread
+  submitting the same key meanwhile waits for the first (bounded, then
+  `GPTPS_E_BUSY`).
+- **Bounded:** `max_keys` entries (default 1024) and their key storage are allocated
+  at install, nothing later. A new key with the table full evicts the oldest recent
+  key; with every entry a key in flight it is refused with `GPTPS_E_FULL` — never
+  submitted untracked. Every call is O(1) expected; `gptps_dedup_get_counts` reports
+  coalesced, recent hits, evictions and refusals.
+- **With `durable_queue`:** route new submits through `gptps_dq_submit_ex` with the
+  config's `submit` hook, and after a restart put recovered items back under their keys
+  with `gptps_dedup_adopt` from the queue's resubmit callback. The table itself is in
+  memory: the recent window does not survive a crash.
 
 ## durable_queue — crash-durable submission
 

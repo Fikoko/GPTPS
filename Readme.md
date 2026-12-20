@@ -1071,6 +1071,7 @@ gptps/
 │   ├── gptps_sched.c    EDF / aging / weighted fair share orderings + shed-late;  gptps_adapt.c  mem_bytes from measured peaks
 │   ├── gptps_retry.c    retry rules by exit code: never, or after a wait
 │   ├── gptps_await.c    blocking wait(handle);  gptps_orch.c  run-after / fan-in dependencies
+│   ├── gptps_dedup.c    one item per key: coalescing submit (string or tag key) + a recent window
 │   ├── gptps_durable_queue.c  crash-durable journal;  gptps_gpu_quota.c  named-resource quota
 │   ├── gptps_wasm_exec.c  module-as-task;  gptps_tui.c  live terminal dashboard
 │   ├── gptps_remote.c   cross-host wire CODEC (built + tested; deliberately not distributed)

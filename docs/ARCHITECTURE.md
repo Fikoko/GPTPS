@@ -503,6 +503,8 @@ peaks),
 `wasm_exec.c` (module-as-task with a pluggable wasm runtime), `tui.c` (observer +
 settings → live dashboard), `gptps_orch.c` (observer + submit → run-after/fan-in
 dependencies), `gptps_await.c` (observer seam → block until a handle is terminal),
+`gptps_dedup.c` (observer seam + submit → one item per key: a coalescing submit and a
+bounded recent window),
 `gptps_stats.c` (observer seam → counters, gauges and latency, bound to no wire
 format), `gptps_statslog.c` (no seam: host calls + settings → `gptps_stats` snapshots
 appended to files as JSON lines, rotated and retained), `gptps_retry.c` (observer + constraint seams → retry rules by exit code:
