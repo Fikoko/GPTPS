@@ -446,6 +446,27 @@ target_link_libraries(test_admission_perf PRIVATE gptps)
 add_test(NAME admission_perf COMMAND test_admission_perf)
 set_tests_properties(admission_perf PROPERTIES TIMEOUT 120)
 
+# Complexity gate, like admission_perf: registering, listing, saving and unregistering
+# task types' settings, and parsing a config file, stay LINEAR in their count. Each was
+# quadratic - 1,600 task types took 8 s to register.
+add_executable(test_settings_perf tests/test_settings_perf.c)
+target_include_directories(test_settings_perf
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_settings_perf PRIVATE gptps)
+add_test(NAME settings_perf COMMAND test_settings_perf)
+set_tests_properties(settings_perf PROPERTIES TIMEOUT 180)
+
+# Invariant oracle for the settings registry's indexes (by key, by owner, by
+# position): every answer equals the plain list's, also while index memory is refused.
+add_executable(test_settings_index tests/test_settings_index.c)
+target_include_directories(test_settings_index
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_settings_index PRIVATE gptps)
+add_test(NAME settings_index COMMAND test_settings_index)
+set_tests_properties(settings_index PROPERTIES TIMEOUT 60)
+
 # And where memory, not slots, binds: a queue saturated by memory, and a constraint
 # DEFERring a run of items behind ones that do not fit (the admission memo, and the
 # walk resuming where it stood).

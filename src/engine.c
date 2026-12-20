@@ -4270,6 +4270,41 @@ static int cfg_value_ok(gptps_setting_type type, int has_range, double mn, doubl
     return 0;
 }
 
+/* cfg_set_from_file's check (gptps_settings_set_file), run under the registry's lock
+ * once the setting is found: the value is held to the setting's type, and only then
+ * is the write bracketed - the thread marked inside a callback, and the provisional
+ * record linked. One lookup of the key, where a gptps_settings_type_of before the
+ * set was a second (and, before the registry had its index, a second O(s) walk). */
+typedef struct {
+    gptps           *e;
+    const cfg_item  *it;
+    int              provisional;
+    int              entered;      /* the bracket was made: cfg_set_from_file undoes it */
+    gptps_cb_thread *in;
+    cfg_prov         me;
+} cfg_file_set;
+
+static int cfg_file_check(gptps_setting_type ty, void *ud, char *why, size_t cap)
+{
+    cfg_file_set *c = (cfg_file_set *)ud;
+    gptps *e = c->e;
+    if (!c->it->usable && c->it->kind != GPTPS_TOML_ARRAY) {
+        snprintf(why, cap, "expects a single value, not a string of %d characters or more", GPTPS_SETTINGS_VALUE_MAX);
+        return 0;
+    }
+    if (!cfg_kind_ok(ty, c->it->kind, c->it->text, why, cap)) return 0;
+    gptps_mutex_lock(e->m);                 /* settings->m -> e->m: the documented order */
+    c->in = cb_enter_locked(e);             /* it runs a write accessor, and an add-on's watchers:
+                                             * a gptps_shutdown from either is refused */
+    if (c->provisional) {                   /* gptps_settings_provisional(e, key) says 1 while */
+        c->me.tid = gptps_hal_thread_id(); c->me.key = c->it->key; c->me.writing = 0;   /* the accessor runs */
+        c->me.next = e->cfg_prov; e->cfg_prov = &c->me;
+    }
+    gptps_mutex_unlock(e->m);
+    c->entered = 1;
+    return 1;
+}
+
 /* A file's value for a setting, through the registry as a live set would - once it
  * is the kind of value the setting takes. 0 when no setting has the key (now).
  * `provisional`: a refusal will be retried after other keys of the file - the write
@@ -4278,39 +4313,27 @@ static int cfg_value_ok(gptps_setting_type type, int has_range, double mn, doubl
 static int cfg_set_from_file(gptps *e, const cfg_item *it, int provisional, gptps_status *st, int *dep,
                              char *why, size_t cap)
 {
-    gptps_setting_type ty;
+    cfg_file_set c;
+    int wrote = 0;
     *dep = 0;
-    if (!gptps_settings_type_of(e->settings, it->key, &ty)) return 0;
     why[0] = 0;
-    if (!it->usable && it->kind != GPTPS_TOML_ARRAY) {
-        snprintf(why, cap, "expects a single value, not a string of %d characters or more", GPTPS_SETTINGS_VALUE_MAX);
-        *st = GPTPS_E_CONFIG;
-    } else if (!cfg_kind_ok(ty, it->kind, it->text, why, cap)) {
-        *st = GPTPS_E_CONFIG;
-    } else {
-        gptps_cb_thread *in = cb_enter(e);  /* it runs a write accessor, and an add-on's watchers:
-                                             * a gptps_shutdown from either is refused */
-        cfg_prov me;
-        int wrote = 0;
-        if (provisional) {                  /* gptps_settings_provisional(e, key) says 1 while */
-            me.tid = gptps_hal_thread_id(); me.key = it->key; me.writing = 0;   /* the accessor runs */
-            gptps_mutex_lock(e->m); me.next = e->cfg_prov; e->cfg_prov = &me; gptps_mutex_unlock(e->m);
-        }
-        *st = gptps_settings_set_file(e->settings, it->key, it->text, why, cap, &wrote,
-                                      provisional ? &me.writing : NULL);
-        if (provisional) {
-            cfg_prov **pp;
-            gptps_mutex_lock(e->m);
-            for (pp = &e->cfg_prov; *pp; pp = &(*pp)->next) if (*pp == &me) { *pp = me.next; break; }
-            gptps_mutex_unlock(e->m);
-        }
-        cb_leave(in);
-        if (*st == GPTPS_E_NOTFOUND) return 0;          /* removed meanwhile: it waits again */
-        /* Refused by the write accessor - not by the type, range or choices, which no
-         * other key changes - for a reason that is not memory: a value another key of
-         * the same file may make valid (cfg_apply). */
-        *dep = wrote && *st != GPTPS_OK && *st != GPTPS_E_NOMEM;
+    memset(&c, 0, sizeof c);
+    c.e = e; c.it = it; c.provisional = provisional;
+    *st = gptps_settings_set_file(e->settings, it->key, it->text, why, cap, &wrote,
+                                  provisional ? &c.me.writing : NULL, cfg_file_check, &c);
+    if (!c.entered) return *st != GPTPS_E_NOTFOUND;   /* no setting has it, or the type refused it */
+    if (provisional) {
+        cfg_prov **pp;
+        gptps_mutex_lock(e->m);
+        for (pp = &e->cfg_prov; *pp; pp = &(*pp)->next) if (*pp == &c.me) { *pp = c.me.next; break; }
+        gptps_mutex_unlock(e->m);
     }
+    cb_leave(c.in);
+    if (*st == GPTPS_E_NOTFOUND) return 0;          /* removed meanwhile: it waits again */
+    /* Refused by the write accessor - not by the type, range or choices, which no
+     * other key changes - for a reason that is not memory: a value another key of
+     * the same file may make valid (cfg_apply). */
+    *dep = wrote && *st != GPTPS_OK && *st != GPTPS_E_NOMEM;
     return 1;
 }
 
@@ -4861,7 +4884,8 @@ static size_t cfg_pending_last(gptps *e, uint32_t gen, uint64_t sel, const char 
         int skip;
         gptps_mutex_lock(e->m);
         if (e->toml_gen != gen || i >= gptps_toml_count(e->toml)) { gptps_mutex_unlock(e->m); return (size_t)-1; }
-        skip = gptps_toml_claimed_at(e->toml, i) || gptps_toml_deferred_at(e->toml, i) != sel;
+        skip = gptps_toml_claimed_at(e->toml, i) || gptps_toml_deferred_at(e->toml, i) != sel ||
+               (!all && !gptps_toml_dotted_begins(e->toml, i, prefix, pl));   /* before any formatting */
         if (!skip) {
             gptps_toml_dotted_at(e->toml, i, key, sizeof key);
             skip = !cfg_pending_match(key, prefix, pl, all, subtree);
@@ -4955,6 +4979,12 @@ static void cfg_apply_pending(gptps *e, const char *prefix, int mode, uint64_t h
              * its own), or at a let-go what the hold kept; later passes: what this one
              * put off */
             if (gptps_toml_deferred_at(e->toml, i) != (pass ? me : sel0)) continue;
+            /* The prefix first, read in place: cfg_item_at formats the key, the path
+             * and the value into fixed buffers, and doing that for every entry - under
+             * e->m, at every registration - made the scan cost the file's size in
+             * copies, not in comparisons. Beginning with the prefix is what both
+             * matches below need, so this passes over nothing they would take. */
+            if (!all && !gptps_toml_dotted_begins(e->toml, i, prefix, pl)) continue;
             cfg_item_at(e->toml, i, &it);
             if (cfg_pending_match(it.key, prefix, pl, all, subtree)) { found = 1; break; }
         }

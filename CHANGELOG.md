@@ -202,6 +202,28 @@ the release version and is documented in `include/gptps.h`.
 
 ### Changed
 
+- **perf(settings): the settings registry and the config file stop being quadratic.**
+  Each was a walk of everything already there. A setting's key is now found through a
+  hash index, so a get, a set and the duplicate check of every registration are O(L)
+  expected for a key of L bytes, not O(s L) for s settings: registering 1,600 task types
+  took 8 s, nearly all of it in that check (made again for each cost setting a resource
+  definition publishes per task). Unregistering a type walks its own chain of settings,
+  O(k), not all s; `gptps_settings_get_info(index)` is O(1), not a walk to the index, so
+  listing every setting is O(s), not O(s^2). A save is O(B + s L) for a file of B bytes:
+  placing additions, finding a key's table and its siblings, and grouping the tables a new
+  file adds were scans of the other additions and lines, O(s^2) even with no file there.
+  The config parser indexes the keys it reads by their dotted form, so a file parses in
+  O(B) expected where E keys cost O(E^2) (16k keys took 0.7 s; a generated file of a
+  million, hours). A task registration's sweep of the file's values tests each entry's
+  prefix in place before formatting it under the engine lock, and applying a file value
+  looks its setting up once, not twice. Each setting is one allocation, its key,
+  description and default stored after it at their own lengths, where it was four with a
+  256-byte default buffer. The indexes grow only where a setting is added, so settings
+  reads and writes still allocate nothing (bounded mode); an index that cannot grow is
+  dropped for a walk of the list until it can, so no setting is ever refused for it.
+  Order, messages and the ABI are unchanged. `tests/test_settings_perf.c` gates each
+  shape, and `tests/test_settings_index.c` checks the indexes against the list under
+  random adds and removals, also with their memory refused.
 - **perf(engine): the delayed queue is kept in due order.** Retries in backoff, REQUEUE
   cycles, service restarts, constraint DEFERs and start-later submits wait in `delayed`,
   which every dispatcher pass used to walk in full to find what was due - and a pass runs
