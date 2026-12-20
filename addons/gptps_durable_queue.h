@@ -342,8 +342,11 @@ size_t gptps_dq_drain_quarantine_ex(gptps_dq *dq, gptps_dq_quarantine_cb cb,
  * crash. Memory does not wait for a compaction: a record that closes gives back its
  * name and payload at once, and the closed records' headers are squeezed out of the
  * in-memory table once they are more than half of it (amortized O(1) per record), so
- * the queue holds memory for the records still open and quarantined, not for
- * everything submitted since the last compaction - at open too. The observer's
+ * names and payloads take memory for the records still open and quarantined only, not
+ * for everything submitted since the last compaction - at open too. The squeeze does
+ * not reallocate (it runs on the engine's threads), so the table of headers, about 130
+ * bytes each, keeps its peak capacity until a compaction gives the rest back: after a
+ * burst, call this to return it. The observer's
  * per-event lookup goes through an index of the open records only. */
 gptps_status gptps_dq_compact(gptps_dq *dq);
 

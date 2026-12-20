@@ -19,6 +19,9 @@
  *    write: the tracked offset must equal the file's real size after submits,
  *    markers, a retraction, a refused submit and a compaction - and records past
  *    DQ_REC_STACK bytes, which are streamed in parts, must still replay.
+ * 4. The squeeze keeps the array's capacity (it allocates nothing on the engine's
+ *    threads), so after a burst the headers' array stays at its peak until a
+ *    compaction gives it back: checked with a batch of BURST records, all closed.
  *
  * The add-on is compiled into this file with its allocator redirected, so the test can
  * count the add-on's allocations and nobody else's. MANUAL mode: deterministic.
@@ -53,6 +56,7 @@ static int fails = 0;
 #define ROUNDS  400             /* submits of plain work */
 #define HELD    10              /* records kept open by a paused type */
 #define BIG     1000            /* a payload past DQ_REC_STACK: streamed in parts */
+#define BURST   3000            /* one batch, all closed before the compaction */
 
 static gptps_status task_ok(gptps_ctx *ctx, void *ud)  { (void)ctx; (void)ud; return GPTPS_OK; }
 static gptps_status task_bad(gptps_ctx *ctx, void *ud) { (void)ctx; (void)ud; return GPTPS_E_TASK; }
@@ -206,9 +210,23 @@ int main(void)
     check_end(dq, "cancel");
     CHECK(gptps_dq_pending(dq) == HELD - 1);
 
+    /* 4. a burst: the squeeze keeps the array's capacity at its peak (it runs on the
+     * engine's threads and allocates nothing), and a compaction gives it back */
+    {
+        static gptps_dq_item burst[BURST];
+        for (i = 0; i < BURST; ++i) {
+            burst[i].task_name = "work"; burst[i].payload = "b"; burst[i].len = 1;
+        }
+        CHECK(gptps_dq_submit_batch(dq, burst, BURST) == GPTPS_OK);
+        step_all(e);
+        check_table(dq, "burst");
+        CHECK(dq->cap >= BURST);                                    /* the peak, kept */
+    }
+
     /* a compaction reopens the journal: the tracked end is read again */
     CHECK(gptps_dq_compact(dq) == GPTPS_OK);
     check_end(dq, "compact");
+    CHECK(dq->cap <= 4 * 16 && dq->cap >= dq->n);                  /* back to the open records */
     CHECK(gptps_dq_submit(dq, "work", "after", 5, &h) == GPTPS_OK);
     step_all(e);
     check_end(dq, "after compact");

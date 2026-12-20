@@ -544,13 +544,16 @@ the release version and is documented in `include/gptps.h`.
   the count reaches the lowest target. Still no allocation per wait.
   `tests/test_await_unit.c` counts the needless wake-ups: 0 for 32 waiters (was ~440).
 
-- **`gptps_durable_queue` holds memory for open records only.** A record that closes
+- **`gptps_durable_queue` frees closed records at once.** A record that closes
   (finished, dropped, refused, retracted, drained) now frees its name and payload at
   once instead of keeping them until the next compaction, and the closed records'
   headers are squeezed out of the in-memory table, in place and in seq order, once they
   are more than half of it (amortized O(1) per record). Memory used to grow with every
-  byte submitted since the last compaction; now it follows the open and quarantined
-  records, at open too. The journal itself still grows until a compaction.
+  byte submitted since the last compaction; now names and payloads follow the open and
+  quarantined records, at open too. The squeeze runs on the engine's threads and does
+  not reallocate, so the table of headers (about 130 bytes each) keeps its peak
+  capacity until the next compaction, which gives the rest back (to within 4x of
+  what is open). The journal itself still grows until a compaction.
 - **`gptps_durable_queue`'s event path allocates nothing and makes one write per
   marker.** A record is no longer built in a `malloc`'d copy: small ones (every 'S', 'F',
   'D' and 'Q' marker) are built on the stack, larger ones are written in parts with a

@@ -819,7 +819,11 @@ static dq_rec *find_by_seq(gptps_dq *dq, uint64_t seq)
  * gptps_dq_cancel retracts it finds closed only by another retraction, which is what
  * the NULL it handles there means (do_rewrite has always dropped done records the same
  * way). The array's capacity is kept: the squeeze runs on the engine's threads, under
- * dq->mu, and frees and allocates nothing. */
+ * dq->mu, and frees and allocates nothing. So between compactions the headers' array
+ * stays at its peak size - a burst of a million submits leaves room for a million
+ * headers after they have all closed - and only the names and payloads follow the
+ * open records. A compaction, which the host calls (gptps_dq_compact, an open, a
+ * quarantine drain) and which allocates already, gives the rest back (shrink_recs). */
 static void mark_done(gptps_dq *dq, dq_rec *rc)
 {
     if (rc->done) return;
@@ -838,6 +842,22 @@ static void drop_done(gptps_dq *dq)
     }
     dq->n = keep;
     dq->ndone = 0;
+}
+
+/* After a compaction has dropped the closed records: give back the array's capacity
+ * past twice the power of two that holds what is left, once the array is at least
+ * four times that - the gap keeps a queue that hovers at one size from reallocating
+ * at every compaction. A failed realloc keeps the larger array, which loses nothing.
+ * Run on the host's thread, under dq->mu, where nothing holds a dq_rec pointer. */
+static void shrink_recs(gptps_dq *dq)
+{
+    size_t want = 16;
+    dq_rec *nr;
+    while (want / 2 < dq->n) want <<= 1;
+    if (dq->cap / 4 < want) return;
+    nr = (dq_rec *)realloc(dq->recs, want * sizeof *nr);
+    if (!nr) return;
+    dq->recs = nr; dq->cap = want;
 }
 
 /* Callers run it only where they hold no dq_rec pointer they use afterwards. */
@@ -1394,6 +1414,7 @@ static gptps_status do_rewrite(gptps_dq *dq, int *replaced)
     if (!reopened) return GPTPS_E_IO;
 
     drop_done(dq);   /* compact memory: drop done records, keep pending + quarantined */
+    shrink_recs(dq);
     return dirty ? GPTPS_E_IO : GPTPS_OK;
 }
 
