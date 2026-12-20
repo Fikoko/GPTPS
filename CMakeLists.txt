@@ -1377,6 +1377,16 @@ target_include_directories(test_tui_fit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(test_tui_fit PRIVATE gptps)
 add_test(NAME tui_fit COMMAND test_tui_fit)
 set_tests_properties(tui_fit PROPERTIES TIMEOUT 120)
+# 1.15.2: the live dashboard on a real pty - the alternate screen entered and left, the
+# terminal given back on 'q', Ctrl-C, SIGTERM, a host's SIGINT handler and Ctrl-Z (under
+# job control), repainted at fg; RECENT growing on a tall terminal. POSIX: no pty on Windows.
+if(UNIX)
+    add_executable(test_tui_term tests/test_tui_term.c)
+    target_include_directories(test_tui_term PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+    target_link_libraries(test_tui_term PRIVATE gptps)
+    add_test(NAME tui_term COMMAND test_tui_term)
+    set_tests_properties(tui_term PROPERTIES TIMEOUT 120)
+endif()
 # gptps_tui_source (1.12): the dashboard showing a host's numbers, read only at a frame
 add_executable(test_tui_source tests/test_tui_source.c)
 target_include_directories(test_tui_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)

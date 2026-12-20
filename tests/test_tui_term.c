@@ -1,0 +1,464 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Fikoko. See LICENSE for the full text. */
+/*
+ * test_tui_term (1.15.2) - the live dashboard on a real (pseudo) terminal, and what it
+ * leaves the terminal as. POSIX only. Each case runs gptps_tui_run in a child whose
+ * stdin / stdout / stderr are the slave side of a pty, and drives it from the master:
+ *
+ *   1) quit with 'q': the first frame enters the alternate screen, quitting leaves it,
+ *      and the terminal's modes are what they were;
+ *   2) Ctrl-C (the byte, so the terminal's line discipline sends SIGINT) and 3) SIGTERM:
+ *      the process still ends by that signal, and first gives the terminal back;
+ *   4) a host with its own SIGINT handler: the handler runs, and gptps_tui_run returns;
+ *   5) Ctrl-Z under job control (a middle process plays the shell: the dashboard in its
+ *      own foreground process group): the terminal is given back before the stop, and
+ *      `fg` (SIGCONT) takes it again and repaints the whole frame;
+ *   6) RECENT on a tall terminal (no pty: rec_grow itself): a default-size journal that
+ *      is full grows to the rows the frame leaves blank, keeping its records; one whose
+ *      size was set does not;
+ *   7) and the live loop does grow it: a 60-row pty, more work submitted with its hotkey.
+ *
+ * The add-on is compiled in, as in test_tui_fit, so its statics are in reach.
+ */
+#if !defined(_WIN32)
+#  define _XOPEN_SOURCE 700        /* posix_openpt, grantpt, unlockpt, ptsname */
+#  define _POSIX_C_SOURCE 200809L  /* as the add-on defines it */
+#  define _DARWIN_C_SOURCE 1       /* macOS: TIOCSCTTY and friends beside the POSIX names */
+#endif
+#include "../addons/gptps_tui.c"   /* first: it sets the feature macros */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <time.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <termios.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
+
+static const char ENTER[] = "\x1b[?1049h";
+static const char LEAVE[] = "\x1b[?1049l";
+
+static long ms_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + (long)(ts.tv_nsec / 1000000L);
+}
+
+/* ---- the pty and what came out of it -------------------------------------------- */
+typedef struct {
+    int    master;
+    char   slave[128];
+    char  *out;                /* everything the child wrote, NUL-terminated */
+    size_t n, cap;
+} term;
+
+static int term_open(term *tm, int rows, int cols)
+{
+    struct winsize ws;
+    const char *sn;
+    memset(tm, 0, sizeof *tm);
+    tm->master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (tm->master < 0 || grantpt(tm->master) != 0 || unlockpt(tm->master) != 0) return 0;
+    sn = ptsname(tm->master);
+    if (!sn) return 0;
+    snprintf(tm->slave, sizeof tm->slave, "%s", sn);
+    memset(&ws, 0, sizeof ws);
+    ws.ws_row = (unsigned short)rows; ws.ws_col = (unsigned short)cols;
+    ioctl(tm->master, TIOCSWINSZ, &ws);
+    tm->cap = 1 << 16;
+    tm->out = (char *)malloc(tm->cap);
+    if (!tm->out) return 0;
+    tm->out[0] = 0;
+    return 1;
+}
+
+static void term_close(term *tm)
+{
+    if (tm->master >= 0) close(tm->master);
+    free(tm->out);
+    tm->out = NULL;
+}
+
+/* Read what the child wrote for up to `ms`; with `until`, stop once it has appeared after
+ * offset `from`. Returns whether `until` was seen (1 when there is none). */
+static int term_pump(term *tm, long ms, const char *until, size_t from)
+{
+    long end = ms_now() + ms;
+    for (;;) {
+        struct pollfd pf;
+        long left;
+        if (until && from <= tm->n && strstr(tm->out + from, until)) return 1;
+        left = end - ms_now();
+        if (left <= 0) return until == NULL;
+        pf.fd = tm->master; pf.events = POLLIN; pf.revents = 0;
+        if (poll(&pf, 1, (int)left) <= 0) continue;
+        if (tm->n + 4096 + 1 > tm->cap) {
+            char *nb = (char *)realloc(tm->out, tm->cap * 2);
+            if (!nb) return 0;
+            tm->out = nb; tm->cap *= 2;
+        }
+        {
+            ssize_t r = read(tm->master, tm->out + tm->n, 4096);
+            if (r <= 0) { if (until && strstr(tm->out + from, until)) return 1; return until == NULL; }
+            tm->n += (size_t)r;
+            tm->out[tm->n] = 0;
+        }
+    }
+}
+
+/* the terminal's modes as the slave side has them now: echo and line editing both on */
+static int term_cooked(const term *tm)
+{
+    struct termios tio;
+    int fd = open(tm->slave, O_RDWR | O_NOCTTY), ok;
+    if (fd < 0) return 0;
+    ok = tcgetattr(fd, &tio) == 0 && (tio.c_lflag & ECHO) && (tio.c_lflag & ICANON);
+    close(fd);
+    return ok;
+}
+
+/* the last occurrence of `needle` in the output, or NULL */
+static const char *last_of(const term *tm, const char *needle)
+{
+    const char *p = tm->out, *last = NULL;
+    while ((p = strstr(p, needle)) != NULL) { last = p; ++p; }
+    return last;
+}
+
+/* In the child: the slave becomes the controlling terminal and stdin / stdout / stderr. */
+static void child_take_tty(const term *tm)
+{
+    int fd;
+    setsid();
+    fd = open(tm->slave, O_RDWR);
+    if (fd < 0) _exit(90);
+#ifdef TIOCSCTTY
+    ioctl(fd, TIOCSCTTY, 0);
+#endif
+    dup2(fd, 0); dup2(fd, 1); dup2(fd, 2);
+    if (fd > 2) close(fd);
+    close(tm->master);
+}
+
+/* ---- the dashboard, as a child runs it ------------------------------------------- */
+static gptps_status quick(gptps_ctx *ctx, void *ud) { (void)ctx; (void)ud; return GPTPS_OK; }
+
+static volatile sig_atomic_t host_got;
+static void host_on_int(int s) { (void)s; host_got = 1; }
+
+/* Runs the live dashboard on this process's terminal until it returns, then exits:
+ * 0 when gptps_tui_run returned (10 more when a host handler was installed and ran). */
+static void child_dashboard(int host_handler)
+{
+    gptps *e = NULL;
+    gptps_tui *t;
+    gptps_tui_config c;
+    gptps_task_def d;
+    gptps_handle h;
+    int i;
+    if (host_handler) signal(SIGINT, host_on_int);
+    if (gptps_open(NULL, &e) != GPTPS_OK) _exit(91);
+    memset(&d, 0, sizeof d);
+    d.struct_size = sizeof d; d.name = "quick"; d.run = quick; d.exec = GPTPS_EXEC_INPROC;
+    d.default_cost.struct_size = sizeof d.default_cost; d.default_cost.mem_bytes = 1u << 10;
+    d.default_policy.struct_size = sizeof d.default_policy;
+    gptps_register_task(e, &d);
+    memset(&c, 0, sizeof c);
+    c.struct_size = sizeof c; c.title = "term test"; c.refresh_ms = 50;
+    c.color = 1; c.unicode = 0; c.interactive = -1;
+    t = gptps_tui_install(e, &c);
+    if (!t) _exit(92);
+    gptps_tui_add_task(t, "quick", "Quick", 'w', NULL, 0);
+    for (i = 0; i < 4; ++i) gptps_submit(e, "quick", NULL, 0, &h);
+    gptps_tui_run(t);
+    {   /* after the run, on the main screen: what the ACTIVITY journal holds (case 7) */
+        gptps_tui_health_info hi;
+        memset(&hi, 0, sizeof hi); hi.struct_size = sizeof hi;
+        if (gptps_tui_health(t, &hi) == GPTPS_OK) printf("HELD %llu\n", (unsigned long long)hi.activity_held);
+        fflush(stdout);
+    }
+    gptps_shutdown(e);
+    gptps_tui_close(t);
+    _exit(host_handler ? (host_got ? 10 : 11) : 0);
+}
+
+/* Starts a dashboard child on a fresh pty (rows tall); waits for its first frame. */
+static pid_t start_dashboard_rows(term *tm, int host_handler, int rows)
+{
+    pid_t pid;
+    if (!term_open(tm, rows, 80)) { CHECK(!"pty"); return -1; }
+    pid = fork();
+    if (pid == 0) { child_take_tty(tm); child_dashboard(host_handler); }
+    CHECK(pid > 0);
+    CHECK(term_pump(tm, 5000, "term test", 0));            /* the first frame's title */
+    term_pump(tm, 200, NULL, 0);                            /* and the rest of it */
+    return pid;
+}
+static pid_t start_dashboard(term *tm, int host_handler) { return start_dashboard_rows(tm, host_handler, 24); }
+
+static int wait_for(pid_t pid, long ms, int *status)
+{
+    long end = ms_now() + ms;
+    for (;;) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid) return 1;
+        if (r < 0 || ms_now() > end) return 0;
+        poll(NULL, 0, 20);
+    }
+}
+
+/* the end of what the dashboard wrote gives the terminal back: the main screen, the cursor */
+static void check_given_back(const term *tm)
+{
+    const char *en = last_of(tm, ENTER), *lv = last_of(tm, LEAVE);
+    CHECK(strncmp(tm->out, ENTER, sizeof ENTER - 1) == 0);    /* the very first bytes */
+    if (strncmp(tm->out, ENTER, sizeof ENTER - 1) != 0) printf("  first bytes: %.120s\n", tm->out);
+    CHECK(lv != NULL && (!en || lv > en));                     /* left after the last enter */
+    CHECK(lv && lv - tm->out >= 6 && strncmp(lv - 6, "\x1b[?25h", 6) == 0);   /* the cursor shown */
+    CHECK(term_cooked(tm));
+}
+
+/* 1) */
+static void test_quit(void)
+{
+    term tm; int st = 0; pid_t pid = start_dashboard(&tm, 0);
+    if (pid <= 0) { term_close(&tm); return; }
+    CHECK(!term_cooked(&tm));                                  /* raw while it runs */
+    CHECK(write(tm.master, "q", 1) == 1);
+    CHECK(wait_for(pid, 5000, &st));
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    term_pump(&tm, 100, NULL, 0);
+    check_given_back(&tm);
+    term_close(&tm);
+}
+
+/* 2) 3) the process ends by the signal, as it did before - and the terminal is back */
+static void test_signal(int by_byte, int sig)
+{
+    term tm; int st = 0; pid_t pid = start_dashboard(&tm, 0);
+    if (pid <= 0) { term_close(&tm); return; }
+    if (by_byte) CHECK(write(tm.master, "\x03", 1) == 1);     /* Ctrl-C: ISIG makes it SIGINT */
+    else kill(pid, sig);
+    CHECK(wait_for(pid, 5000, &st));
+    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == sig);
+    term_pump(&tm, 300, NULL, 0);
+    check_given_back(&tm);
+    term_close(&tm);
+}
+
+/* 4) */
+static void test_host_handler(void)
+{
+    term tm; int st = 0; pid_t pid = start_dashboard(&tm, 1);
+    if (pid <= 0) { term_close(&tm); return; }
+    CHECK(write(tm.master, "\x03", 1) == 1);
+    CHECK(wait_for(pid, 5000, &st));
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 10);             /* run returned, the handler ran */
+    term_pump(&tm, 300, NULL, 0);
+    check_given_back(&tm);
+    term_close(&tm);
+}
+
+/* 5) The middle process is the shell: the dashboard runs in a process group of its own,
+ * in the foreground, so the terminal's Ctrl-Z stops it (a session leader's group would be
+ * orphaned, and the kernel drops a terminal stop sent there). The shell reports what it
+ * sees on the terminal ("STOPPED cooked=1"), continues the dashboard as `fg` would, and
+ * exits with its status. */
+static void test_suspend(void)
+{
+    term tm; int st = 0; pid_t sh;
+    if (!term_open(&tm, 24, 80)) { CHECK(!"pty"); return; }
+    sh = fork();
+    if (sh == 0) {
+        pid_t dash;
+        int ds = 0;
+        child_take_tty(&tm);
+        signal(SIGTTOU, SIG_IGN);                  /* the shell gives and takes the terminal */
+        dash = fork();
+        if (dash == 0) {
+            setpgid(0, 0);
+            tcsetpgrp(0, getpgrp());
+            signal(SIGTTOU, SIG_DFL);
+            child_dashboard(0);
+        }
+        setpgid(dash, dash);
+        tcsetpgrp(0, dash);
+        if (waitpid(dash, &ds, WUNTRACED) != dash || !WIFSTOPPED(ds)) _exit(80);
+        tcsetpgrp(0, getpgrp());                   /* the shell has the terminal back */
+        {
+            struct termios tio;
+            int cooked = tcgetattr(0, &tio) == 0 && (tio.c_lflag & ECHO) && (tio.c_lflag & ICANON);
+            char msg[64];
+            int n = snprintf(msg, sizeof msg, "\r\nSTOPPED cooked=%d\r\n", cooked);
+            if (write(1, msg, (size_t)n) < 0) { }
+        }
+        poll(NULL, 0, 200);
+        tcsetpgrp(0, dash);                        /* fg */
+        kill(-dash, SIGCONT);
+        if (waitpid(dash, &ds, 0) != dash) _exit(81);
+        _exit(WIFEXITED(ds) ? WEXITSTATUS(ds) : 82);
+    }
+    CHECK(sh > 0);
+    CHECK(term_pump(&tm, 5000, "term test", 0));
+    term_pump(&tm, 200, NULL, 0);
+    {
+        size_t at = tm.n;
+        const char *stop;
+        CHECK(write(tm.master, "\x1a", 1) == 1);                         /* Ctrl-Z */
+        CHECK(term_pump(&tm, 5000, "STOPPED cooked=1", at));
+        stop = strstr(tm.out + at, "STOPPED");
+        CHECK(stop && strstr(tm.out + at, LEAVE) && strstr(tm.out + at, LEAVE) < stop);   /* given back first */
+        at = tm.n;
+        CHECK(term_pump(&tm, 5000, ENTER, at));                           /* fg: taken again */
+        CHECK(term_pump(&tm, 2000, "term test", at));                     /* the whole frame */
+        CHECK(!term_cooked(&tm));
+        CHECK(write(tm.master, "q", 1) == 1);
+    }
+    CHECK(wait_for(sh, 5000, &st));
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    term_pump(&tm, 200, NULL, 0);
+    CHECK(term_cooked(&tm));
+    term_close(&tm);
+}
+
+/* 7) the live loop grows RECENT on a tall terminal: 60 rows, more work submitted with its
+ * hotkey, and the ACTIVITY journal then holds more than its default 8 */
+static void test_live_grow(void)
+{
+    term tm; int st = 0, k; unsigned long long held = 0; const char *h;
+    pid_t pid = start_dashboard_rows(&tm, 0, 60);
+    if (pid <= 0) { term_close(&tm); return; }
+    for (k = 0; k < 6; ++k) { CHECK(write(tm.master, "w", 1) == 1); term_pump(&tm, 80, NULL, 0); }
+    term_pump(&tm, 400, NULL, 0);
+    CHECK(write(tm.master, "q", 1) == 1);
+    CHECK(term_pump(&tm, 5000, "HELD ", 0));
+    term_pump(&tm, 200, NULL, 0);
+    CHECK(wait_for(pid, 5000, &st));
+    h = strstr(tm.out, "HELD ");
+    if (h) held = strtoull(h + 5, NULL, 10);
+    CHECK(held > TUI_JOURNAL_DEF);
+    if (held <= TUI_JOURNAL_DEF) printf("  activity held: %llu\n", held);
+    term_close(&tm);
+}
+
+/* ---- 6) RECENT on a tall terminal: rec_grow, no pty ------------------------------- */
+static gptps *open_manual(void)
+{
+    gptps_config cfg; gptps *e = NULL;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.struct_size = sizeof cfg; cfg.limits.struct_size = sizeof cfg.limits;
+    cfg.limits.max_concurrent_tasks = 1; cfg.limits.max_memory_bytes = 1u << 20;
+    cfg.mode = GPTPS_RUN_MANUAL;
+    if (gptps_open_ex(&cfg, &e) != GPTPS_OK) return NULL;
+    return e;
+}
+
+static gptps_tui *install(gptps *e, int activity_lines)
+{
+    gptps_tui_config c;
+    memset(&c, 0, sizeof c);
+    c.struct_size = sizeof c; c.kpi = GPTPS_TUI_KPI_FULL; c.color = 0; c.interactive = 0;
+    c.activity_lines = activity_lines;
+    return gptps_tui_install(e, &c);
+}
+
+static void run_quick(gptps *e, int n)
+{
+    gptps_handle h; size_t k; int i;
+    for (i = 0; i < n; ++i) CHECK(gptps_submit(e, "quick", NULL, 0, &h) == GPTPS_OK);
+    while (gptps_step(e, &k) == GPTPS_OK && k) { }
+}
+
+static void test_recent_grows(void)
+{
+    gptps *e = open_manual();
+    gptps_tui *t;
+    gptps_task_def d;
+    tui_act newest;
+    static char frame[1 << 16];
+    if (!e) { CHECK(!"engine"); return; }
+    memset(&d, 0, sizeof d);
+    d.struct_size = sizeof d; d.name = "quick"; d.run = quick; d.exec = GPTPS_EXEC_INPROC;
+    d.default_cost.struct_size = sizeof d.default_cost; d.default_cost.mem_bytes = 1u << 10;
+    d.default_policy.struct_size = sizeof d.default_policy;
+    CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+    t = install(e, 0);
+    CHECK(t != NULL);
+    if (!t) { gptps_shutdown(e); return; }
+    CHECK(t->act_auto && t->prob_auto && t->acap == TUI_JOURNAL_DEF);
+    run_quick(e, 10);                                           /* 30 records: the 8-line ring is full */
+    CHECK(ring_held(t->a_seq, t->a_base, t->acap) == (uint64_t)t->acap);
+    newest = t->act[(t->ahead + t->acap - 1) % t->acap];
+    /* a terminal exactly as tall as the frame: no row left blank - nothing grows */
+    gptps_tui_render(t, frame, sizeof frame);
+    {
+        int lines = 0; const char *p;
+        for (p = frame; *p; ++p) lines += *p == '\n';
+        t->rows = lines + 1;
+    }
+    rec_grow(t, frame);
+    CHECK(t->acap == TUI_JOURNAL_DEF);
+    /* 60 rows, the frame's 3 lines: 56 blank - ACTIVITY grows by them, PROBLEMS stays (not full) */
+    t->rows = 60;
+    rec_grow(t, "a\nb\nc\n");
+    CHECK(t->acap == TUI_JOURNAL_DEF + 56 && t->act_auto);
+    CHECK(t->pcap == TUI_JOURNAL_DEF);
+    /* its records were kept, the newest last, and none counted as lost */
+    CHECK(ring_held(t->a_seq, t->a_base, t->acap) == (uint64_t)TUI_JOURNAL_DEF);
+    CHECK(t->ahead == TUI_JOURNAL_DEF);
+    CHECK(memcmp(&t->act[t->ahead - 1], &newest, sizeof newest) == 0);
+    {
+        gptps_tui_health_info h;
+        memset(&h, 0, sizeof h); h.struct_size = sizeof h;
+        CHECK(gptps_tui_health(t, &h) == GPTPS_OK && h.activity_held == TUI_JOURNAL_DEF);
+    }
+    /* not full now: no more growth */
+    rec_grow(t, "a\n");
+    CHECK(t->acap == TUI_JOURNAL_DEF + 56);
+    /* a size set by the host is the host's: no growth past it */
+    CHECK(gptps_tui_set_recent(t, -1, 10) == GPTPS_OK && t->acap == 10 && !t->act_auto);
+    run_quick(e, 10);
+    rec_grow(t, "a\n");
+    CHECK(t->acap == 10);
+    gptps_shutdown(e);
+    gptps_tui_close(t);
+
+    /* a size given at install is not grown either */
+    e = open_manual();
+    if (!e) { CHECK(!"engine"); return; }
+    CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+    t = install(e, 8);
+    CHECK(t && !t->act_auto);
+    if (t) {
+        run_quick(e, 10);
+        t->rows = 60;
+        rec_grow(t, "a\n");
+        CHECK(t->acap == 8);
+        gptps_shutdown(e);
+        gptps_tui_close(t);
+    } else {
+        gptps_shutdown(e);
+    }
+}
+
+int main(void)
+{
+    signal(SIGPIPE, SIG_IGN);
+    test_recent_grows();
+    test_quit();
+    test_signal(1, SIGINT);
+    test_signal(0, SIGTERM);
+    test_host_handler();
+    test_suspend();
+    test_live_grow();
+    if (fails) { printf("test_tui_term: %d FAILED\n", fails); return 1; }
+    printf("test_tui_term: all passed\n");
+    return 0;
+}
