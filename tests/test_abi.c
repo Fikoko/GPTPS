@@ -550,13 +550,17 @@ int main(void)
             gptps_status (*fnw)(gptps *, uint64_t *) = gptps_next_wake_ms;
             uint64_t w = 0;
             /* gptps_progress: GPTPS_EV_PROGRESS after GPTPS_EV_SNOOZED, and the host
-             * table's `progress` right after cancel_ex, its last member */
+             * table's `progress` right after cancel_ex, then task_lookup, its last member */
             typedef char hp_after[(offsetof(gptps_api_routines, progress) ==
                                    offsetof(gptps_api_routines, cancel_ex) + sizeof(void (*)(void)) &&
-                                   offsetof(gptps_api_routines, progress) + sizeof(void (*)(void)) ==
+                                   offsetof(gptps_api_routines, task_lookup) ==
+                                   offsetof(gptps_api_routines, progress) + sizeof(void (*)(void)) &&
+                                   offsetof(gptps_api_routines, task_lookup) + sizeof(void (*)(void)) ==
                                    sizeof(gptps_api_routines)) ? 1 : -1];
             gptps_status (*fpg)(gptps_ctx *, uint64_t, uint64_t) = gptps_progress;
+            gptps_status (*ftl)(gptps *, const char *, uint64_t *) = gptps_task_lookup;
             (void)sizeof(cfg_hooks); (void)sizeof(hp_after);
+            CHECK(ftl != NULL && ftl(NULL, "x", NULL) == GPTPS_E_INVAL);
             CHECK(GPTPS_EV_PROGRESS == GPTPS_EV_SNOOZED + 1);
             CHECK(fpg != NULL && fpg(NULL, 1, 2) == GPTPS_E_INVAL);
             CHECK(GPTPS_WORKER_DISPATCHER == 0xFFFFFFFFu);

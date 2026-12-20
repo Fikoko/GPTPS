@@ -566,8 +566,24 @@ int main(void)
             CHECK(gptps_task_flags(es, "nope", &fl) == GPTPS_E_NOTFOUND);
             CHECK(gptps_task_flags(es, NULL, &fl) == GPTPS_E_INVAL);
             CHECK(gptps_task_flags(es, "x.y", NULL) == GPTPS_E_INVAL);
+            /* gptps_task_lookup (2.12): exists and flags at once. A disabled type is
+             * NOTFOUND here, as for gptps_task_exists and gptps_submit, though
+             * gptps_task_flags still answers for it. */
+            fl = 99;
+            CHECK(gptps_task_lookup(es, "x.y", &fl) == GPTPS_OK && fl == 0);
+            CHECK(gptps_task_lookup(es, "x.y", NULL) == GPTPS_OK);
+            CHECK(gptps_task_lookup(es, "nope", &fl) == GPTPS_E_NOTFOUND);
+            CHECK(gptps_task_lookup(es, NULL, &fl) == GPTPS_E_INVAL);
+            CHECK(gptps_task_lookup(NULL, "x.y", &fl) == GPTPS_E_INVAL);
+            CHECK(gptps_set_task_enabled(es, "x.y", 0) == GPTPS_OK);
+            fl = 99;
+            CHECK(gptps_task_lookup(es, "x.y", &fl) == GPTPS_E_NOTFOUND && fl == 99);
+            CHECK(gptps_task_flags(es, "x.y", &fl) == GPTPS_OK);
+            CHECK(gptps_set_task_enabled(es, "x.y", 1) == GPTPS_OK);
+            CHECK(gptps_task_lookup(es, "x.y", &fl) == GPTPS_OK);
             CHECK(gptps_unregister_task(es, "x.y", GPTPS_REMOVE_REJECT_IF_BUSY) == GPTPS_OK);
             CHECK(gptps_task_flags(es, "x.y", &fl) == GPTPS_E_NOTFOUND);
+            CHECK(gptps_task_lookup(es, "x.y", &fl) == GPTPS_E_NOTFOUND);
             gptps_shutdown(es);
         }
     }

@@ -199,6 +199,12 @@ the release version and is documented in `include/gptps.h`.
   handle it did not hold used to take a table entry as a live event - and the TUI does
   the same; `gptps_durable_queue` skips SAMPLE and PROGRESS without its lock.
   `tests/test_stats_unit.c` holds stats to it.
+- **`gptps_task_lookup(e, name, &flags)` (ABI 2.12).** `gptps_task_exists` and
+  `gptps_task_flags` in one call: `GPTPS_OK` exactly when the type takes submits
+  (registered, enabled, not draining), with its `GPTPS_TASK_*` flags; otherwise
+  `GPTPS_E_NOTFOUND`, as `gptps_submit` would answer. One registry lookup under one
+  engine lock, where checking both took the lock twice. Appended to the host table as
+  `task_lookup`, with a poison stub in `tools/gptps_conformance`.
 
 ### Changed
 

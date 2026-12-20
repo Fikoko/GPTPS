@@ -534,6 +534,7 @@ gptps_task_get_info(e, 0, &ti);                       /* name, exec, prio, queue
 gptps_engine_totals tot = { .struct_size = sizeof tot };
 gptps_engine_counts(e, &tot);                         /* engine-wide queued/delayed/running/dead */
 uint64_t fl; gptps_task_flags(e, "resize", &fl);      /* GPTPS_TASK_* by name, race-free */
+gptps_task_lookup(e, "resize", &fl);                 /* exists (accepting submits) + flags, one lock */
 
 gptps_set_task_enabled(e, "resize", 0);               /* pause: reject new submits, reversibly */
 gptps_set_task_dispatch_paused(e, "resize", 1);       /* hold: keep taking work, start none of it */

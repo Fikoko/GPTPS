@@ -147,10 +147,16 @@ before using any of the five. All are for in-process bodies: in a `GPTPS_EXEC_OO
 terminal. A plug-in that ends attempts with `complete` must stop doing so before the
 host's `gptps_shutdown` returns: the engine is freed then, as it is for every routine.
 
-Last comes `progress` (2.12): a body reports how far it has got, as a
+Then comes `progress` (2.12): a body reports how far it has got, as a
 `GPTPS_EV_PROGRESS`, at most one per 100 ms an attempt (a call inside the window returns
 `GPTPS_E_BUSY`). Check `api->struct_size >= offsetof(gptps_api_routines, progress) +
 sizeof api->progress`. In-process bodies only, as for `snooze`.
+
+After it, `task_lookup` (2.12): `task_exists` and `task_flags` in one call, one engine
+lock where the two take it twice - what a router that must refuse unknown, disabled and
+service types at its own submit wants. Check `api->struct_size >=
+offsetof(gptps_api_routines, task_lookup) + sizeof api->task_lookup`, and fall back to
+the two older routines on an older host.
 
 A plug-in that measures something of its own names it under its namespace
 (`mytool.queue_depth`) and gives every value its method; MEASUREMENTS.md has the rules.
@@ -170,7 +176,7 @@ v1.4 `register_setting` · v1.8 `unregister_task`, `task_exists`, `define_global
 `GPTPS_TASK_SERVICE`, whose handle has a terminal event per run?), `event_measure` ·
 **2.10** `settings_provisional`, `settings_hold` · **2.12** `ctx_handle`, `ctx_tag`,
 `set_task_dispatch_paused`, `cancel_task_items`, `item_state`, `snooze`, `ctx_snoozes`,
-`complete_later`, `complete`, `cancel_ex`, `progress`.
+`complete_later`, `complete`, `cancel_ex`, `progress`, `task_lookup`.
 
 Deliberately absent, with reasons in the header: engine lifecycle
 (`open`/`shutdown`/`step`/`next_wake_ms`), the process-wide `set_allocator`/`set_log_sink`,
