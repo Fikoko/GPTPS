@@ -7,6 +7,21 @@ the release version and is documented in `include/gptps.h`.
 
 ## [Unreleased]
 
+### Added
+
+- **`tests/test_tui_term.c` (POSIX):** the live dashboard on a real pty. It covers the
+  alternate screen entered and left, the terminal given back on `q`, Ctrl-C, SIGTERM, a
+  host's own SIGINT handler and Ctrl-Z under job control, the repaint at `fg`, and RECENT
+  growing on a tall terminal.
+
+### Changed
+
+- **CI runs once per commit on a pull request.** `push` now triggers only on `main` and on
+  tags, so a branch runs as its pull request instead of twice (push + pull_request). A branch
+  with no PR runs from the Actions tab (`workflow_dispatch`). A newer push to a PR cancels
+  the run it makes obsolete; `main`, tags (and so the release gate), the weekly run and
+  manual runs are never cancelled.
+
 ### Fixed
 
 - **The live dashboard draws on the terminal's alternate screen.** `gptps_tui_run` enters
@@ -27,6 +42,12 @@ the release version and is documented in `include/gptps.h`.
   repaints the whole frame. Before, the shell came back raw, without echo or a cursor, and
   drawn over the dashboard. Suspending stops every thread, so in-process tasks pause while
   their deadlines keep running.
+- **RECENT fills a tall terminal.** The RECENT log was 8 lines however tall the window, and the
+  rest of the screen stayed blank. A journal left at its default size now grows once it's full,
+  to fill the rows the frame leaves blank (problems to half of that). It keeps its records,
+  stays within `tui.budget_kb` and never shrinks. Only the live loop grows it:
+  `gptps_tui_render` and `gptps_tui_snapshot` never resize. A size you set yourself (config,
+  `gptps_tui_set_recent`, `tui.recent`, `tui.activity`) is kept as given.
 - **The dashboard spans a wide terminal.** A frame is now fitted to up to 1000 columns
   (1.15.1: 200). On a wider terminal the title bar and the rule under it stopped short of
   the right edge. Memory is unchanged: the rule still caches its first 200 columns and
