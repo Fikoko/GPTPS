@@ -923,6 +923,11 @@ if(UNIX)
     target_link_libraries(test_xport_opts PRIVATE gptps_xport)
     add_test(NAME xport_opts COMMAND test_xport_opts)
     set_tests_properties(xport_opts PROPERTIES TIMEOUT 30)
+    add_executable(test_xport_respawn tests/test_xport_respawn.c) # opt-in respawn of crashed workers
+    target_include_directories(test_xport_respawn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+    target_link_libraries(test_xport_respawn PRIVATE gptps_xport)
+    add_test(NAME xport_respawn COMMAND test_xport_respawn)
+    set_tests_properties(xport_respawn PROPERTIES TIMEOUT 60)
     if(TARGET gptps_stats)
     add_executable(test_xport_measure tests/test_xport_measure.c) # measurements carried back from worker processes
     target_include_directories(test_xport_measure PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)

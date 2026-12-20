@@ -35,10 +35,11 @@
  *   - Not cross-host. Parent and child are the SAME forked binary, so the frames are
  *     native-endian and unversioned by construction - there is no second peer that
  *     could disagree. A cross-host transport needs gptps_remote's codec.
- *   - Not self-healing. A worker whose link breaks is retired for good; every
- *     request outstanding on it fails with GPTPS_E_IO. It is not respawned: the
- *     parent now has reader threads, and fork() from a multi-threaded process is
- *     only safe before those exist. gptps_xport_live() tells you how many remain.
+ *   - Not self-healing by default. A worker whose link breaks is retired; every
+ *     request outstanding on it fails with GPTPS_E_IO, and is never resent (it may
+ *     have run). Opt in with gptps_xport_config.respawn_max (2.12) and the slot is
+ *     refilled after a backoff, up to that cap: see there for why that is safe from
+ *     a parent that by then has threads. gptps_xport_live() tells you how many are up.
  *   - POSIX only (fork + socketpair), like GPTPS_EXEC_OOP.
  *
  * Fork safety: gptps_xport_open* forks. Call it before your process starts other
@@ -167,6 +168,31 @@ typedef struct {
     /* Appended in 1.10 (a struct ending at child_init_ud is still accepted). Optional,
      * runs after child_init, with child_init_ud; its failure fails the open. */
     gptps_xport_child_init_ex_fn child_init_ex;
+
+    /* Appended in 2.12 (a struct ending at child_init_ex is still accepted, with
+     * respawn off). RESPAWN, both modes. 0 (the default) keeps the old behaviour: a
+     * worker whose link breaks is retired for good. N > 0 lets each worker SLOT be
+     * refilled up to N times over the transport's life, so a crash costs capacity
+     * for a backoff, not forever.
+     *   How, given that fork() from a multi-threaded process is unsafe: open forks
+     * one extra process first, before any thread of ours exists - a spawner that
+     * stays single-threaded, does nothing but fork replacements from its open-time
+     * image, and passes each new link back over a socket. So a replacement is born
+     * exactly as the first workers were (engine mode: a fresh engine, the task table,
+     * child_init, child_init_ex - its hello is read, and one that fails is discarded
+     * and counts as an attempt). It costs one idle process, and only when N > 0.
+     *   What the dead worker held is NOT retried: every request outstanding on it
+     * fails with GPTPS_E_IO, as without respawn, because it may already have run and
+     * the transport cannot know whether running it twice is safe. Resubmit it
+     * yourself if it is idempotent.
+     *   Backoff: the first replacement of a slot waits respawn_backoff_ms (0 => 100),
+     * each further one twice as long, up to respawn_backoff_max_ms (0 => 10000); a
+     * worker that had stayed up at least that long resets it to the start. The wait
+     * ends early when gptps_xport_close begins, and close kills a replacement still
+     * in its setup, so a respawn never holds close up. */
+    uint32_t respawn_max;
+    uint32_t respawn_backoff_ms;
+    uint32_t respawn_backoff_max_ms;
 } gptps_xport_config;
 
 /* Open N workers. NULL on any failure (nothing is left running), and a failure inside
@@ -185,8 +211,13 @@ gptps_xport *gptps_xport_open(size_t nworkers, gptps_xport_run_fn run, void *use
 /* Workers this transport was created with - the pool SIZE, which never changes. */
 size_t gptps_xport_count(gptps_xport *xp);
 
-/* Workers still able to take work. Only ever falls; at 0 every submit is E_IO. */
+/* Workers able to take work right now. Falls when a link breaks; with respawn on
+ * it rises again as each replacement comes up, and without it only ever falls. At 0
+ * every submit is E_IO. */
 size_t gptps_xport_live(gptps_xport *xp);
+
+/* Replacements that came up since open (2.12): 0 unless respawn_max is set. */
+size_t gptps_xport_respawns(gptps_xport *xp);
 
 /* Requests outstanding right now across all live links. */
 size_t gptps_xport_in_flight(gptps_xport *xp);

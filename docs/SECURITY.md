@@ -156,7 +156,9 @@ A child that opens its **own** engine after forking is fully supported. The POSI
 stands regardless: a forked child of a threaded process should `exec()` or `_exit()`.
 (`addons/gptps_xport` in engine mode is exactly this case: each forked worker opens a
 fresh engine of its own after the fork and never touches the parent's. Its handler mode
-runs the handler directly and opens no engine.)
+runs the handler directly and opens no engine. With respawn on, a replacement worker is
+forked not from the parent, which by then has threads, but from a single-threaded
+spawner the parent forked before any.)
 
 ## Signal dispositions
 
@@ -208,8 +210,9 @@ Stated so nobody infers them:
 
 - **No authentication, no encryption, and nothing GPTPS ships opens a socket.** The
   core has no network code at all. `addons/gptps_xport` uses a `socketpair` to its own
-  forked children, and its framing is **not** authenticated; do not put it on a socket
-  you do not control.
+  forked children (with respawn on, also one to its spawner, which passes each
+  replacement's link back over it), and its framing is **not** authenticated; do not put
+  it on a socket you do not control.
 - `addons/gptps_remote` defines a cross-host **wire format** — and only that. It is a
   codec: it encodes and decodes bytes and opens nothing. It is deliberately **not**
   published as a release artifact, because shipping it is what would create a
