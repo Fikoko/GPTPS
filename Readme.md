@@ -510,6 +510,13 @@ size_t n = gptps_settings_count(e);                                   /* enumera
   materialize `tasks.<name>.quality` on every task. A `run()` reads its own value with
   `gptps_task_setting_int(ctx, "quality", &q)`. The engine stores and validates them; both
   round-trip through TOML and appear in the editor.
+- **What it costs:** looking a key up - a get, a set, the duplicate check of a
+  registration - is O(L) expected for a key of L bytes, which is what reading the key
+  costs anyway; listing by index with `gptps_settings_get_info` is O(1) an index;
+  registering or unregistering a task type is O(k) for its k settings, whatever else is
+  registered; a save is O(B + s L) for a file of B bytes, and parsing a config file is
+  O(B) expected. Every one of these used to be a walk: 1,600 task types took 8 s to
+  register ([`tests/test_settings_perf.c`](tests/test_settings_perf.c) gates the shapes).
 - **Editor:** the `tui` add-on includes a live **Settings pane** (`s`) to browse, edit and
   save. It explains the selected setting — what it does, what it takes, its default, and
   whether a change applies at once or at the next start — and says why when it refuses a

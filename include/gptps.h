@@ -2041,11 +2041,14 @@ GPTPS_API gptps_status gptps_task_setting_str(gptps_ctx *ctx, const char *key, c
 
 /* Introspection (index-based; indices are stable until a new task/add-on registers).
  * get_info accepts any struct_size from the 1.0 layout (ending at `defval`) up; the
- * ABI 2.8 copies are filled only when struct_size covers them. */
+ * ABI 2.8 copies are filled only when struct_size covers them. get_info is O(1) an
+ * index (the first call after a removal refills the registry's positional index, O(s),
+ * allocating nothing), so listing every setting is O(s). */
 GPTPS_API size_t       gptps_settings_count(gptps *e);
 GPTPS_API gptps_status gptps_settings_get_info(gptps *e, size_t index, gptps_setting_info *out);
 
-/* String get/set by key. set() validates then applies; GPTPS_E_NOTFOUND for an
+/* String get/set by key, through a hash index: O(L) expected for a key of L bytes,
+ * however many settings there are. set() validates then applies; GPTPS_E_NOTFOUND for an
  * unknown key, GPTPS_E_CONFIG for an invalid value. get() takes the same buffer
  * contract as gptps_task_setting_str above, and for the same reason: size `buf`
  * at GPTPS_SETTINGS_VALUE_MAX and it can never come back short; a smaller one

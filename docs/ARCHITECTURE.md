@@ -595,6 +595,30 @@ in the add-on. Validation (range / enum / parseable) runs in the generic layer
 - **Extensible:** add-ons register settings via the public `gptps_register_setting`
   or the host-table `register_setting` routine; the `tui` Settings pane (`s`) is a
   thin editor over the registry.
+- **Cost, against its floor:** the entries sit on a list in registration order -
+  the order enumeration and save show - with three indexes beside it, built where a
+  setting is added (before any seal, so bounded mode's reads and writes stay
+  allocation-free): by key (open addressing, load at most 1/2, removal by backward
+  shift, so no tombstones), by owner (the head of each task type's chain of its own
+  entries, and one chain of the unowned keys under `tasks.`), and by position (marked
+  stale by a removal and refilled in place by the next read, its room never below the
+  count). A lookup is then O(L) expected for a key of L bytes - the floor, since the key
+  has to be read - where it was O(s L); registering t types of k settings is O(t k L)
+  where the duplicate checks made it O(t^2 k^2 L); unregistering one is O(k + u), u being
+  the host's own keys under `tasks.`, where it walked all s; `gptps_settings_get_info` is
+  O(1) an index where it walked to the index. Each entry is one allocation - the struct,
+  its key, description and default at their own lengths - where it was four, with a
+  256-byte buffer for the default. An index that cannot grow is dropped and the list
+  walked until the next add rebuilds it, so a registration is never refused for an
+  index's memory. The save asks each of its questions - which line holds this key,
+  which table is its own, where its siblings are, what goes after this line, what goes
+  in the same new table - of a table built once: O(B + s L) for B bytes of file, where it
+  was O(F s + A F + A^2) for F lines and A additions. The parser indexes its entries by
+  dotted key as it reads them, so the "set twice" check, and every lookup after the
+  parse, is O(L) expected: a file parses in O(B) expected, where E keys cost O(E^2).
+  `tests/test_settings_perf.c` gates every one of these shapes;
+  `tests/test_settings_index.c` holds the indexes to the list's answers, also while
+  their memory is refused.
 
 ### Generic settings (define without per-key glue)
 
