@@ -120,7 +120,9 @@ extern "C" {
  * `ctx_snoozes`, `complete_later`, `complete` and `cancel_ex` to the host table;
  * and, also 2.12, hooks for embedded and tickless hosts: gptps_next_wake_ms
  * (GPTPS_WAKE_NONE), and the thread hooks worker_start / worker_stop / worker_user
- * appended to gptps_config (GPTPS_WORKER_DISPATCHER). Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
+ * appended to gptps_config (GPTPS_WORKER_DISPATCHER), and gptps_progress with the
+ * GPTPS_EV_PROGRESS kind (progress.done / progress.total) and `progress` appended to
+ * the host table. Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
 #define GPTPS_ABI_VERSION_MAJOR 2u
 #define GPTPS_ABI_VERSION_MINOR 12u
 #define GPTPS_ABI_MAGIC         0x47505450u /* "GPTP" */
@@ -316,6 +318,26 @@ GPTPS_API gptps_status gptps_snooze(gptps_ctx *ctx, uint64_t ms);
  * first run, and for a NULL ctx). Never reset - not by a retry, a REQUEUE cycle or a
  * restart - so a body can bound its own polling. */
 GPTPS_API uint32_t     gptps_ctx_snoozes(const gptps_ctx *ctx);
+
+/* ABI 2.12: PROGRESS - a running body says how far it has got, for a dashboard, a
+ * progress bar or a watchdog that tells a slow item from a stuck one. Emits a
+ * GPTPS_EV_PROGRESS on the body's own thread, carrying `done` and, unless it is 0
+ * (unknown), `total` as the measurements progress.done / progress.total, in whatever
+ * unit the body counts in. The engine reads neither: they decide nothing.
+ *   RATE-LIMITED, so a body may call it from its inner loop: one event per attempt
+ * per GPTPS_PROGRESS_MIN_MS (100 ms, a build-time setting). A call inside that window
+ * emits nothing and returns GPTPS_E_BUSY - its values are superseded by the next one
+ * that gets through, or by the attempt's end; the first call of every attempt always
+ * gets through. GPTPS_OK when emitted (or when nobody observes). The check is the
+ * body's own: it takes no lock, so the cost of a refused call is a clock read.
+ *   In-process bodies (GPTPS_EXEC_INPROC) only: in a GPTPS_EXEC_OOP child, and for
+ * gptps_run_capture, it returns GPTPS_E_INVAL - the child's only channel to the engine
+ * is its result, sent once as it exits, so there is no event to give a report to; a
+ * PROGRAM has no ctx at all. Such a job that wants to report progress writes it
+ * somewhere the host reads (a file, a socket). GPTPS_E_INVAL for a NULL ctx too. Its
+ * callbacks run on the calling thread before it returns, as STARTED's do; a body that
+ * pends (gptps_complete_later) reports only until it returns. */
+GPTPS_API gptps_status gptps_progress(gptps_ctx *ctx, uint64_t done, uint64_t total);
 
 /* ABI 2.12: EXTERNAL COMPLETION - an attempt that a body starts and someone else ends.
  * A body that hands its work to something asynchronous (an RPC, a GPU queue, an I/O
@@ -728,6 +750,7 @@ GPTPS_API void gptps_set_log_sink(gptps_log_sink_fn fn, void *user_data); /* NUL
  *  - Which thread a callback fires on (THREADED mode):
  *      QUEUED                  -> the thread that called gptps_submit;
  *      STARTED/FINISHED/FAILED -> a worker thread;
+ *      PROGRESS                -> the worker running the body that reported it;
  *      RETRIED/DEAD_LETTERED/DROPPED -> the dispatcher thread;
  *      FAILED/GPTPS_E_CANCELLED for an item that is not running -> the dispatcher,
  *        or, for one still queued or parked between attempts (a retry in
@@ -1594,7 +1617,14 @@ typedef enum {
      * run's STARTED as a FINISHED or FAILED would, but NOT the handle: the item waits
      * to run again, and its next run emits a fresh STARTED with the same `attempt`. An
      * observer that counts running attempts must count this as one ending. */
-    GPTPS_EV_SNOOZED
+    GPTPS_EV_SNOOZED,
+    /* ABI 2.12: a running in-process body's own report of how far it has got
+     * (gptps_progress): `measures` holds progress.done and, when the body knows it,
+     * progress.total. Emitted on the body's thread between its run's STARTED and that
+     * run's end, at most one per GPTPS_PROGRESS_MIN_MS (100 ms) per attempt. Like
+     * SAMPLE it is never part of an item's life cycle: it moves no state, ends
+     * nothing, and an observer that does not want it ignores it. */
+    GPTPS_EV_PROGRESS
 } gptps_event_kind;
 
 /* ============================================================================
@@ -1602,7 +1632,9 @@ typedef enum {
  * the design record; in short:
  *   - Reported on FINISHED / FAILED of an attempt that ran as a separate process
  *     (GPTPS_EXEC_PROGRAM, GPTPS_EXEC_OOP), and on SAMPLE events. Never for an
- *     in-process task, which shares the host's memory and threads.
+ *     in-process task, which shares the host's memory and threads. (A PROGRESS event
+ *     uses the same array for what a body REPORTED - progress.done / .total, method
+ *     "task.reported" - which is the body's word, not a measurement.)
  *   - Report, never act: no measurement changes admission, a declaration or a retry.
  *   - Measured, or absent: never estimated, and 0 is a real value.
  *   - Every value carries its method ("cgroup.job.resident", ...), because one name
@@ -1667,6 +1699,12 @@ typedef struct {
  * says it was never the program's doing (a POSIX exit status 127 alone cannot), and
  * the first such failure of a task type also logs a WARN with the error's text. */
 #define GPTPS_M_START_ERROR    "start.error"     /* code, current */
+/* ABI 2.12: on GPTPS_EV_PROGRESS only - what a body reported through gptps_progress,
+ * in its own units (rows, bytes, frames: a count either way), method "task.reported":
+ * the body's word, not a measurement the engine took. progress.total is absent when
+ * the body passed 0 (it does not know). */
+#define GPTPS_M_PROGRESS_DONE  "progress.done"   /* count, current */
+#define GPTPS_M_PROGRESS_TOTAL "progress.total"  /* count, current */
 
 typedef struct {
     size_t           struct_size;   /* = sizeof(gptps_event) */
@@ -2402,6 +2440,9 @@ typedef struct {
     gptps_status         (*complete)(gptps *e, gptps_completion token, gptps_status status,
                                      const void *result, size_t len);
     gptps_status         (*cancel_ex)(gptps *e, gptps_handle h, unsigned flags);
+    /* --- ABI 2.12, after them: gptps_progress, a plug-in body's progress report
+     * (GPTPS_EV_PROGRESS). Check struct_size first: it is the last member. */
+    gptps_status         (*progress)(gptps_ctx *ctx, uint64_t done, uint64_t total);
 
     /* DELIBERATELY ABSENT, so the omissions read as decisions rather than oversights:
      *   open / open_ex / shutdown / step / next_wake_ms - engine LIFECYCLE is the host's. A module

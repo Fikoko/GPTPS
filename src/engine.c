@@ -65,6 +65,11 @@ struct gptps_ctx {
     struct gptps_item *item;             /* the running item (gptps_snooze, gptps_complete_later);
                                           * NULL in an OOP child and for gptps_run_capture */
     uint64_t          snooze_ms;         /* gptps_snooze's delay */
+    gptps_event_cb    ev_cb;             /* gptps_progress: the callback execute() snapshotted */
+    void             *ev_ud;             /* for this attempt, so its PROGRESS goes where its
+                                          * STARTED went */
+    uint64_t          progress_ms;       /* gptps_progress: when this attempt last emitted one */
+    bool              progress_sent;     /* ...and whether it has at all */
     bool              deferred;          /* gptps_complete_later took a token this run. Only
                                           * the body's thread reads or writes it: what lets
                                           * gptps_result_set refuse without a lock, so an early
@@ -1573,6 +1578,47 @@ uint32_t gptps_ctx_snoozes(const gptps_ctx *ctx)
     return (ctx && ctx->item) ? ctx->item->snoozes : 0u;
 }
 
+/* ABI 2.12. At most one PROGRESS per attempt per GPTPS_PROGRESS_MIN_MS: a body that
+ * reports from its inner loop - every row, every block - must not turn the event
+ * path, every observer's lock and an add-on's log ring into its own throughput limit.
+ * Thinned on the body's thread from its own ctx, so the limit costs no lock and no
+ * shared state; what it drops is only ever superseded by a later report or by the
+ * attempt's end. Overridable at build time, like GPTPS_PENDING_CAP. */
+#ifndef GPTPS_PROGRESS_MIN_MS
+#define GPTPS_PROGRESS_MIN_MS 100u
+#endif
+
+/* The body's own thread, between its STARTED and its end, with no lock held: the same
+ * place execute() emits those from, so it is ordered with them for every observer.
+ * The item's fields read here (attempt, tag, due time, cost) are not written while
+ * its body runs. The measurements live on this stack for the synchronous emit. */
+gptps_status gptps_progress(gptps_ctx *ctx, uint64_t done, uint64_t total)
+{
+    gptps *e;
+    gptps_pending_ev p;
+    gptps_measure m[2];
+    size_t nm = 0;
+    uint64_t now;
+    if (!ctx || !ctx->engine || !ctx->item) return GPTPS_E_INVAL;
+    e = ctx->engine;
+    now = gptps_hal_monotonic_ms();
+    if (ctx->progress_sent && now - ctx->progress_ms < GPTPS_PROGRESS_MIN_MS) return GPTPS_E_BUSY;
+    ctx->progress_sent = true;
+    ctx->progress_ms = now;
+    if (!ctx->ev_cb && !e->observers) return GPTPS_OK;   /* nobody listens: nothing to build */
+    m[nm].name = GPTPS_M_PROGRESS_DONE; m[nm].value = done;
+    m[nm].unit = GPTPS_UNIT_COUNT; m[nm].kind = GPTPS_MEASURE_CURRENT;
+    m[nm].flags = 0; m[nm].method = "task.reported"; ++nm;
+    if (total) {                                          /* 0: the body does not know */
+        m[nm].name = GPTPS_M_PROGRESS_TOTAL; m[nm].value = total;
+        m[nm].unit = GPTPS_UNIT_COUNT; m[nm].kind = GPTPS_MEASURE_CURRENT;
+        m[nm].flags = 0; m[nm].method = "task.reported"; ++nm;
+    }
+    ev_fill(&p, GPTPS_EV_PROGRESS, ctx->item, GPTPS_OK);
+    emit_with(e, ctx->ev_cb, ctx->ev_ud, &p, m, nm);
+    return GPTPS_OK;
+}
+
 gptps_status gptps_complete_later(gptps_ctx *ctx, gptps_completion *out_token)
 {
     gptps *e;
@@ -1816,6 +1862,7 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
         memset(&ctx, 0, sizeof ctx);
         ctx.engine = e; ctx.reg = it->reg; ctx.handle = it->handle; ctx.task_name = it->def->name;
         ctx.tag = it->tag; ctx.item = it;
+        ctx.ev_cb = cb; ctx.ev_ud = ud;
         ctx.payload = it->payload; ctx.payload_len = it->payload_len;
         ctx.deadline_ms = it->deadline_ms; ctx.cancel = &it->cancel;
         if (e->max_items) {                /* bounded: results go into this thread's buffer */
@@ -6708,7 +6755,9 @@ static const gptps_api_routines G_API = {
     gptps_ctx_snoozes,
     gptps_complete_later,
     gptps_complete,
-    gptps_cancel_ex
+    gptps_cancel_ex,
+    /* --- ABI 2.12, after them: a body's progress (GPTPS_EV_PROGRESS) */
+    gptps_progress
 };
 
 /* Undo whatever a FAILED addon setup() managed to register before it gave up.

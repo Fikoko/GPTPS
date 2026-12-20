@@ -120,6 +120,7 @@ static uint32_t     p_ctx_snoozes(const gptps_ctx *c) { (void)c; if(!g_poisoned)
 static gptps_status p_complete_later(gptps_ctx *c, gptps_completion *t) { (void)c;(void)t; if(!g_poisoned) g_poisoned="complete_later"; return GPTPS_E_ABI; }
 static gptps_status p_complete(gptps *e, gptps_completion t, gptps_status s, const void *r, size_t n) { (void)e;(void)t;(void)s;(void)r;(void)n; if(!g_poisoned) g_poisoned="complete"; return GPTPS_E_ABI; }
 static gptps_status p_cancel_ex(gptps *e, gptps_handle h, unsigned f) { (void)e;(void)h;(void)f; if(!g_poisoned) g_poisoned="cancel_ex"; return GPTPS_E_ABI; }
+static gptps_status p_progress(gptps_ctx *c, uint64_t d, uint64_t t) { (void)c;(void)d;(void)t; if(!g_poisoned) g_poisoned="progress"; return GPTPS_E_ABI; }
 
 /* emit_event has no public symbol (it is internal to the engine), so the harness
  * supplies a benign stand-in rather than the real thing. A plug-in that emits an
@@ -189,6 +190,7 @@ static void build_table(gptps_api_routines *t, size_t rung_size)
     SLOT(complete_later,          gptps_complete_later,          p_complete_later);
     SLOT(complete,                gptps_complete,                p_complete);
     SLOT(cancel_ex,               gptps_cancel_ex,               p_cancel_ex);
+    SLOT(progress,                gptps_progress,                p_progress);
 #undef SLOT
 }
 

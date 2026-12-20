@@ -220,7 +220,12 @@ for cooperative timeout), `gptps_result_set()` / `gptps_result_set_nocopy()`, an
 `gptps_ctx_handle()` / `gptps_ctx_tag()` for the item's own handle and tag. Also from 2.12:
 `gptps_snooze(ctx, ms)` to run again later without spending an attempt, and
 `gptps_complete_later(ctx, &token)` to leave the attempt for someone else to end - see
-"Snooze, external completion, preemption" under [Common tasks](#common-tasks).
+"Snooze, external completion, preemption" under [Common tasks](#common-tasks) - and
+`gptps_progress(ctx, done, total)` to report how far it has got, as a
+`GPTPS_EV_PROGRESS` event (`progress.done` / `progress.total`), thinned to one per 100 ms
+an attempt so it is safe from an inner loop (a call inside the window returns
+`GPTPS_E_BUSY`). In-process bodies only: an `EXEC_OOP` child's ctx returns
+`GPTPS_E_INVAL`, as its one channel back is its result.
 
 ## Common tasks
 

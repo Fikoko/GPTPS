@@ -168,6 +168,19 @@ the release version and is documented in `include/gptps.h`.
   **`tests/test_worker_hooks.c`** checks one start and one stop per thread, on that
   thread, before `gptps_shutdown` returns, and every body on a started worker.
 
+- **Progress reports: `gptps_progress(ctx, done, total)` and `GPTPS_EV_PROGRESS` (ABI
+  2.12).** A running in-process body says how far it has got; the event carries
+  `progress.done` and (unless 0, unknown) `progress.total` in `measures`, with the method
+  `task.reported`, plus the item's handle, tag and attempt, and goes out on the body's
+  thread between its run's `STARTED` and end. Rate-limited at the source to one per
+  attempt per 100 ms (`GPTPS_PROGRESS_MIN_MS`, a build-time define): a call inside the
+  window emits nothing and returns `GPTPS_E_BUSY`, so it is safe from an inner loop and
+  costs no lock. Not terminal, moves no state. In an `EXEC_OOP` child it returns
+  `GPTPS_E_INVAL`: the child's only channel back is its result, written once at exit, and
+  a framed side channel was not worth reshaping that stream for; PROGRAM jobs have no
+  ctx. Plug-ins reach it through the new last host-table slot `progress`.
+  **`tests/test_progress.c`** covers order, rate limit, a flood, per-attempt limits,
+  no observers and THREADED delivery.
 ### Changed
 
 - **perf(engine): the delayed queue is kept in due order.** Retries in backoff, REQUEUE

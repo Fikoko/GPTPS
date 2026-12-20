@@ -499,8 +499,8 @@ int main(void)
          * GPTPS_E_BUSY, GPTPS_EV_SNOOZED after GPTPS_EV_SAMPLE, GPTPS_ITEM_PENDING and
          * GPTPS_WAIT_SNOOZED at the ends of theirs; gptps_engine_totals appends
          * `pending` after `paused`; the host table appends snooze, ctx_snoozes,
-         * complete_later, complete and cancel_ex right after item_state, cancel_ex the
-         * last member. gptps_completion is a new struct, passed by value: frozen at two
+         * complete_later, complete and cancel_ex right after item_state (`progress`
+         * follows, below). gptps_completion is a new struct, passed by value: frozen at two
          * 64-bit fields. */
         {
             typedef char et_pending[(offsetof(gptps_engine_totals, pending) == offsetof(gptps_engine_totals, paused) + 8 &&
@@ -515,7 +515,7 @@ int main(void)
                                    offsetof(gptps_api_routines, complete_later) + sizeof(void (*)(void)) &&
                                    offsetof(gptps_api_routines, cancel_ex) ==
                                    offsetof(gptps_api_routines, complete) + sizeof(void (*)(void)) &&
-                                   offsetof(gptps_api_routines, cancel_ex) + sizeof(void (*)(void)) ==
+                                   offsetof(gptps_api_routines, cancel_ex) + sizeof(void (*)(void)) <=
                                    sizeof(gptps_api_routines)) ? 1 : -1];
             typedef char tok_frozen[(offsetof(gptps_completion, handle) == 0 &&
                                      offsetof(gptps_completion, gen) == 8 &&
@@ -549,7 +549,16 @@ int main(void)
                                     sizeof(gptps_config)) ? 1 : -1];
             gptps_status (*fnw)(gptps *, uint64_t *) = gptps_next_wake_ms;
             uint64_t w = 0;
-            (void)sizeof(cfg_hooks);
+            /* gptps_progress: GPTPS_EV_PROGRESS after GPTPS_EV_SNOOZED, and the host
+             * table's `progress` right after cancel_ex, its last member */
+            typedef char hp_after[(offsetof(gptps_api_routines, progress) ==
+                                   offsetof(gptps_api_routines, cancel_ex) + sizeof(void (*)(void)) &&
+                                   offsetof(gptps_api_routines, progress) + sizeof(void (*)(void)) ==
+                                   sizeof(gptps_api_routines)) ? 1 : -1];
+            gptps_status (*fpg)(gptps_ctx *, uint64_t, uint64_t) = gptps_progress;
+            (void)sizeof(cfg_hooks); (void)sizeof(hp_after);
+            CHECK(GPTPS_EV_PROGRESS == GPTPS_EV_SNOOZED + 1);
+            CHECK(fpg != NULL && fpg(NULL, 1, 2) == GPTPS_E_INVAL);
             CHECK(GPTPS_WORKER_DISPATCHER == 0xFFFFFFFFu);
             CHECK(fnw != NULL && GPTPS_WAKE_NONE == UINT64_MAX);
             CHECK(fnw(NULL, &w) == GPTPS_E_INVAL && w == GPTPS_WAKE_NONE);

@@ -683,6 +683,13 @@ The host table appends `snooze`, `ctx_snoozes`, `complete_later`, `complete` and
 `cancel_ex`; `gptps_engine_totals` appends `pending`. An item grows by 8 bytes for
 this state (336 on LP64).
 
+2.12's last addition is `gptps_progress` (`GPTPS_EV_PROGRESS`, host-table slot
+`progress`). `execute()` already snapshots the event callback for the attempt; it
+puts it in the ctx, so a report goes out on the body's thread exactly as STARTED did,
+ordered with it and with the run's end for every observer. The rate limit lives in
+the ctx too - the last report's time, per attempt - so it takes no lock and touches no
+shared state; the item does not grow.
+
 ---
 
 ## 12. Verification discipline

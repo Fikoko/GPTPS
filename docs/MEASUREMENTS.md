@@ -81,6 +81,11 @@ size_t               n_measures;
   process (`GPTPS_EXEC_PROGRAM`, `GPTPS_EXEC_OOP`): what that attempt used.
 - On `GPTPS_EV_SAMPLE`, a kind only emitted when sampling is on: values of a running
   attempt at that moment.
+- On `GPTPS_EV_PROGRESS` (ABI 2.12): what a running in-process body REPORTED through
+  `gptps_progress` - `progress.done` and, when known, `progress.total`, with the method
+  `task.reported`. They are the body's word, not a measurement GPTPS took, which is
+  what that method says; they ride the same array so an observer reads them the same
+  way (see [Progress](#progress)).
 - Nowhere else. In-process tasks share the host's memory and threads, so they are never
   measured (rule 2). `DEAD_LETTERED`, `DROPPED` and `RETRIED` report on the item, not
   an attempt, and carry none; the measurements of an item's last attempt are on its
@@ -111,6 +116,8 @@ if (m) printf("%s: peak %llu bytes (%s)\n", ev->task_name,
 | `exit.code` | code | current | how a `GPTPS_EXEC_PROGRAM` job exited (ABI 2.7): 0-255 on POSIX (`posix.wait`), the full 32-bit exit code on Windows (`win.exitcode`), where a crash shows as an NTSTATUS such as `0xC0000005`. Reported on FINISHED and FAILED, only when the program ended on its own |
 | `exit.signal` | code | current | POSIX: the signal that ended a `GPTPS_EXEC_PROGRAM` job (`posix.wait`) - 9 when the OOM killer or anything else outside GPTPS killed it. Never with `exit.code` |
 | `start.error` | code | current | a `GPTPS_EXEC_PROGRAM` job that never started (ABI 2.8): the OS error - errno on POSIX, by step (`posix.chdir` for work_dir, `posix.exec` for the program, `posix.setup`), the Win32 error on Windows (`win.createprocess`). Never with `exit.code` or `exit.signal`: a POSIX exit status of 127 alone cannot tell "not found" from a program that returned 127 |
+| `progress.done` | count | current | on `GPTPS_EV_PROGRESS` only (ABI 2.12): how far a body says it has got, in its own unit; method `task.reported` |
+| `progress.total` | count | current | on `GPTPS_EV_PROGRESS` only (ABI 2.12): what `progress.done` counts toward; absent when the body passed 0, unknown |
 
 A dead letter (ABI 2.8) carries the measurements of the item's last failed attempt,
 these among them, so a report can say why an item ended up there without having kept its
@@ -223,6 +230,29 @@ its `FINISHED` or `FAILED`, so they arrive in order with them; an observer that 
 delays the job's executor, as with every other event. Observers that do not know
 `GPTPS_EV_SAMPLE` must ignore it: an engine never emits it unless the host turned
 sampling on.
+
+## Progress
+
+A running in-process body calls `gptps_progress(ctx, done, total)` (ABI 2.12) to say how
+far it has got; each call that gets through emits a `GPTPS_EV_PROGRESS` on the body's
+thread, between its run's `STARTED` and that run's end, carrying `progress.done` and
+(unless `total` is 0) `progress.total`. The engine reads neither. A watchdog that tells
+a slow item from a stuck one keys on the event's time; a progress bar divides.
+
+It is thinned at the source: one event per attempt per `GPTPS_PROGRESS_MIN_MS` (100 ms;
+a build-time `#define`). A call inside that window emits nothing and returns
+`GPTPS_E_BUSY`, so a body can report from its inner loop without making the event path,
+every observer's lock and the dashboard's journals its throughput limit; the first call
+of every attempt gets through, and what a refused call said is superseded by the next
+report or by the attempt's end. The check reads the clock and the body's own context:
+no lock.
+
+In-process bodies only. A `GPTPS_EXEC_OOP` child's one channel back to the engine is its
+result, written once as it exits, so there is nothing a report could ride on: there
+`gptps_progress` returns `GPTPS_E_INVAL`. A `GPTPS_EXEC_PROGRAM` job has no ctx. Either
+reports progress somewhere the host reads - a file, a socket - if it must. `gptps_stats`,
+the TUI and `gptps_durable_queue` ignore the kind; `gptps_balance` forwards it with the
+router's handle, as it does every event of balanced work.
 
 ## Aggregation: gptps_stats
 

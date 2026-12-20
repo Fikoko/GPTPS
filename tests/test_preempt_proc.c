@@ -10,7 +10,8 @@
  *     a FAILED, then a second STARTED - attempt 1 still - and FINISHED with the second
  *     run's output; no RETRIED, though the type has no retries to spend;
  *  2) the same for a GPTPS_EXEC_OOP job (the forked child is killed);
- *  3) in an OOP child gptps_snooze and gptps_complete_later return GPTPS_E_INVAL, and
+ *  3) in an OOP child gptps_snooze, gptps_complete_later and gptps_progress return
+ *     GPTPS_E_INVAL (the child's one channel is its result: no event to report on), and
  *     an OOP body that returns GPTPS_SNOOZE or GPTPS_PENDING fails its attempt with
  *     GPTPS_E_INVAL.
  * Every handle reaches exactly one terminal event. Each first run marks a file so the
@@ -100,16 +101,17 @@ static gptps_status oop_body(gptps_ctx *c, void *u)
     for (;;) sleep_ms(10);
 }
 
-/* OOP: what snooze and complete_later say in a child. */
+/* OOP: what snooze, complete_later and progress say in a child. */
 static gptps_status oop_probe(gptps_ctx *c, void *u)
 {
     gptps_completion t;
-    char buf[32];
-    int a, b;
+    char buf[48];
+    int a, b, p;
     (void)u;
     a = (int)gptps_snooze(c, 10);
     b = (int)gptps_complete_later(c, &t);
-    snprintf(buf, sizeof buf, "%d,%d", a, b);
+    p = (int)gptps_progress(c, 1, 2);
+    snprintf(buf, sizeof buf, "%d,%d,%d", a, b, p);
     gptps_result_set(c, buf, strlen(buf));
     return GPTPS_OK;
 }
@@ -188,7 +190,7 @@ int main(void)
     wait_for(&g_term[c], 1, 10000);
     {
         char want[32];
-        snprintf(want, sizeof want, "%d,%d", (int)GPTPS_E_INVAL, (int)GPTPS_E_INVAL);
+        snprintf(want, sizeof want, "%d,%d,%d", (int)GPTPS_E_INVAL, (int)GPTPS_E_INVAL, (int)GPTPS_E_INVAL);
         CHECK(LD(g_finished[a]) == 1 && strcmp(g_result[a], want) == 0);
     }
     CHECK(LD(g_term[b]) == 1 && LD(g_snoozed[b]) == 0 && LD(g_fail_status[b]) == GPTPS_E_INVAL);
