@@ -1405,6 +1405,11 @@ static int trk_event(gptps_tui *t, const gptps_event *ev, tui_task *tk)
         if (term) trk_finish(t, sl);                        /* cancelled: whether it ran or not */
         else trk_state(t, sl, TS_LIMBO);                    /* a retry, a dead letter or a drop follows */
         break;
+    case GPTPS_EV_SNOOZED:
+        /* ABI 2.12: the run was set aside (snoozed or preempted) and the handle waits to
+         * run again - pending, not over, and no attempt spent. */
+        if (sl->state == TS_RUNNING) trk_state(t, sl, TS_PENDING);
+        break;
     case GPTPS_EV_RETRIED:
         if (ev->attempt > sl->ann) sl->ann = ev->attempt;
         /* LATE: the attempt it announces has already started or ended, or the handle is
@@ -1504,7 +1509,7 @@ static uint64_t rs_due_ms(gptps_tui *t, uint64_t now)
 static int ev_problem(int k)
 { return k == GPTPS_EV_FAILED || k == GPTPS_EV_RETRIED || k == GPTPS_EV_DEAD_LETTERED || k == GPTPS_EV_DROPPED; }
 static int ev_activity(int k)
-{ return k == GPTPS_EV_QUEUED || k == GPTPS_EV_STARTED || k == GPTPS_EV_FINISHED; }
+{ return k == GPTPS_EV_QUEUED || k == GPTPS_EV_STARTED || k == GPTPS_EV_FINISHED || k == GPTPS_EV_SNOOZED; }
 /* records a ring holds */
 static uint64_t ring_held(uint64_t seq, uint64_t base, int cap) { uint64_t n = seq - base; return cap > 0 && n > (uint64_t)cap ? (uint64_t)cap : (cap > 0 ? n : 0); }
 /* records written since `seen` that the ring (cap; 0: none) no longer holds */
@@ -1543,6 +1548,9 @@ static void tui_on_event(const gptps_event *ev, void *ud)
             if (g && t->inflight) t->inflight--;
             break;
         case GPTPS_EV_RETRIED:       t->retr++; break;
+        /* ABI 2.12: a run set aside (snoozed or preempted) - it ends a run, not the
+         * handle, and is no failure */
+        case GPTPS_EV_SNOOZED:       if (g && t->inflight) t->inflight--; break;
         case GPTPS_EV_DEAD_LETTERED: t->dead++; t->term++; break;
         /* a terminal failure like a dead letter, just not retained (on_failure =
          * drop): it was missing from every count and showed as "?" in the log */
@@ -1648,6 +1656,7 @@ static const char *kind_str(int k)
         case GPTPS_EV_DEAD_LETTERED: return "DEAD";
         case GPTPS_EV_DROPPED:       return "DROPPED";
         case GPTPS_EV_SAMPLE:        return "SAMPLE";
+        case GPTPS_EV_SNOOZED:       return "SNOOZED";
         default:                     return "?";
     }
 }

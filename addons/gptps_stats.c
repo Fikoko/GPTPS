@@ -923,6 +923,18 @@ static void observe_locked(gptps_stats *s, const gptps_event *ev, st_warns *w)
             st_state(s, slot, ST_PENDING); slot->queued_ms = ev->ts_ms; slot->have_queued_ms = 1;
         }
         break;
+    case GPTPS_EV_SNOOZED:
+        /* ABI 2.12: the run was set aside (snoozed or preempted): it ends a run, not the
+         * handle, and spends no attempt. The handle waits again, and its next wait is
+         * measured from here, as a RETRIED's is. */
+        if (slot && slot->state == ST_RUNNING) {
+            GAUGE(in_flight, -1);
+            if (slot->have_started_ms && ev->ts_ms >= slot->started_ms)
+                sample_run(s, t, ev->ts_ms - slot->started_ms);
+            st_state(s, slot, ST_PENDING); GAUGE(pending, 1);
+            slot->queued_ms = ev->ts_ms; slot->have_queued_ms = 1;
+        }
+        break;
     case GPTPS_EV_DEAD_LETTERED:
     case GPTPS_EV_DROPPED:
         if (ev->kind == GPTPS_EV_DEAD_LETTERED) BUMP(dead_lettered); else BUMP(dropped);

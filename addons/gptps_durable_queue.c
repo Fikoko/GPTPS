@@ -1417,6 +1417,15 @@ static void dq_on_event(const gptps_event *ev, void *ud)
             close_or_defer(dq, rc, 'D');
             over = on_trial;
             break;
+        case GPTPS_EV_SNOOZED:
+            /* ABI 2.12: the run was set aside (snoozed or preempted) and ended cleanly:
+             * not in flight, so a crash while it waits to run again is not charged to
+             * it, as after a FAILED. The record stays open: the item runs again. */
+            if (rc->inflight) {
+                rc->inflight = 0; rc->crashes = 0; rc->suspect = 0;
+                append_marker(dq, 'F', rc->seq);
+            }
+            break;
         case GPTPS_EV_DEAD_LETTERED:
         case GPTPS_EV_DROPPED:
             if (!has_flag(ev, GPTPS_EV_FLAG_SHUTDOWN))   /* teardown's: stays pending */
