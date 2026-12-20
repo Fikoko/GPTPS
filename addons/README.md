@@ -179,7 +179,11 @@ gptps_balance_submit_ex(b, "resize", buf, len, /*priority*/ 5, &h);
 - **`gptps_balance_queued()`** / **`gptps_balance_shard_load(i)`** are the gauges;
   install `stats` on the shards for everything else.
 - **Cost:** one lock and one hash lookup per event; a copy of the payload while the
-  item waits here (the engine copies again at dispatch).
+  item waits here (the engine copies again at dispatch). A submit checks the type on
+  shard 0 with one `gptps_task_lookup` (one engine lock, not two); a cancel in the router
+  takes the item out of its heap in O(log n) and frees its payload at once; the router's
+  heap and hash tables shrink as they empty, so memory follows the current backlog, not
+  its peak.
 - **THREADED shards only**: dispatch is driven from their dispatcher threads.
 - **Measured — and where it does NOT help.** `examples/bench_balance.c` runs the same
   heavy-tailed workload (1 in 32 items 100× longer) through round-robin `pool` and

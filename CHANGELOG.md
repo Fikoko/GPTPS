@@ -312,6 +312,16 @@ the release version and is documented in `include/gptps.h`.
   misses). The cap is counted, so it is `max_tenants` exactly: 100 used to take 128
   tenants before overflowing. A power of two, such as the default 64, behaves as before.
   The table costs about 48 bytes per tenant (was 24).
+- **perf(addons): `gptps_balance` frees a cancelled item at once and gives memory back.**
+  A cancel in the router marked the item and left it in the heap, payload and all, until
+  a dispatch popped it; dispatch stops while every shard is full, and as soon as no live
+  item is queued, so cancelled work could hold its payload copies until the next live
+  submit found room, or until close. The heap is now indexed and a cancel removes the
+  item in O(log n) and frees it. The heap and both hash tables shrink by half below a
+  quarter (an eighth for the tables) full, so memory follows the backlog, not its peak.
+  A submit checks its type on shard 0 with one `gptps_task_lookup`, one engine lock
+  where `gptps_task_exists` plus `gptps_task_flags` took two.
+  `tests/test_balance_unit.c` checks the heap after every removal.
 
 ### Fixed
 

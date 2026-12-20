@@ -1162,6 +1162,11 @@ target_include_directories(test_balance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(test_balance PRIVATE gptps_balance gptps_stats)
 add_test(NAME balance COMMAND test_balance)
 set_tests_properties(balance PROPERTIES TIMEOUT 60)
+add_executable(test_balance_unit tests/test_balance_unit.c)   # the router heap: cancel removes, tables shrink (includes the source)
+target_include_directories(test_balance_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_balance_unit PRIVATE gptps_pool)
+add_test(NAME balance_unit COMMAND test_balance_unit)
+set_tests_properties(balance_unit PROPERTIES TIMEOUT 60)
 endif()
 
 if(TARGET gptps_durable_queue)
