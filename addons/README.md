@@ -2,6 +2,10 @@
 
 Optional modules built on the public GPTPS API. They are **not** part of the core
 library — take only what you use.
+What each add-on's operations cost, against the best possible for the same goal, is
+tabulated in [docs/COMPLEXITY.md](../docs/COMPLEXITY.md#add-ons); where each sits among the
+capabilities a task processor is expected to have, in
+[docs/CAPABILITIES.md](../docs/CAPABILITIES.md).
 
 ## Two tiers, and the one question that decides which
 

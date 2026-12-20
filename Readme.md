@@ -24,7 +24,8 @@ processes, or swap the scheduler — never baked into the mechanism-only core.
 - [Embedded / single-threaded mode](#embedded-and-single-threaded-mode) · [Resource budgets & failures](#resource-budgets-failures-add-ons)
 - [Add-ons and plug-ins](#add-ons-and-plug-ins) — the two tiers, namespaces, and taking a subset
 - [Project layout](#project-layout) · [Status](#status) · [Design notes](#design-notes)
-- Reference: [Config keys](docs/CONFIG.md) · [Measurements](docs/MEASUREMENTS.md) · [Writing a plug-in](docs/PLUGINS.md) · [Porting: the HAL contract](docs/HAL.md) · [Bounded mode](docs/BOUNDED.md) · [Packaging / install](docs/PACKAGING.md) · [Architecture](docs/ARCHITECTURE.md) · [Security posture](docs/SECURITY.md) · [Safety artifacts](docs/SAFETY.md)
+- [What it covers](docs/CAPABILITIES.md) — the capabilities of job queues, workflow engines, cluster schedulers, executors and RTOS work queues, and where GPTPS stands on each · [What it costs](docs/COMPLEXITY.md) — every operation's cost against the best possible for the same goal
+- Reference: [Config keys](docs/CONFIG.md) · [Capability map](docs/CAPABILITIES.md) · [Theoretical costs](docs/COMPLEXITY.md) · [Measurements](docs/MEASUREMENTS.md) · [Writing a plug-in](docs/PLUGINS.md) · [Porting: the HAL contract](docs/HAL.md) · [Bounded mode](docs/BOUNDED.md) · [Packaging / install](docs/PACKAGING.md) · [Architecture](docs/ARCHITECTURE.md) · [Security posture](docs/SECURITY.md) · [Safety artifacts](docs/SAFETY.md)
 - [Safety artifacts (commercial)](#safety-artifacts-commercial) · [License](#license)
 
 ## Quick start
@@ -1123,6 +1124,8 @@ gptps/
 ├── gptps.example.toml   ← annotated sample config file
 ├── docs/
 │   ├── ARCHITECTURE.md  how it works inside
+│   ├── CAPABILITIES.md  what a general-purpose task processor does, and where GPTPS stands (core / add-on / recipe / non-goal)
+│   ├── COMPLEXITY.md    theoretical costs: each operation against the best possible for its goal
 │   ├── PLUGINS.md       writing an add-on: which tier, the ABI contract, proving it
 │   ├── PACKAGING.md     getting GPTPS + a subset of its add-ons
 │   ├── SAFETY.md        the planned commercial safety-artifacts package and how it is licensed
@@ -1163,6 +1166,20 @@ misfire and overlap policies), **measurements** of what each process job
 actually used (peak memory, CPU, I/O, cap hit; sampled while it runs if asked; carried
 back from `gptps_xport` workers), the examples + benchmark, CMake + CI + single-file
 amalgamation.
+
+New with ABI 2.12, in the core: **start times** (`GPTPS_SUBMIT_NOT_BEFORE`), a **per-item
+tag** (`GPTPS_SUBMIT_TAG`, `gptps_ctx_handle` / `gptps_ctx_tag`), a **control plane**
+(dispatch pause, per-type intake cap, `gptps_cancel_task_items`, `gptps_item_state`),
+**snooze, external completion and preemption** (`gptps_snooze`, `gptps_complete`,
+`GPTPS_CANCEL_REQUEUE`), `gptps_next_wake_ms` for tickless hosts, worker thread hooks,
+`gptps_progress`, in-process CPU time and `gptps_task_lookup`. As add-ons: **rate limits**
+(`gptps_ratelimit`), **deduplication** (`gptps_dedup`), **per-key limits and strands**
+(`gptps_keyed`), a **handle ledger** (`gptps_ledger`), **heartbeats** (`gptps_watchdog`),
+**wait-free intake** from interrupts (`gptps_ring`), `gptps_orch` graphs with trigger
+rules and data passing, retry backoff with jitter, and `gptps_xport` worker respawn.
+[docs/CAPABILITIES.md](docs/CAPABILITIES.md) maps all of it against what job queues,
+workflow engines, cluster schedulers, executors and RTOS work queues offer, including
+what is deliberately left out.
 
 **Binary plug-ins work** as of ABI 2.1 — see [Add-ons and plug-ins](#add-ons-and-plug-ins).
 Each add-on is its own installable library (`gptps::pool`, …) with a header, a `.pc` file
@@ -1224,7 +1241,9 @@ hang it hangs your host's exit path — so these are contractual, and
   Work parked for a time - retries in backoff, deferred, or not yet at its start -
   costs a pass nothing per item, and parking one is O(log d)
   ([`tests/test_delayed_perf.c`](tests/test_delayed_perf.c)).
-  [`docs/SECURITY.md`](docs/SECURITY.md) has the full table.
+  [`docs/SECURITY.md`](docs/SECURITY.md) has the full table, and
+  [`docs/COMPLEXITY.md`](docs/COMPLEXITY.md) every operation's cost against the best
+  possible for the same goal.
 - Every submitted handle reaches exactly one terminal event — the invariant the
   observer seam, and every add-on built on it, depends on
   ([`tests/test_reconcile.c`](tests/test_reconcile.c)). It holds for a one-shot task
@@ -1288,6 +1307,10 @@ go in the **core**, so that the answer is decided once instead of re-argued per 
 | **A logging framework** | `gptps_set_log_sink` is one function pointer. Anything more is your host's job. |
 | **More executor kinds** | Three (in-process, forked, external program) span the trust and isolation axes. A fourth is nearly always "an existing one plus a runtime" — which is what `addons/gptps_wasm_exec` is. The enum is also now *closed in code* - `gptps_register_task` rejects a kind it does not know, so an older core meeting a newer add-on refuses the work rather than silently running it as something else. |
 | **Convenience wrappers over the C API** | Bindings and sugar belong in their own repos where they can move at their own pace. |
+
+[docs/CAPABILITIES.md](docs/CAPABILITIES.md) places these among everything a
+general-purpose task processor is expected to do, with what GPTPS covers in the core, in an
+add-on or as a recipe, and the items not built yet, each with its reason.
 
 **The tie-break, when nothing above decides it:** *does a user with a name want this?*
 Not "would this be useful" — every proposal is useful to someone hypothetical. This

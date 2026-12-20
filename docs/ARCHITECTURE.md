@@ -7,7 +7,10 @@ work under a declared resource budget, with per-task failure policies and an
 add-on seam for anything domain-specific.
 
 This document describes how it is built. For *usage*, see the [README](../Readme.md);
-for the *API contract*, see [`include/gptps.h`](../include/gptps.h).
+for the *API contract*, see [`include/gptps.h`](../include/gptps.h). What each
+operation costs, set against the best possible for the same goal, is in
+[COMPLEXITY.md](COMPLEXITY.md); what the library covers, and deliberately does not, is in
+[CAPABILITIES.md](CAPABILITIES.md).
 
 ---
 

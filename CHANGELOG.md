@@ -371,6 +371,23 @@ the release version and is documented in `include/gptps.h`.
   exited, like the first workers. New `gptps_xport_respawns()` counts replacements;
   `gptps_xport_live()` now rises again as they come up. `tests/test_xport_respawn.c`.
 
+- **docs/COMPLEXITY.md, "Theoretical costs".** Each subsystem's operations (core queue,
+  admission, delayed work, handles, registry, events, results and shutdown; memory and
+  bounded mode; settings and TOML; exec and HAL; every add-on; the dashboard) in a table
+  of goal, cost now, the best cost possible for that goal under the library's
+  guarantees, and a status: optimal, constant-factor, fixed in this release, or a gap
+  accepted with its reason. Then the cases that are optimal for a non-obvious reason
+  (one engine lock forced by strict priority plus shared budgets, the treap inside the
+  item, one payload copy, per-thread result space, the tombstone-free handle table,
+  STABLE keys for EDF and aging, group commit, and others) and the gaps accepted.
+- **docs/CAPABILITIES.md, "What a general-purpose task processor does, and where GPTPS
+  stands".** The capabilities of job queues, workflow engines, cluster schedulers,
+  in-process executors and RTOS work queues, grouped, each marked core, add-on, recipe
+  or non-goal with how; the recipes, updated for the ABI 2.12 APIs and add-ons; the
+  deliberate non-goals; and what an audit raised that was not built, with the reason.
+  The Readme links both from its Contents and Reference lists, and its Status section
+  now names the ABI 2.12 core APIs and the new add-ons.
+
 ### Changed
 
 - **perf(settings): the settings registry and the config file stop being quadratic.**
