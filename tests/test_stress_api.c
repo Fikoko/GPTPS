@@ -527,6 +527,7 @@ static void observer(const gptps_event *ev, void *ud)
         case GPTPS_EV_DROPPED:       inc(&r->dropped); break;
         case GPTPS_EV_SAMPLE:        break;   /* sampling is off here: never emitted */
         case GPTPS_EV_SNOOZED:       break;   /* no body here snoozes, and nothing preempts */
+        case GPTPS_EV_PROGRESS:      break;   /* no body here reports progress */
     }
     if (closes(ev)) {
         inc(&r->terminal);
