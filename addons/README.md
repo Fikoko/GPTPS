@@ -1028,6 +1028,10 @@ again) · `p` pauses/resumes · `s` settings · `t` tasks ·
 `l` dead letters · `?` help · `q` quits. In the tasks, settings and detail panes `R` (or
 `r`) reads the engine again now; in the dead-letter view `r` re-submits all.
 
+- **Task states (`t`).** Each task row ends in its state: `on`; `paused` (submits refused,
+  `gptps_set_task_enabled`); `held` (submits taken, none started,
+  `gptps_set_task_dispatch_paused`, ABI 2.12 - its queue only grows); `paused+held`; or
+  `draining` (being removed).
 - **Dead letters (`l`).** Draining is the only way to read the engine's dead letters, and
   it takes them, so the view shows their number until you load them (`g`; `r`/`D` load
   them too). Loaded, the dashboard holds them and shows each one's task, status and why

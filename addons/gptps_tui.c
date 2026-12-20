@@ -819,7 +819,7 @@ typedef struct {
  * that is sooner than TUI_DUTY times what the last pass took (it is timed), only then, so
  * the panes hold the engine's lock at most 1% of the time. The pane says how old what it
  * shows is. Touched under rmu only (render, and press); freed when no such pane is shown. */
-typedef struct { char name[TUI_NAME_CAP]; int exec, enabled, removed; int32_t pri; uint32_t queued, running, dead; } tui_ctask;
+typedef struct { char name[TUI_NAME_CAP]; int exec, enabled, removed, held; int32_t pri; uint32_t queued, running, dead; } tui_ctask;
 /* a setting: its key and value in `pool` (offsets), its index in the registry when read */
 typedef struct { size_t key, val, idx; int hot; } tui_cset;
 typedef struct {
@@ -2406,6 +2406,7 @@ static void pc_read(gptps_tui *t, uint64_t now)
             k = &c->tasks[c->n++];
             copy_name(k->name, sizeof k->name, info.name_copy);
             k->exec = (int)info.exec; k->pri = info.priority; k->enabled = info.enabled; k->removed = info.removed;
+            k->held = info.dispatch_paused;   /* ABI 2.12; the header this is built with has it */
             k->queued = info.queued; k->running = info.running; k->dead = info.dead;
         } else {
             gptps_setting_info info;
@@ -2829,8 +2830,12 @@ static size_t render_tasks(gptps_tui *t, char *buf, size_t cap)
         const tui_ctask *k = &c->tasks[i];
         const char *st, *sc;
         char nm[GPTPS_TASK_NAME_MAX * 2 + 2], ex[16], pr[16];
-        st = k->removed ? "draining" : !k->enabled ? "paused" : "on";
-        sc = k->removed ? Y : !k->enabled ? D : G;
+        /* "paused" refuses submits (gptps_set_task_enabled); "held" takes them and starts
+         * none (gptps_set_task_dispatch_paused) - an operator has to tell the two apart,
+         * since only one of them is still filling the queue. */
+        st = k->removed ? "draining" : (!k->enabled && k->held) ? "paused+held" : !k->enabled ? "paused"
+           : k->held ? "held" : "on";
+        sc = k->removed ? Y : (!k->enabled || k->held) ? D : G;
         ex[0] = pr[0] = 0;
         if (wexec) snprintf(ex, sizeof ex, " %-7s", exec_str(k->exec));
         if (wpri) snprintf(pr, sizeof pr, " %4d", (int)k->pri);
