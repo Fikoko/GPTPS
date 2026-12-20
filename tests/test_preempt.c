@@ -18,13 +18,18 @@
  *  5) waiting items are left alone (GPTPS_OK, nothing emitted); argument errors;
  *     flags 0 is gptps_cancel;
  *  6) THREADED: a running body preempted from another thread runs again and
- *     finishes; during shutdown the call is GPTPS_E_SHUTDOWN.
+ *     finishes; during shutdown the call is GPTPS_E_SHUTDOWN;
+ *  7) an item that snoozed and is then preempted after admission but before it starts
+ *     still counts its one attempt once: its dead letter says attempts_run 1. The
+ *     give-back used to reset the snooze's continuation mark, so the next run counted
+ *     the attempt again (attempts_run 2).
  * Every handle reaches exactly one terminal event.
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #  define _POSIX_C_SOURCE 200809L
 #endif
 #include "gptps.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,6 +108,7 @@ static void on_event(const gptps_event *ev, void *ud)
 #define M_PREEMPT_CANCEL 2   /* preempt itself, then gptps_cancel itself */
 #define M_PREEMPT_OTHER  3   /* preempt g_other (admitted, not started) */
 #define M_PEND           4   /* take a token and pend */
+#define M_SNOOZE_PREEMPT 5   /* snooze on the first run, fail on the next */
 
 static gptps_status body(gptps_ctx *c, void *u)
 {
@@ -131,6 +137,8 @@ static gptps_status body(gptps_ctx *c, void *u)
     case M_PEND:
         if (gptps_complete_later(c, &g_tok) != GPTPS_OK) return GPTPS_E_TASK;
         return GPTPS_PENDING;
+    case M_SNOOZE_PREEMPT:
+        return run == 1 ? gptps_snooze(c, 0) : GPTPS_E_TASK;
     default: break;
     }
     return GPTPS_OK;
@@ -324,12 +332,61 @@ static void test_threaded(void)
     CHECK(LD(g_term[b]) == 1 && LD(g_sd_rc) == GPTPS_E_SHUTDOWN);
 }
 
+/* 7) */
+static uint32_t g_dl_runs, g_dl_n;
+static void on_dl(const gptps_dead_letter *dl, void *ud)
+{
+    (void)ud;
+    ++g_dl_n;
+    if (dl->struct_size >= offsetof(gptps_dead_letter, attempts_run) + sizeof dl->attempts_run)
+        g_dl_runs = dl->attempts_run;
+}
+
+static void test_snooze_then_give_back(void)
+{
+    gptps *e;
+    gptps_task_def d;
+    gptps_handle b = 0;
+    gptps_item_phase ph; gptps_wait_reason why;
+    size_t n;
+    int k;
+    reset();
+    e = open_eng(GPTPS_RUN_MANUAL, 2);
+    CHECK(e != NULL); if (!e) return;
+    memset(&d, 0, sizeof d);
+    d.struct_size = sizeof d;
+    d.name = "once"; d.exec = GPTPS_EXEC_INPROC; d.run = body;
+    d.default_cost.struct_size = sizeof d.default_cost;
+    d.default_policy.struct_size = sizeof d.default_policy;
+    d.default_policy.max_retries = 0;                 /* its first failure dead-letters it */
+    d.default_policy.on_failure = GPTPS_ON_FAILURE_DEAD_LETTER;
+    CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+    ST(g_mode, M_SNOOZE_PREEMPT);
+    CHECK(gptps_submit(e, "once", NULL, 0, &b) == GPTPS_OK);
+    g_other = b;
+    /* The step runs b, which snoozes for 0 ms; the step's closing pass parks it,
+     * promotes it at once and admits it, so it waits in `ready`, not started. */
+    CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1);
+    CHECK(LD(g_runs[b]) == 1 && LD(g_snoozed[b]) == 1);
+    CHECK(gptps_item_state(e, b, &ph, &why) == GPTPS_OK && ph == GPTPS_ITEM_RUNNING);
+    CHECK(gptps_cancel_ex(e, b, GPTPS_CANCEL_REQUEUE) == GPTPS_OK);   /* given back unstarted */
+    for (k = 0; k < 10 && LD(g_term[b]) == 0; ++k) CHECK(gptps_step(e, &n) == GPTPS_OK);
+    CHECK(LD(g_runs[b]) == 2 && LD(g_started[b]) == 2);
+    CHECK(LD(g_term[b]) == 1 && LD(g_kind[b]) == GPTPS_EV_DEAD_LETTERED);
+    g_dl_runs = 0; g_dl_n = 0;
+    CHECK(gptps_dead_letter_drain(e, on_dl, NULL) == 1 && g_dl_n == 1);
+    CHECK(g_dl_runs == 1);                            /* one attempt, set aside twice */
+    CHECK(LD(g_bad_attempt) == 0);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+}
+
 int main(void)
 {
     test_self();
     test_ready_and_pending();
     test_noops_args();
     test_threaded();
+    test_snooze_then_give_back();
     if (fails) { printf("%d preempt check(s) FAILED\n", fails); return 1; }
     printf("all preempt checks passed\n");
     return 0;

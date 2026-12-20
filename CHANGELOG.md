@@ -596,6 +596,11 @@ the release version and is documented in `include/gptps.h`.
   case - while a MANUAL shutdown ended the same items at once. They now end at once
   (`DEAD_LETTERED` / `DROPPED`, `GPTPS_E_SHUTDOWN`) in both modes. A retry's backoff, which
   its policy bounds, is still waited out. `tests/test_not_before.c` case 9.
+- **`attempts_run` counts a snoozed attempt once when it is preempted before it starts**
+  (ABI 2.12, not yet released). Giving back an admitted item reset the continuation mark
+  an earlier snooze had left, so its next run counted the same attempt again, and its
+  dead letter said `attempts_run` 2 for one attempt. `tests/test_preempt.c` case 7.
+
 - **The conformance harness filled every host-table slot.** Its full table left
   `task_flags`, `event_measure`, `settings_provisional` and `settings_hold` NULL, so a
   plug-in calling one of them under the harness would crash instead of being tested.

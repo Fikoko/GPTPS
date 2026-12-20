@@ -2765,7 +2765,11 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
                  * and its disposition carries GPTPS_SNOOZE. */
                 if (e->stopping) { end_for_shutdown(e, it, &pend[npend++]); continue; }
                 if (it->aside == GPTPS_ASIDE_SNOOZE && it->snoozes != UINT32_MAX) it->snoozes += 1;
-                it->cont = it->started ? 1 : 0;   /* the next run continues this attempt */
+                /* The next run continues this attempt. One given back before it started
+                 * (step 2 cleared `started` when it promoted it) keeps the mark an
+                 * earlier snooze left: resetting it here counted that attempt twice in
+                 * attempts_run. */
+                it->cont = it->started ? 1 : it->cont;
                 if (it->aside != GPTPS_ASIDE_SNOOZE) it->not_before_ms = now;
                 delayed_insert(e, it);
                 it->wait = GPTPS_WAIT_SNOOZED;
