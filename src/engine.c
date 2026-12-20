@@ -487,6 +487,8 @@ struct gptps {
      * 0 => wait forever (the pre-1.0 behaviour, now opt-in). */
     uint32_t       shutdown_grace_ms;
     uint64_t       stop_deadline_ms;   /* monotonic; 0 = not shutting down / no bound */
+    unsigned char  stop_swept;         /* a teardown with no grace has ended every start and
+                                        * snooze parked in `delayed` (engine_pass, 3b) */
     /* measure.sample_ms (docs/MEASUREMENTS.md): how often a running process job emits
      * a GPTPS_EV_SAMPLE; 0 = never. Read by the executing thread with no lock held,
      * so it is accessed through the HAL's acquire/release pair. */
@@ -3007,6 +3009,27 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
             while (npend < GPTPS_PENDING_CAP && (it = held_pop_any(e)) != NULL)
                 end_for_shutdown(e, it, &pend[npend++]);
             if (e->npaused) more = 1;
+        }
+        /* With no grace (limits.shutdown_grace_ms = 0, "wait forever") nothing below
+         * ever ends parked work, and the dispatcher does not exit while `delayed`
+         * holds anything. Retries there wait out a backoff the policy bounds, and that
+         * wait is the drain the setting asks for. A GPTPS_SUBMIT_NOT_BEFORE start or
+         * a snooze is different: the caller or the body chose the wait, up to
+         * UINT64_MAX, and it is waiting work, not work in flight - so a THREADED
+         * gptps_shutdown waited for it to fall due, a day or for ever, while a MANUAL
+         * one ended it at once. It ends now, as waiting work does at shutdown. One
+         * walk: nothing parks a new start or snooze once stopping (submits are
+         * refused, and a snooze from a run still going ends in the done-drain). */
+        if (e->stopping && !e->stop_deadline_ms && !e->stop_swept) {
+            gptps_item *nx;
+            for (it = e->delayed.head; it && npend < GPTPS_PENDING_CAP; it = nx) {
+                nx = it->next;
+                if (!it->to_start && it->wait != GPTPS_WAIT_SNOOZED) continue;
+                delayed_unlink(e, it);
+                end_for_shutdown(e, it, &pend[npend++]);
+            }
+            if (it) more = 1;           /* pend[] filled up: the next pass goes on */
+            else e->stop_swept = 1;
         }
         if (e->stopping && e->stop_deadline_ms) {
             if (now >= e->stop_deadline_ms) {

@@ -589,6 +589,13 @@ the release version and is documented in `include/gptps.h`.
   waited for it for ever. The flag is now read again under the lock before the park: a
   stop ends the attempt `FAILED` / `GPTPS_E_CANCELLED`, a preempt sets it aside.
   `tests/test_pend_stop.c` makes the window deterministic with a hook on the lock.
+- **A THREADED shutdown with no grace ends parked starts and snoozes at once** (ABI
+  2.12, not yet released). With `limits.shutdown_grace_ms = 0` nothing ended work parked
+  in the delayed queue, so a `GPTPS_SUBMIT_NOT_BEFORE` a day out, or a body that snoozed
+  for `UINT64_MAX`, held `gptps_shutdown` until it fell due - for ever, in the second
+  case - while a MANUAL shutdown ended the same items at once. They now end at once
+  (`DEAD_LETTERED` / `DROPPED`, `GPTPS_E_SHUTDOWN`) in both modes. A retry's backoff, which
+  its policy bounds, is still waited out. `tests/test_not_before.c` case 9.
 - **The conformance harness filled every host-table slot.** Its full table left
   `task_flags`, `event_measure`, `settings_provisional` and `settings_hold` NULL, so a
   plug-in calling one of them under the harness would crash instead of being tested.

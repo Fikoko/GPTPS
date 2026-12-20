@@ -308,7 +308,9 @@ GPTPS_API gptps_status gptps_result_set_nocopy(gptps_ctx *ctx, void *bytes, size
  * snoozed item as they end any item waiting for a time (a FAILED / GPTPS_E_CANCELLED,
  * or the DEAD_LETTERED / DROPPED with GPTPS_E_SHUTDOWN a shutdown gives waiting work),
  * and a body that snoozes while its engine shuts down is ended so too, as a REQUEUE
- * item is: teardown never schedules another run. A body that snoozes after it was asked
+ * item is: teardown never schedules another run. A THREADED shutdown with no grace
+ * (limits.shutdown_grace_ms = 0) ends a snoozed item at once, as MANUAL does, rather
+ * than wait for it to fall due; with a grace, one due within it runs. A body that snoozes after it was asked
  * to stop (gptps_is_cancelled) ends as the stop says, not snoozed.
  *   In-process bodies (GPTPS_EXEC_INPROC) only: in a GPTPS_EXEC_OOP child, and for an
  * executor port's gptps_run_capture, gptps_snooze returns GPTPS_E_INVAL, and a process
@@ -1292,7 +1294,8 @@ typedef struct {
  * At shutdown an item still waiting ends like queued work (GPTPS_EV_DEAD_LETTERED or,
  * under on_failure = drop, GPTPS_EV_DROPPED, status GPTPS_E_SHUTDOWN), and a THREADED
  * shutdown ends one whose start lies past its grace at once instead of waiting the
- * grace out; gptps_shutdown_ex hands it back with what is left of its wait. */
+ * grace out - and, with no grace (limits.shutdown_grace_ms = 0, which waits for work
+ * in flight, not for a start), every one at once; gptps_shutdown_ex hands it back with what is left of its wait. */
 #define GPTPS_SUBMIT_NOT_BEFORE  0x10u /* apply gptps_submit_ext.not_before_in_ms (ABI 2.12) */
 
 /* ABI 2.12: the per-submit options from 2.12 on. gptps_submit_options cannot grow any
@@ -1525,7 +1528,10 @@ GPTPS_API gptps_status gptps_next_wake_ms(gptps *e, uint64_t *out_ms);
  * policy: GPTPS_EV_DEAD_LETTERED, or GPTPS_EV_DROPPED under on_failure = drop,
  * with status GPTPS_E_SHUTDOWN. So is a REQUEUE item that runs out of retries
  * during the drain, which never schedules another cycle - a GPTPS_EV_DEAD_LETTERED,
- * while the attempt's own status stays on its FAILED. A MANUAL engine's waiting
+ * while the attempt's own status stays on its FAILED. With no grace (0) a THREADED
+ * shutdown still ends at once the work waiting for a GPTPS_SUBMIT_NOT_BEFORE start or
+ * a snooze (ABI 2.12): those waits are the caller's, unbounded, and not in flight; a
+ * retry's backoff is waited out. A MANUAL engine's waiting
  * work ends the same way at gptps_shutdown, whatever the grace (no step runs it
  * then; until 1.14 it ended FAILED / GPTPS_E_CANCELLED and was freed). The dead
  * letters these paths make carry that status too. gptps_shutdown frees them with

@@ -23,7 +23,12 @@
  *     wait - which a gptps_submit_ext re-drive parks again;
  *  8) THREADED: an item runs once its start comes, not before; and a shutdown with an
  *     item whose start lies past the grace returns at once rather than waiting out the
- *     30 s grace, handing it back.
+ *     30 s grace, handing it back;
+ *  9) THREADED with no grace (limits.shutdown_grace_ms = 0, "wait forever"): an item a
+ *     day from its start and one whose body snoozed for ever end DEAD_LETTERED /
+ *     GPTPS_E_SHUTDOWN at once, as MANUAL ends them. Before the fix the grace's tail
+ *     cut was the only rule that ended parked work, and with no grace it never ran:
+ *     gptps_shutdown waited a day, or for ever.
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #  define _POSIX_C_SOURCE 200809L
@@ -55,7 +60,7 @@ static int fails = 0;
 static int      g_order[ORD_MAX];   /* payload byte of each item run, in run order */
 static uint64_t g_ran_at[ORD_MAX];  /* gptps_now_ms when it ran */
 static int      g_n;
-static int      g_queued, g_terminal, g_cancelled, g_shutdown_dl;
+static int      g_queued, g_terminal, g_cancelled, g_shutdown_dl, g_snoozed;
 
 static gptps_status task_job(gptps_ctx *c, void *u)
 {
@@ -75,6 +80,7 @@ static void on_event(const gptps_event *ev, void *ud)
     (void)ud;
     switch (ev->kind) {
     case GPTPS_EV_QUEUED: __atomic_add_fetch(&g_queued, 1, __ATOMIC_SEQ_CST); break;
+    case GPTPS_EV_SNOOZED: __atomic_add_fetch(&g_snoozed, 1, __ATOMIC_SEQ_CST); break;
     case GPTPS_EV_FINISHED: case GPTPS_EV_DROPPED: __atomic_add_fetch(&g_terminal, 1, __ATOMIC_SEQ_CST); break;
     case GPTPS_EV_DEAD_LETTERED:
         __atomic_add_fetch(&g_terminal, 1, __ATOMIC_SEQ_CST);
@@ -94,7 +100,7 @@ static void on_event(const gptps_event *ev, void *ud)
 static void reset(void)
 {
     memset(g_order, 0, sizeof g_order); memset(g_ran_at, 0, sizeof g_ran_at);
-    g_n = 0; g_queued = g_terminal = g_cancelled = g_shutdown_dl = 0;
+    g_n = 0; g_queued = g_terminal = g_cancelled = g_shutdown_dl = g_snoozed = 0;
 }
 
 static gptps *open_engine(int manual, uint32_t depth)
@@ -356,6 +362,47 @@ static void case_threaded(void)
     CHECK(__atomic_load_n(&g_terminal, __ATOMIC_SEQ_CST) == 2);
 }
 
+static gptps_status task_snooze_forever(gptps_ctx *c, void *u)
+{
+    (void)u;
+    return gptps_snooze(c, UINT64_MAX);
+}
+
+static void case_threaded_no_grace(void)
+{
+    gptps_config cfg;
+    gptps *e = NULL;
+    gptps_task_def d;
+    uint64_t t0, t1;
+    int k;
+    memset(&cfg, 0, sizeof cfg); cfg.struct_size = sizeof cfg;
+    cfg.limits.struct_size = sizeof cfg.limits;
+    cfg.limits.max_concurrent_tasks = 1;
+    cfg.shutdown_grace_ms = GPTPS_LIMIT_NONE;   /* wait forever for work in flight */
+    cfg.mode = GPTPS_RUN_THREADED;
+    CHECK(gptps_open_ex(&cfg, &e) == GPTPS_OK && e != NULL); if (!e) return;
+    memset(&d, 0, sizeof d); d.struct_size = sizeof d;
+    d.name = "job"; d.run = task_job; d.exec = GPTPS_EXEC_INPROC;
+    d.default_cost.struct_size = sizeof d.default_cost;
+    d.default_policy.struct_size = sizeof d.default_policy;
+    CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+    d.name = "nap"; d.run = task_snooze_forever;
+    CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+    gptps_set_event_cb(e, on_event, NULL);
+    reset();
+    CHECK(submit_at(e, 9, 86400000u, NULL) == GPTPS_OK);       /* a day out */
+    CHECK(gptps_submit(e, "nap", NULL, 0, NULL) == GPTPS_OK);
+    for (k = 0; k < 3000 && __atomic_load_n(&g_snoozed, __ATOMIC_SEQ_CST) == 0; ++k) sleep_ms(2);
+    CHECK(__atomic_load_n(&g_snoozed, __ATOMIC_SEQ_CST) == 1);
+    t0 = gptps_now_ms(NULL);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    t1 = gptps_now_ms(NULL);
+    CHECK(t1 - t0 < 10000u);
+    CHECK(__atomic_load_n(&g_n, __ATOMIC_SEQ_CST) == 0);
+    CHECK(__atomic_load_n(&g_shutdown_dl, __ATOMIC_SEQ_CST) == 2);
+    CHECK(__atomic_load_n(&g_terminal, __ATOMIC_SEQ_CST) == 2);
+}
+
 int main(void)
 {
     case_waits_for_start();
@@ -366,6 +413,7 @@ int main(void)
     case_depth();
     case_shutdown_ex_manual();
     case_threaded();
+    case_threaded_no_grace();
     if (fails) { printf("%d not_before check(s) FAILED\n", fails); return 1; }
     printf("all not_before checks passed\n");
     return 0;
