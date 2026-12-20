@@ -9,6 +9,16 @@ the release version and is documented in `include/gptps.h`.
 
 ### Added
 
+- **`gptps_keyed`, a new add-on: per-key concurrency limits and per-key ordered
+  strands.** Keyed by the item's tag (ABI 2.12), its task type, both, or a key function
+  that may also set the item's limit; an item whose key has `keyed.limit` attempts in
+  flight waits (constraint DEFER, re-asked every `keyed.recheck_ms`). The count is held
+  per handle and given back when the attempt ends, so retries, snoozes, preempts,
+  cancels and another constraint's DEFER neither leak nor double-count it.
+  `gptps_keyed_submit` runs one key's items one at a time, strictly in submit order, each
+  only after the one before reached its terminal event. Tables are sized at install and
+  never grow; a full one makes work wait, never run over its limit. Settings
+  `keyed.limit`, `keyed.key`, `keyed.recheck_ms` (docs/CONFIG.md). Tested by `test_keyed`.
 - **A start time on a submit: `GPTPS_SUBMIT_NOT_BEFORE` (ABI 2.12).** Set the flag and
   `not_before_in_ms` on the new `gptps_submit_ext` and pass `&x.base` to
   `gptps_submit_ex`. The item is `QUEUED` and cancellable at once but waits in the

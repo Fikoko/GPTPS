@@ -223,3 +223,11 @@ key nothing claimed.
 | `localtime` | true or false | `false` | at once | align statistics-history periods to local time instead of UTC (file names stay UTC) |
 | `dir` | a "string" | the `dir` `gptps_statslog_open` is given (required) | next start | the existing directory statistics-history files go in (fixed while the log is open) |
 | `prefix` | a "string" | `"gptps-stats"` | next start | the statistics-history file names' prefix, which retention deletes by (fixed while the log is open) |
+
+### [keyed]
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `limit` | whole number, 1 to 1000000 | `1` | at once | attempts in flight per key (gptps_keyed); an item of a key at its limit waits, and a key function may give an item another limit |
+| `key` | one of `"tag"`, `"task"`, `"task+tag"` | `"tag"` | at once | what keys an item gptps_keyed limits: its tag (an item with no tag is not limited), its task type, or both; unused when the host gave a key function |
+| `recheck_ms` | whole number, 1 to 60000 | `10` | at once | how long an item gptps_keyed holds back (its key at its limit, or behind its strand's head) waits before it is asked again; a key that frees up is taken up within this |

@@ -866,6 +866,12 @@ are worth retrying is policy, and a program's exit code usually says.
 "retry, after this long", per task type or for all of them: a vendor's convention of 1
 retry, 2 bad input, 3 licence server busy is three calls.
 
+**Limits per key, and work in order per key.**
+[`gptps_keyed`](addons/README.md#keyed--per-key-concurrency-limits-and-per-key-ordered-strands)
+caps the attempts in flight per key - a tenant, an account, a device; by the item's tag,
+its task type or a key function of yours - and its strands run one key's items one at a
+time, strictly in submit order, each only after the one before ended.
+
 **What a job actually used.** Admission counts what a task *declares*; the
 out-of-process executors also report what each attempt *used*, because they collect its
 process when it ends. Every `FINISHED` and `FAILED` of an `OOP` or `PROGRAM` attempt
@@ -1070,6 +1076,7 @@ gptps/
 │   ├── gptps_statslog.c statistics history on disk: stats snapshots as JSON lines, rotated + retained
 │   ├── gptps_sched.c    EDF / aging / weighted fair share orderings + shed-late;  gptps_adapt.c  mem_bytes from measured peaks
 │   ├── gptps_retry.c    retry rules by exit code: never, or after a wait
+│   ├── gptps_keyed.c    per-key concurrency limits and per-key ordered strands
 │   ├── gptps_await.c    blocking wait(handle);  gptps_orch.c  run-after / fan-in dependencies
 │   ├── gptps_durable_queue.c  crash-durable journal;  gptps_gpu_quota.c  named-resource quota
 │   ├── gptps_wasm_exec.c  module-as-task;  gptps_tui.c  live terminal dashboard
