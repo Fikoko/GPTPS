@@ -845,6 +845,14 @@ if(UNIX)
     add_test(NAME program COMMAND test_program)
     set_tests_properties(program PROPERTIES TIMEOUT 30)
 
+    # ABI 2.12: preempting process jobs (GPTPS_CANCEL_REQUEUE), and snooze / external
+    # completion refused in an OOP child
+    add_executable(test_preempt_proc tests/test_preempt_proc.c)
+    target_include_directories(test_preempt_proc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_preempt_proc PRIVATE gptps)
+    add_test(NAME preempt_proc COMMAND test_preempt_proc)
+    set_tests_properties(preempt_proc PROPERTIES TIMEOUT 60)
+
     add_executable(test_cgroup tests/test_cgroup.c) # cgroup v2 memory enforcement (self-skips w/o delegation)
     target_include_directories(test_cgroup
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -1383,6 +1391,23 @@ target_include_directories(test_reconcile PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/in
 target_link_libraries(test_reconcile PRIVATE gptps)
 add_test(NAME reconcile COMMAND test_reconcile)
 set_tests_properties(reconcile PROPERTIES TIMEOUT 60)
+
+# --- ABI 2.12: snooze, external completion, preemption back to intake --------
+add_executable(test_snooze tests/test_snooze.c)
+target_include_directories(test_snooze PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_snooze PRIVATE gptps)
+add_test(NAME snooze COMMAND test_snooze)
+set_tests_properties(snooze PROPERTIES TIMEOUT 60)
+add_executable(test_complete tests/test_complete.c)
+target_include_directories(test_complete PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_complete PRIVATE gptps)
+add_test(NAME complete COMMAND test_complete)
+set_tests_properties(complete PROPERTIES TIMEOUT 90)
+add_executable(test_preempt tests/test_preempt.c)
+target_include_directories(test_preempt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_preempt PRIVATE gptps)
+add_test(NAME preempt COMMAND test_preempt)
+set_tests_properties(preempt PROPERTIES TIMEOUT 60)
 
 # --- the public API at random, from many threads, against its invariants ---
 # A logged seed drives every operation; the file says how to replay one. About 10 s

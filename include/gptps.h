@@ -111,7 +111,13 @@ extern "C" {
  * (gptps_item_phase, gptps_wait_reason), a per-type intake cap appended to
  * gptps_task_def as `max_queued` (tasks.<name>.max_queued), `dispatch_paused` and
  * `max_queued` appended to gptps_task_info, `paused` to gptps_engine_totals, and
- * `set_task_dispatch_paused` / `cancel_task_items` / `item_state` to the host table.
+ * `set_task_dispatch_paused` / `cancel_task_items` / `item_state` to the host table;
+ * and, also 2.12, snooze, external completion and preemption: the GPTPS_SNOOZE and
+ * GPTPS_PENDING statuses, gptps_snooze / gptps_ctx_snoozes, gptps_complete_later /
+ * gptps_complete (gptps_completion), gptps_cancel_ex (GPTPS_CANCEL_REQUEUE), the
+ * GPTPS_EV_SNOOZED kind with GPTPS_EV_FLAG_PREEMPTED, GPTPS_ITEM_PENDING,
+ * GPTPS_WAIT_SNOOZED, `pending` appended to gptps_engine_totals, and `snooze`,
+ * `ctx_snoozes`, `complete_later`, `complete` and `cancel_ex` to the host table.
  * Additive, and the loader compares MAJOR only, so no existing add-on is refused. */
 #define GPTPS_ABI_VERSION_MAJOR 2u
 #define GPTPS_ABI_VERSION_MINOR 12u
@@ -169,13 +175,19 @@ typedef enum {
     GPTPS_E_TASK,         /* task returned a non-OK application error */
     GPTPS_E_SHUTDOWN,     /* engine is shutting down */
     GPTPS_E_DENIED,       /* a constraint hook rejected admission */
-    GPTPS_E_BUSY          /* refused rather than wait, e.g. a task removal with work
+    GPTPS_E_BUSY,         /* refused rather than wait, e.g. a task removal with work
                            * outstanding (REJECT_IF_BUSY; DRAIN in MANUAL mode; any removal
                            * that would wait, from a task body or a callback on an engine
                            * thread), gptps_shutdown / gptps_step from a task body or any
                            * callback, or an add-on's call that would wait on its own
                            * callback thread (gptps_xport_submit), or a setup call on a
                            * bounded engine after its first submit (docs/BOUNDED.md) */
+    /* ABI 2.12: the two statuses below are not errors - a task body RETURNS them to say
+     * how its attempt goes on, and no call in this API fails with either. */
+    GPTPS_SNOOZE,         /* "run me again later, on the same handle": the attempt is set
+                           * aside without being spent (gptps_snooze; GPTPS_EV_SNOOZED) */
+    GPTPS_PENDING         /* "my attempt completes later": the body took a completion
+                           * token and someone calls gptps_complete with it */
 } gptps_status;
 
 GPTPS_API const char *gptps_strerror(gptps_status s);
@@ -268,6 +280,116 @@ GPTPS_API gptps_status gptps_result_set(gptps_ctx *ctx, const void *bytes, size_
 GPTPS_API gptps_status gptps_result_set_nocopy(gptps_ctx *ctx, void *bytes, size_t len,
                                                void (*free_cb)(void *bytes));
 
+/* ABI 2.12: SNOOZE - run this item again later, on the same handle, without spending an
+ * attempt. A body that is waiting for something outside the engine (a lock file, a rate
+ * window, an upstream not ready yet) returns gptps_snooze(ctx, ms), which returns
+ * GPTPS_SNOOZE. The attempt then ends with GPTPS_EV_SNOOZED (status GPTPS_SNOOZE) in
+ * place of a FINISHED or FAILED - not a failure, not terminal: `attempt` does not move,
+ * no RETRIED follows, and the retry budget is untouched. The item gives back its
+ * concurrency slot, memory and named-resource reservations and waits in the delayed
+ * queue (gptps_item_state: GPTPS_ITEM_DELAYED, GPTPS_WAIT_SNOOZED) until `ms` have
+ * passed, then queues for admission like any other item - priority, budgets and
+ * constraints apply again - and the next run emits a fresh STARTED with the same
+ * `attempt`. Each run gets a fresh attempt deadline (timeout_seconds / a per-submit
+ * timeout), so a snooze is also how a long poll stays under its timeout. Returning
+ * GPTPS_SNOOZE without calling gptps_snooze snoozes for 0 ms: the item may run again in
+ * the next pass.
+ *   NOT BOUNDED by the engine, deliberately: polling until something is ready is a
+ * legitimate unbounded wait, as a REQUEUE cycle is, and the item costs nothing while it
+ * waits but its own memory. A body that wants a bound counts with gptps_ctx_snoozes and
+ * fails when it has waited long enough. A cancel, a removal or gptps_shutdown ends a
+ * snoozed item as they end any item waiting for a time (a FAILED / GPTPS_E_CANCELLED,
+ * or the DEAD_LETTERED / DROPPED with GPTPS_E_SHUTDOWN a shutdown gives waiting work),
+ * and a body that snoozes while its engine shuts down is ended so too, as a REQUEUE
+ * item is: teardown never schedules another run. A body that snoozes after it was asked
+ * to stop (gptps_is_cancelled) ends as the stop says, not snoozed.
+ *   In-process bodies (GPTPS_EXEC_INPROC) only: in a GPTPS_EXEC_OOP child, and for an
+ * executor port's gptps_run_capture, gptps_snooze returns GPTPS_E_INVAL, and a process
+ * job that reports GPTPS_SNOOZE (or GPTPS_PENDING) fails its attempt with
+ * GPTPS_E_INVAL - the child is gone by then, and the snooze is a decision about the
+ * item, which the parent owns. A body of a GPTPS_TASK_SERVICE may snooze: its instance
+ * restarts after `ms` without the restart counting as a crash. */
+GPTPS_API gptps_status gptps_snooze(gptps_ctx *ctx, uint64_t ms);
+/* ABI 2.12: how many times this item has snoozed since it was submitted (0 on its
+ * first run, and for a NULL ctx). Never reset - not by a retry, a REQUEUE cycle or a
+ * restart - so a body can bound its own polling. */
+GPTPS_API uint32_t     gptps_ctx_snoozes(const gptps_ctx *ctx);
+
+/* ABI 2.12: EXTERNAL COMPLETION - an attempt that a body starts and someone else ends.
+ * A body that hands its work to something asynchronous (an RPC, a GPU queue, an I/O
+ * completion port, a remote worker) takes a token with gptps_complete_later, gives it
+ * to whatever will finish the work, and returns GPTPS_PENDING. Its worker thread is
+ * free at once; the attempt stays open - STARTED has been emitted and nothing else -
+ * until any thread calls gptps_complete(e, token, status, result, len), which ends it
+ * exactly as the body's return would have: a FINISHED carrying `result` for
+ * GPTPS_OK, otherwise a FAILED with `status`, and the item's policy (retry, dead
+ * letter, ...) follows as for any attempt. The events go out on the completing
+ * thread, with the engine lock released, before gptps_complete returns.
+ *
+ * WHAT A PENDING ATTEMPT HOLDS. Its memory and named-resource reservations, until it
+ * completes: the work is still in flight somewhere, and admission must keep counting
+ * it, or a type that pends could over-commit the budget it declared. NOT its
+ * concurrency slot (limits.max_concurrent_tasks): a slot is a worker thread, and
+ * freeing the thread is the point - so the number of attempts in flight at once is
+ * bounded by the budgets, not by the slots. Give such a type a named resource
+ * (gptps_define_resource) sized to what the downstream can take, and the engine admits
+ * no more than that. A pending attempt counts as running in gptps_task_info.running
+ * and gptps_engine_totals.running (gptps_engine_totals.pending, appended, says how many
+ * of them are pending), and gptps_item_state reports GPTPS_ITEM_PENDING.
+ *
+ * THE ATTEMPT'S DEADLINE STILL APPLIES. timeout_seconds or a per-submit timeout runs
+ * from the attempt's start whether the body is running or pending: past it the
+ * attempt ends with a FAILED / GPTPS_E_TIMEOUT (at the dispatcher's next pass, or the
+ * next gptps_step in MANUAL mode), and its policy follows. A gptps_cancel ends a
+ * pending item at once with FAILED / GPTPS_E_CANCELLED, on the calling thread; a
+ * GPTPS_REMOVE_CANCEL removal and gptps_cancel_task_items(GPTPS_CANCEL_RUNNING) end it
+ * so too, at the next pass. gptps_shutdown lets pending attempts complete within
+ * limits.shutdown_grace_ms, as it lets running ones finish, and past it ends them with
+ * FAILED / GPTPS_E_CANCELLED - with no grace (0) it waits for every one of them, so
+ * a lost token holds a THREADED shutdown for good, just as a body that never returns
+ * does. A MANUAL engine's gptps_shutdown ends them at once. Each way, exactly one
+ * terminal event per handle, as always: a pending attempt is an attempt in flight.
+ *
+ * TOKENS. A token names one attempt of one item: the handle and a generation the item
+ * advances each time a token is taken, so a token from an earlier attempt, or one
+ * already used, can never complete a later one. gptps_complete returns
+ * GPTPS_E_NOTFOUND for a stale token - its attempt already ended (completed, timed
+ * out, cancelled, ended by a shutdown or a removal) or never pended - and nothing
+ * happens; the first gptps_complete wins any race. It may come before the body has
+ * returned GPTPS_PENDING (the work finished at once): the outcome is kept and applied
+ * when the body returns. A body that takes a token and then returns anything but
+ * GPTPS_PENDING voids it, and its own status stands; one that returns GPTPS_PENDING
+ * without a token fails its attempt with GPTPS_E_INVAL. One that was asked to stop
+ * meanwhile ends as the stop says. Once it holds a token a body cannot set a result
+ * itself (gptps_result_set returns GPTPS_E_INVAL; one set before is dropped): the
+ * completion delivers it.
+ *
+ * LIMITS. In-process bodies only (GPTPS_EXEC_INPROC): a GPTPS_EXEC_OOP child or a
+ * PROGRAM is gone when its attempt ends, so there is nothing to leave pending - there,
+ * and for gptps_run_capture, gptps_complete_later returns GPTPS_E_INVAL. Not for a
+ * GPTPS_TASK_SERVICE either (GPTPS_E_INVAL): its run is the instance. Never call
+ * gptps_complete once gptps_shutdown has returned - the engine is freed, as for every
+ * call; stop the threads that complete tokens first, or complete or abandon every
+ * token before shutting down (an abandoned one's item is ended by the shutdown). In
+ * MANUAL mode gptps_complete returns GPTPS_E_SHUTDOWN once gptps_shutdown has begun.
+ *
+ * gptps_complete_later: GPTPS_OK and *out_token filled; the same token again if the
+ * body asks twice in one run. gptps_complete: GPTPS_OK when the attempt was ended (or,
+ * for an early completion, recorded); GPTPS_E_NOTFOUND as above; GPTPS_E_INVAL for a
+ * NULL engine, a zero token, a `status` of GPTPS_SNOOZE or GPTPS_PENDING, or a result
+ * longer than gptps_config.max_result_bytes on a bounded engine (docs/BOUNDED.md);
+ * GPTPS_E_NOMEM if an early completion's result could not be copied (the token stays
+ * good); GPTPS_E_SHUTDOWN in a forked child, or as above. The result bytes are copied
+ * only for an early completion, as gptps_result_set copies; otherwise they are lent
+ * to the FINISHED event for its callbacks, and the caller keeps them. */
+typedef struct {
+    gptps_handle handle;   /* the item */
+    uint64_t     gen;      /* which of its attempts; never 0 in a valid token */
+} gptps_completion;
+GPTPS_API gptps_status gptps_complete_later(gptps_ctx *ctx, gptps_completion *out_token);
+GPTPS_API gptps_status gptps_complete(gptps *e, gptps_completion token, gptps_status status,
+                                      const void *result, size_t len);
+
 /* ============================================================================
  * TASK DEFINITION (direct in-process registration).
  *   run():  do the work. Read input via gptps_payload(); deliver output via
@@ -275,6 +397,10 @@ GPTPS_API gptps_status gptps_result_set_nocopy(gptps_ctx *ctx, void *bytes, size
  *           GPTPS_OK on success or GPTPS_E_TASK (or a specific code) on failure.
  *           Returning GPTPS_E_CANCELLED ends the item as a cancel does: one
  *           terminal FAILED carrying it, never a retry or a dead letter.
+ *           ABI 2.12: return gptps_snooze(ctx, ms) (GPTPS_SNOOZE) to run again
+ *           later without spending the attempt, or GPTPS_PENDING after
+ *           gptps_complete_later to have the attempt completed by someone else
+ *           (both in-process only; see gptps_snooze and gptps_complete_later).
  *   cost(): OPTIONAL. Fill *out from the payload for dynamic per-item cost.
  *           If NULL, `default_cost` is used (config may override).
  * ==========================================================================*/
@@ -901,6 +1027,10 @@ typedef struct {
     /* ABI 2.12: of `queued`, those held back by gptps_set_task_dispatch_paused.
      * Written only if your struct_size covers it. */
     uint64_t paused;
+    /* ABI 2.12: of `running`, attempts whose body returned GPTPS_PENDING and that wait
+     * for gptps_complete (they hold their memory and resources, not a slot). Written
+     * only if your struct_size covers it. */
+    uint64_t pending;
 } gptps_engine_totals;
 /* Fill *out. Fields appended later are written only if your struct_size covers them;
  * nothing past your struct_size is touched. GPTPS_E_INVAL for a NULL argument or a
@@ -1173,6 +1303,39 @@ GPTPS_API gptps_status gptps_submit_ex(gptps *e, const char *task_name,
  * from any thread, including from inside an event callback. */
 GPTPS_API gptps_status gptps_cancel(gptps *e, gptps_handle h);
 
+/* ABI 2.12: gptps_cancel with flags. flags 0 is gptps_cancel. GPTPS_CANCEL_REQUEUE is
+ * PREEMPTION: stop the item's current attempt and put the SAME handle back to wait for
+ * admission, with no terminal event - for a policy that must make room now (a
+ * high-priority arrival, a budget cut, a node draining) without losing the work or
+ * its identity. The attempt is not spent: `attempt` does not move, nothing is retried
+ * or dead-lettered, and the item queues again at its own priority, behind the equals
+ * already waiting. What happens depends on where the item is:
+ *   - running as a process job (GPTPS_EXEC_OOP / GPTPS_EXEC_PROGRAM): the child is
+ *     stopped as a cancel stops it (killed within ~200 ms, or a PROGRAM type's
+ *     stop_grace_ms stop), and the attempt ends with GPTPS_EV_SNOOZED carrying
+ *     GPTPS_EV_FLAG_PREEMPTED in place of its FAILED. A child that had already ended
+ *     on its own keeps its own outcome - a FINISHED stays finished.
+ *   - running in process: cooperative, as every in-process stop is - the body sees
+ *     gptps_is_cancelled() and, when it returns anything but GPTPS_OK, its attempt is
+ *     preempted the same way (a GPTPS_OK return stands: the work is done).
+ *   - pending (gptps_complete_later): the attempt ends at once, on the calling thread,
+ *     with the same GPTPS_EV_SNOOZED; its token goes stale.
+ *   - admitted but not started: given back to the queue before it starts; no event.
+ *   - waiting (queued, held by a dispatch pause, delayed): nothing to stop - GPTPS_OK
+ *     and it stays as it is.
+ * The item gives back its slot and reservations and its next run emits a fresh
+ * STARTED; a THREADED shutdown ends an item preempted after it began like other work
+ * that would have to run again (DEAD_LETTERED / DROPPED, GPTPS_E_SHUTDOWN). A
+ * gptps_cancel wins over a preempt it meets - the item then ends FAILED /
+ * GPTPS_E_CANCELLED - and so does a deadline that passed first (GPTPS_E_TIMEOUT).
+ * Returns GPTPS_OK as above, GPTPS_E_NOTFOUND if the handle is unknown, already
+ * accounted for, or its attempt is over or already being stopped, GPTPS_E_INVAL for an
+ * unknown flag, GPTPS_E_SHUTDOWN during teardown. Safe from any thread, including an
+ * event callback. Nothing here decides WHEN to preempt: that is a policy, and belongs
+ * to the host or an add-on (gptps_item_state tells it what is running). */
+#define GPTPS_CANCEL_REQUEUE 0x2u   /* gptps_cancel_ex: stop the attempt, keep the handle queued */
+GPTPS_API gptps_status gptps_cancel_ex(gptps *e, gptps_handle h, unsigned flags);
+
 /* ABI 2.12: cancel every item of one type that is waiting - queued, held by a dispatch
  * pause, or waiting for a time (backoff, a DEFER, a start time) - and, with
  * GPTPS_CANCEL_RUNNING, every one admitted or in flight too, each exactly as
@@ -1198,8 +1361,10 @@ typedef enum {
                               * is out or on its way); also a retained dead letter */
     GPTPS_ITEM_QUEUED,       /* waiting to be admitted */
     GPTPS_ITEM_DELAYED,      /* waiting for a time before it may be admitted */
-    GPTPS_ITEM_RUNNING       /* admitted: about to start, running, or run and awaiting
+    GPTPS_ITEM_RUNNING,      /* admitted: about to start, running, or run and awaiting
                               * the engine's verdict (gptps_task_info.running counts it) */
+    GPTPS_ITEM_PENDING       /* ABI 2.12: its body returned GPTPS_PENDING and the attempt
+                              * waits for gptps_complete (running counts it too) */
 } gptps_item_phase;
 
 typedef enum {
@@ -1215,7 +1380,9 @@ typedef enum {
     GPTPS_WAIT_PAUSED,       /* its type's dispatch is paused (gptps_set_task_dispatch_paused) */
     GPTPS_WAIT_DEFERRED,     /* DELAYED: a constraint answered GPTPS_DEFER */
     GPTPS_WAIT_NOT_BEFORE,   /* DELAYED: its GPTPS_SUBMIT_NOT_BEFORE start */
-    GPTPS_WAIT_BACKOFF       /* DELAYED: a retry's backoff, a REQUEUE cycle, a service restart */
+    GPTPS_WAIT_BACKOFF,      /* DELAYED: a retry's backoff, a REQUEUE cycle, a service restart */
+    GPTPS_WAIT_SNOOZED       /* DELAYED (ABI 2.12): its body snoozed (gptps_snooze), or it
+                              * was preempted (GPTPS_CANCEL_REQUEUE) on its way back */
 } gptps_wait_reason;
 
 /* Fill *out_phase and, if not NULL, *out_reason for the item `h` names. O(1): the item
@@ -1225,7 +1392,8 @@ typedef enum {
  * the first that holds of SLOTS, MEMORY, RESOURCE, RESERVED, PAUSED (a held item is
  * always PAUSED); NONE means it would be admitted now but for the items ranked ahead of
  * it, or the dispatcher's (or the host's gptps_step) next pass. A DELAYED one's is
- * DEFERRED, NOT_BEFORE or BACKOFF. A RUNNING or GONE one's is NONE. The answer is a
+ * DEFERRED, NOT_BEFORE, BACKOFF or SNOOZED. A RUNNING, PENDING or GONE one's is NONE.
+ * A caller built before PENDING was appended may meet the value; treat it as RUNNING. The answer is a
  * snapshot: by the time it is read the item may have moved on. GPTPS_OK if the item is
  * live; GPTPS_E_NOTFOUND (phase GONE) if not; GPTPS_E_INVAL for a NULL engine or
  * out_phase; GPTPS_E_SHUTDOWN in a forked child. */
@@ -1363,7 +1531,14 @@ typedef enum {
     /* ABI 2.5: a running process job's measurements at one moment (kind
      * GPTPS_MEASURE_CURRENT, e.g. mem.current). Emitted only when the host sets
      * measure.sample_ms; never part of an item's life cycle. */
-    GPTPS_EV_SAMPLE
+    GPTPS_EV_SAMPLE,
+    /* ABI 2.12: an attempt set aside without being spent - its body snoozed
+     * (gptps_snooze; status GPTPS_SNOOZE) or it was preempted (gptps_cancel_ex with
+     * GPTPS_CANCEL_REQUEUE; status GPTPS_SNOOZE, GPTPS_EV_FLAG_PREEMPTED). It ends that
+     * run's STARTED as a FINISHED or FAILED would, but NOT the handle: the item waits
+     * to run again, and its next run emits a fresh STARTED with the same `attempt`. An
+     * observer that counts running attempts must count this as one ending. */
+    GPTPS_EV_SNOOZED
 } gptps_event_kind;
 
 /* ============================================================================
@@ -1504,6 +1679,9 @@ typedef struct {
  * outside was requested by the time the attempt ended - even if the body had
  * already returned the status on its own. Never set on any other kind of event. */
 #define GPTPS_EV_FLAG_SELF_CANCELLED 0x2u
+/* On a GPTPS_EV_SNOOZED (ABI 2.12): the attempt was preempted (gptps_cancel_ex with
+ * GPTPS_CANCEL_REQUEUE), not snoozed by its body. Never set on any other kind. */
+#define GPTPS_EV_FLAG_PREEMPTED 0x4u
 
 /* The event's measurement called `name`, or NULL: none by that name, an event from a
  * build before 2.5 (struct_size too short), or a NULL argument. */
@@ -2159,6 +2337,15 @@ typedef struct {
                                               size_t *out_count);
     gptps_status         (*item_state)(gptps *e, gptps_handle h, gptps_item_phase *out_phase,
                                        gptps_wait_reason *out_reason);
+    /* --- ABI 2.12, after them: snooze, external completion and preemption - a body
+     * of a plug-in that snoozes or hands its attempt to something asynchronous, and a
+     * policy add-on that preempts. Check struct_size first (cancel_ex is the last). */
+    gptps_status         (*snooze)(gptps_ctx *ctx, uint64_t ms);
+    uint32_t             (*ctx_snoozes)(const gptps_ctx *ctx);
+    gptps_status         (*complete_later)(gptps_ctx *ctx, gptps_completion *out_token);
+    gptps_status         (*complete)(gptps *e, gptps_completion token, gptps_status status,
+                                     const void *result, size_t len);
+    gptps_status         (*cancel_ex)(gptps *e, gptps_handle h, unsigned flags);
 
     /* DELIBERATELY ABSENT, so the omissions read as decisions rather than oversights:
      *   open / open_ex / shutdown / step - engine LIFECYCLE is the host's. A module

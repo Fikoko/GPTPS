@@ -486,9 +486,7 @@ int main(void)
                                    offsetof(gptps_api_routines, cancel_task_items) ==
                                    offsetof(gptps_api_routines, set_task_dispatch_paused) + sizeof(void (*)(void)) &&
                                    offsetof(gptps_api_routines, item_state) ==
-                                   offsetof(gptps_api_routines, cancel_task_items) + sizeof(void (*)(void)) &&
-                                   offsetof(gptps_api_routines, item_state) + sizeof(void (*)(void)) ==
-                                   sizeof(gptps_api_routines)) ? 1 : -1];
+                                   offsetof(gptps_api_routines, cancel_task_items) + sizeof(void (*)(void))) ? 1 : -1];
             gptps_status (*fp)(gptps *, const char *, int) = gptps_set_task_dispatch_paused;
             gptps_status (*fc)(gptps *, const char *, unsigned, size_t *) = gptps_cancel_task_items;
             gptps_status (*fs)(gptps *, gptps_handle, gptps_item_phase *, gptps_wait_reason *) = gptps_item_state;
@@ -496,6 +494,44 @@ int main(void)
             CHECK(fp != NULL && fc != NULL && fs != NULL);
             CHECK(GPTPS_ITEM_GONE == 0 && GPTPS_ITEM_RUNNING == 3);
             CHECK(GPTPS_WAIT_NONE == 0 && GPTPS_WAIT_BACKOFF == 8);
+        }
+        /* 2.12, snooze / external completion / preemption: two statuses appended after
+         * GPTPS_E_BUSY, GPTPS_EV_SNOOZED after GPTPS_EV_SAMPLE, GPTPS_ITEM_PENDING and
+         * GPTPS_WAIT_SNOOZED at the ends of theirs; gptps_engine_totals appends
+         * `pending` after `paused`; the host table appends snooze, ctx_snoozes,
+         * complete_later, complete and cancel_ex right after item_state, cancel_ex the
+         * last member. gptps_completion is a new struct, passed by value: frozen at two
+         * 64-bit fields. */
+        {
+            typedef char et_pending[(offsetof(gptps_engine_totals, pending) == offsetof(gptps_engine_totals, paused) + 8 &&
+                                     offsetof(gptps_engine_totals, pending) + 8 <= sizeof(gptps_engine_totals)) ? 1 : -1];
+            typedef char hs_after[(offsetof(gptps_api_routines, snooze) ==
+                                   offsetof(gptps_api_routines, item_state) + sizeof(void (*)(void)) &&
+                                   offsetof(gptps_api_routines, ctx_snoozes) ==
+                                   offsetof(gptps_api_routines, snooze) + sizeof(void (*)(void)) &&
+                                   offsetof(gptps_api_routines, complete_later) ==
+                                   offsetof(gptps_api_routines, ctx_snoozes) + sizeof(void (*)(void)) &&
+                                   offsetof(gptps_api_routines, complete) ==
+                                   offsetof(gptps_api_routines, complete_later) + sizeof(void (*)(void)) &&
+                                   offsetof(gptps_api_routines, cancel_ex) ==
+                                   offsetof(gptps_api_routines, complete) + sizeof(void (*)(void)) &&
+                                   offsetof(gptps_api_routines, cancel_ex) + sizeof(void (*)(void)) ==
+                                   sizeof(gptps_api_routines)) ? 1 : -1];
+            typedef char tok_frozen[(offsetof(gptps_completion, handle) == 0 &&
+                                     offsetof(gptps_completion, gen) == 8 &&
+                                     sizeof(gptps_completion) == 16) ? 1 : -1];
+            gptps_status (*fsn)(gptps_ctx *, uint64_t) = gptps_snooze;
+            uint32_t (*fcs)(const gptps_ctx *) = gptps_ctx_snoozes;
+            gptps_status (*fcl)(gptps_ctx *, gptps_completion *) = gptps_complete_later;
+            gptps_status (*fco)(gptps *, gptps_completion, gptps_status, const void *, size_t) = gptps_complete;
+            gptps_status (*fce)(gptps *, gptps_handle, unsigned) = gptps_cancel_ex;
+            (void)sizeof(et_pending); (void)sizeof(hs_after); (void)sizeof(tok_frozen);
+            CHECK(fsn != NULL && fcs != NULL && fcl != NULL && fco != NULL && fce != NULL);
+            CHECK(GPTPS_SNOOZE == GPTPS_E_BUSY + 1 && GPTPS_PENDING == GPTPS_SNOOZE + 1);
+            CHECK(GPTPS_EV_SNOOZED == GPTPS_EV_SAMPLE + 1);
+            CHECK(GPTPS_ITEM_PENDING == GPTPS_ITEM_RUNNING + 1);
+            CHECK(GPTPS_WAIT_SNOOZED == GPTPS_WAIT_BACKOFF + 1);
+            CHECK(fsn(NULL, 5) == GPTPS_E_INVAL && fcs(NULL) == 0);
         }
         /* The ABI this file guards. A new minor appends something: add its guards
          * above, then move this. */
@@ -514,10 +550,10 @@ int main(void)
             FLAG(GPTPS_SUBMIT_TAG)
         };
         static const flag_def evflag[] = {
-            FLAG(GPTPS_EV_FLAG_SHUTDOWN), FLAG(GPTPS_EV_FLAG_SELF_CANCELLED)
+            FLAG(GPTPS_EV_FLAG_SHUTDOWN), FLAG(GPTPS_EV_FLAG_SELF_CANCELLED), FLAG(GPTPS_EV_FLAG_PREEMPTED)
         };
         static const flag_def sched[] = { FLAG(GPTPS_SCHED_REPLACE), FLAG(GPTPS_SCHED_STABLE) };
-        static const flag_def cancel[] = { FLAG(GPTPS_CANCEL_RUNNING) };
+        static const flag_def cancel[] = { FLAG(GPTPS_CANCEL_RUNNING), FLAG(GPTPS_CANCEL_REQUEUE) };
         /* Internal, but the same word-of-bits shape: what an executor reports applied. */
         static const flag_def cap[] = {
             FLAG(GPTPS_CAP_CPU), FLAG(GPTPS_CAP_IO), FLAG(GPTPS_CAP_MEM_CG), FLAG(GPTPS_CAP_GRACE),

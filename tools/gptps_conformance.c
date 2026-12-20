@@ -115,6 +115,11 @@ static uint64_t     p_ctx_tag(const gptps_ctx *c) { (void)c; if(!g_poisoned) g_p
 static gptps_status p_set_task_dispatch_paused(gptps *e, const char *n, int p) { (void)e;(void)n;(void)p; if(!g_poisoned) g_poisoned="set_task_dispatch_paused"; return GPTPS_E_ABI; }
 static gptps_status p_cancel_task_items(gptps *e, const char *n, unsigned f, size_t *c) { (void)e;(void)n;(void)f;(void)c; if(!g_poisoned) g_poisoned="cancel_task_items"; return GPTPS_E_ABI; }
 static gptps_status p_item_state(gptps *e, gptps_handle h, gptps_item_phase *ph, gptps_wait_reason *w) { (void)e;(void)h;(void)ph;(void)w; if(!g_poisoned) g_poisoned="item_state"; return GPTPS_E_ABI; }
+static gptps_status p_snooze(gptps_ctx *c, uint64_t ms) { (void)c;(void)ms; if(!g_poisoned) g_poisoned="snooze"; return GPTPS_E_ABI; }
+static uint32_t     p_ctx_snoozes(const gptps_ctx *c) { (void)c; if(!g_poisoned) g_poisoned="ctx_snoozes"; return 0; }
+static gptps_status p_complete_later(gptps_ctx *c, gptps_completion *t) { (void)c;(void)t; if(!g_poisoned) g_poisoned="complete_later"; return GPTPS_E_ABI; }
+static gptps_status p_complete(gptps *e, gptps_completion t, gptps_status s, const void *r, size_t n) { (void)e;(void)t;(void)s;(void)r;(void)n; if(!g_poisoned) g_poisoned="complete"; return GPTPS_E_ABI; }
+static gptps_status p_cancel_ex(gptps *e, gptps_handle h, unsigned f) { (void)e;(void)h;(void)f; if(!g_poisoned) g_poisoned="cancel_ex"; return GPTPS_E_ABI; }
 
 /* emit_event has no public symbol (it is internal to the engine), so the harness
  * supplies a benign stand-in rather than the real thing. A plug-in that emits an
@@ -179,6 +184,11 @@ static void build_table(gptps_api_routines *t, size_t rung_size)
     SLOT(set_task_dispatch_paused, gptps_set_task_dispatch_paused, p_set_task_dispatch_paused);
     SLOT(cancel_task_items,       gptps_cancel_task_items,       p_cancel_task_items);
     SLOT(item_state,              gptps_item_state,              p_item_state);
+    SLOT(snooze,                  gptps_snooze,                  p_snooze);
+    SLOT(ctx_snoozes,             gptps_ctx_snoozes,             p_ctx_snoozes);
+    SLOT(complete_later,          gptps_complete_later,          p_complete_later);
+    SLOT(complete,                gptps_complete,                p_complete);
+    SLOT(cancel_ex,               gptps_cancel_ex,               p_cancel_ex);
 #undef SLOT
 }
 
