@@ -8,6 +8,10 @@
  * to its new handle, and a host-side outage switch that stands in for the
  * nightly outage a real re-drive fixes.
  *
+ * A ready-made, bounded handle -> state table that needs no host lock around
+ * submit is addons/gptps_ledger.h; this example keeps the business-id rows and the
+ * re-drive bound such a table leaves to the host, which is why it does them by hand.
+ *
  * Why the shape is what it is (argued out in
  * https://github.com/Fikoko/GPTPS/issues/12):
  *   - The engine does not know your business ids; events carry no payload.

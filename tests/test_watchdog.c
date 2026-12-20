@@ -1,0 +1,298 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 Fikoko. See LICENSE for the full text. */
+/*
+ * test_watchdog.c - addons/gptps_watchdog: stop runs that stopped beating.
+ *
+ *   1) MANUAL, ticked by the host, on a pending attempt (deterministic: nothing runs
+ *      between ticks): beats keep it alive past its interval; silence past it gets it
+ *      cancelled - one FAILED / GPTPS_E_CANCELLED, once, and the stale token is dead.
+ *      next_ms counts down to the interval; nothing watched is UINT64_MAX.
+ *   2) a type with no interval is not watched (beat: GPTPS_E_NOTFOUND).
+ *   3) on_stale: SPARE gives another interval, REQUEUE preempts - the same handle runs
+ *      again and FINISHES, no attempt spent.
+ *   4) capacity: a run past it is counted unwatched, never refused.
+ *   5) THREADED with the add-on's thread: a body that beats (gptps_progress, then
+ *      gptps_watchdog_beat) for longer than its interval finishes; one that goes
+ *      silent is cancelled no sooner than its interval after its last beat; a type
+ *      with interval 0 may be silent as long as it likes.
+ */
+#include "gptps_watchdog.h"
+#include <stdio.h>
+#include <string.h>
+
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
+
+static void spin_ms(uint64_t ms) { uint64_t t = gptps_now_ms(NULL); while (gptps_now_ms(NULL) - t < ms) { } }
+
+/* --- terminal events per handle ------------------------------------------- */
+#define MAXH 16
+static gptps_handle g_h[MAXH];
+static int          g_end[MAXH];       /* terminal events seen */
+static gptps_status g_st[MAXH];
+static int          g_preempt[MAXH];   /* SNOOZED with PREEMPTED */
+static int          g_nh;
+
+static int slot_of(gptps_handle h)
+{
+    int i;
+    for (i = 0; i < g_nh; ++i) if (g_h[i] == h) return i;
+    return -1;
+}
+static void track(gptps_handle h) { g_h[g_nh] = h; g_end[g_nh] = 0; g_preempt[g_nh] = 0; ++g_nh; }
+
+static void obs(const gptps_event *ev, void *u)
+{
+    int i = slot_of(ev->handle);
+    (void)u;
+    if (i < 0) return;
+    if (ev->kind == GPTPS_EV_FINISHED || ev->kind == GPTPS_EV_DEAD_LETTERED || ev->kind == GPTPS_EV_DROPPED
+        || (ev->kind == GPTPS_EV_FAILED && ev->status == GPTPS_E_CANCELLED)) {
+        __atomic_store_n(&g_st[i], ev->status, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&g_end[i], 1, __ATOMIC_SEQ_CST);
+    }
+    if (ev->kind == GPTPS_EV_SNOOZED && (ev->flags & GPTPS_EV_FLAG_PREEMPTED)) g_preempt[i] += 1;
+}
+
+/* --- bodies --------------------------------------------------------------- */
+static gptps_completion g_tok[MAXH];
+static int g_pend_runs;
+static gptps_status pend_body(gptps_ctx *c, void *u)
+{
+    (void)u;
+    /* the second run of a requeued handle just finishes */
+    if (g_pend_runs++ > 0 && gptps_ctx_tag(c) == 2) return GPTPS_OK;
+    CHECK(gptps_complete_later(c, &g_tok[slot_of(gptps_ctx_handle(c))]) == GPTPS_OK);
+    return GPTPS_PENDING;
+}
+static gptps_status ok_body(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS_OK; }
+
+static gptps_watchdog *g_wd;
+static gptps_status steady_body(gptps_ctx *c, void *u)      /* beats for 400 ms */
+{
+    uint64_t t0 = gptps_now_ms(c), last = 0;
+    (void)u;
+    while (gptps_now_ms(c) - t0 < 400) {
+        if (gptps_is_cancelled(c)) return GPTPS_E_CANCELLED;
+        if (gptps_now_ms(c) - last >= 20) {
+            last = gptps_now_ms(c);
+            /* both kinds of beat: the first half by progress, the rest directly */
+            if (last - t0 < 200) gptps_progress(c, last - t0, 400);
+            else CHECK(gptps_watchdog_beat(g_wd, c) == GPTPS_OK);
+        }
+    }
+    return GPTPS_OK;
+}
+/* Plain: written by the body before it returns, read by main only after the run's end
+ * event published g_end (an atomic), which orders them. (The atomics the suite maps
+ * for MSVC are 32-bit, so a uint64_t cannot go through them.) */
+static uint64_t g_hang_last_beat, g_hang_cancel_seen;
+static gptps_status hang_body(gptps_ctx *c, void *u)        /* beats 150 ms, then hangs */
+{
+    uint64_t t0 = gptps_now_ms(c), now;
+    (void)u;
+    for (;;) {
+        now = gptps_now_ms(c);
+        if (gptps_is_cancelled(c)) { g_hang_cancel_seen = gptps_now_ms(c); return GPTPS_OK; }
+        if (now - t0 < 150 && gptps_progress(c, now - t0, 0) == GPTPS_OK)
+            g_hang_last_beat = now;
+        if (now - t0 > 10000) return GPTPS_E_TASK;           /* never cancelled: fail */
+    }
+}
+static gptps_status quiet_body(gptps_ctx *c, void *u) { (void)u; spin_ms(250); return gptps_is_cancelled(c) ? GPTPS_E_CANCELLED : GPTPS_OK; }
+
+static void reg(gptps *e, const char *n, gptps_run_fn f)
+{
+    gptps_task_def d;
+    memset(&d, 0, sizeof d);
+    d.struct_size = sizeof d; d.name = n; d.run = f;
+    d.default_cost.struct_size = sizeof d.default_cost;
+    d.default_policy.struct_size = sizeof d.default_policy;
+    d.default_policy.on_failure = GPTPS_ON_FAILURE_DEAD_LETTER;
+    CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+}
+
+static gptps *open_engine(gptps_run_mode mode, unsigned conc)
+{
+    gptps_config cfg; gptps *e = NULL;
+    g_nh = 0;                      /* handles start again at 1 in a new engine */
+    memset(&cfg, 0, sizeof cfg);
+    cfg.struct_size = sizeof cfg; cfg.limits.struct_size = sizeof cfg.limits;
+    cfg.limits.max_concurrent_tasks = conc; cfg.limits.max_memory_bytes = 1u << 20;
+    cfg.mode = mode;
+    CHECK(gptps_open_ex(&cfg, &e) == GPTPS_OK);
+    if (!e) return NULL;
+    CHECK(gptps_register_observer(e, obs, NULL) == GPTPS_OK);
+    reg(e, "pend", pend_body);
+    reg(e, "ok", ok_body);
+    return e;
+}
+
+static gptps_handle submit_tag(gptps *e, const char *task, uint64_t tag)
+{
+    gptps_submit_ext x;
+    gptps_handle h = 0;
+    memset(&x, 0, sizeof x);
+    x.base.struct_size = sizeof x; x.base.flags = GPTPS_SUBMIT_TAG; x.tag = tag;
+    CHECK(gptps_submit_ex(e, task, NULL, 0, &x.base, &h) == GPTPS_OK);
+    track(h);
+    return h;
+}
+
+static int g_calls;
+static uint64_t g_cb_tag;
+static gptps_watchdog_action spare_then_requeue(gptps_handle h, const char *task, uint64_t tag,
+                                                uint64_t idle_ms, void *u)
+{
+    (void)h; (void)u;
+    CHECK(strcmp(task, "pend") == 0 && idle_ms >= 50);
+    g_cb_tag = tag;
+    return g_calls++ == 0 ? GPTPS_WATCHDOG_SPARE : GPTPS_WATCHDOG_REQUEUE;
+}
+
+int main(void)
+{
+    gptps *e;
+    gptps_watchdog *wd;
+    gptps_watchdog_config c;
+    gptps_watchdog_stats st;
+    gptps_handle h, h2, hq;
+    size_t acted, n;
+    uint64_t next;
+    int i, s;
+
+    /* ===== 1) MANUAL, host ticks, a pending attempt ===== */
+    e = open_engine(GPTPS_RUN_MANUAL, 1); if (!e) return 1;
+    CHECK(gptps_watchdog_install(e, NULL, &wd) == GPTPS_OK);
+    CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 0 && next == UINT64_MAX);
+    CHECK(gptps_watchdog_set_task(wd, "pend", 60) == GPTPS_OK);
+    h = submit_tag(e, "pend", 1);
+    CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1);            /* runs, returns PENDING */
+    CHECK(gptps_watchdog_stats_get(wd, &st) == GPTPS_OK && st.watched == 1);
+    CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 0 && next > 0 && next <= 60);
+    for (i = 0; i < 4; ++i) {                                  /* 4 x 30 ms > 60, kept alive */
+        spin_ms(30);
+        CHECK(gptps_watchdog_beat_handle(wd, h) == GPTPS_OK);
+        CHECK(gptps_watchdog_tick(wd, &acted, NULL) == GPTPS_OK && acted == 0);
+    }
+    s = slot_of(h);
+    CHECK(g_end[s] == 0);
+    spin_ms(70);                                                /* silent past 60 ms */
+    CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 1);
+    CHECK(g_end[s] == 1 && g_st[s] == GPTPS_E_CANCELLED);       /* closed at once, once */
+    CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 0 && next == UINT64_MAX);
+    CHECK(gptps_complete(e, g_tok[s], GPTPS_OK, NULL, 0) == GPTPS_E_NOTFOUND);
+    CHECK(gptps_watchdog_stats_get(wd, &st) == GPTPS_OK && st.watched == 0 && st.cancelled == 1);
+    CHECK(gptps_watchdog_beat_handle(wd, h) == GPTPS_E_NOTFOUND);
+
+    /* ===== 2) no interval: not watched ===== */
+    CHECK(gptps_watchdog_set_task(wd, "pend", 0) == GPTPS_OK);
+    h2 = submit_tag(e, "pend", 1);
+    CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1);
+    CHECK(gptps_watchdog_beat_handle(wd, h2) == GPTPS_E_NOTFOUND);
+    spin_ms(80);
+    CHECK(gptps_watchdog_tick(wd, &acted, NULL) == GPTPS_OK && acted == 0);
+    CHECK(gptps_complete(e, g_tok[slot_of(h2)], GPTPS_OK, NULL, 0) == GPTPS_OK);
+    CHECK(g_end[slot_of(h2)] == 1 && g_st[slot_of(h2)] == GPTPS_OK);
+    /* INHERIT: back to the default, which is 0 here - still not watched */
+    CHECK(gptps_watchdog_set_task(wd, "pend", GPTPS_WATCHDOG_INHERIT) == GPTPS_OK);
+    CHECK(gptps_watchdog_set_task(wd, "", 5) == GPTPS_E_INVAL);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_watchdog_close(wd);
+
+    /* ===== 3) on_stale: SPARE, then REQUEUE ===== */
+    e = open_engine(GPTPS_RUN_MANUAL, 1); if (!e) return 1;
+    memset(&c, 0, sizeof c);
+    c.default_stale_ms = 50;
+    c.on_stale = spare_then_requeue;
+    CHECK(gptps_watchdog_install(e, &c, &wd) == GPTPS_OK);
+    CHECK(gptps_watchdog_set_task(wd, "ok", 0) == GPTPS_OK);
+    g_pend_runs = 0;
+    hq = submit_tag(e, "pend", 2);
+    s = slot_of(hq);
+    CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1);
+    spin_ms(60);
+    CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 0);   /* spared */
+    CHECK(g_calls == 1 && g_cb_tag == 2 && next > 0 && next <= 50);
+    CHECK(gptps_watchdog_tick(wd, &acted, NULL) == GPTPS_OK && acted == 0 && g_calls == 1);
+    spin_ms(60);
+    CHECK(gptps_watchdog_tick(wd, &acted, NULL) == GPTPS_OK && acted == 1);   /* requeued */
+    CHECK(g_preempt[s] == 1 && g_end[s] == 0);
+    {
+        int idle = 0;
+        while (idle < 20) { if (gptps_step(e, &n) == GPTPS_OK && n) idle = 0; else ++idle; }
+    }
+    CHECK(g_end[s] == 1 && g_st[s] == GPTPS_OK && g_pend_runs == 2);
+    CHECK(gptps_watchdog_stats_get(wd, &st) == GPTPS_OK);
+    CHECK(st.spared == 1 && st.requeued == 1 && st.cancelled == 0 && st.watched == 0);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_watchdog_close(wd);
+
+    /* ===== 4) capacity ===== */
+    e = open_engine(GPTPS_RUN_MANUAL, 2); if (!e) return 1;
+    memset(&c, 0, sizeof c);
+    c.default_stale_ms = 1000; c.capacity = 1;
+    CHECK(gptps_watchdog_install(e, &c, &wd) == GPTPS_OK);
+    h = submit_tag(e, "pend", 1);
+    h2 = submit_tag(e, "pend", 1);
+    while (gptps_step(e, &n) == GPTPS_OK && n) { }
+    CHECK(gptps_watchdog_stats_get(wd, &st) == GPTPS_OK && st.watched == 1 && st.unwatched == 1);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);                       /* ends both pending */
+    CHECK(g_end[slot_of(h)] == 1 && g_end[slot_of(h2)] == 1);
+    gptps_watchdog_close(wd);
+    memset(&c, 0, sizeof c);
+    c.action = (gptps_watchdog_action)7;
+    e = open_engine(GPTPS_RUN_MANUAL, 1); if (!e) return 1;
+    CHECK(gptps_watchdog_install(e, &c, &wd) == GPTPS_E_INVAL && wd == NULL);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+
+    /* ===== 5) THREADED, the add-on's thread ticks ===== */
+    {
+        gptps_handle hs, hh, hl;
+        uint64_t t0;
+        e = open_engine(GPTPS_RUN_THREADED, 4); if (!e) return 1;
+        reg(e, "steady", steady_body);
+        reg(e, "hang", hang_body);
+        reg(e, "quiet", quiet_body);
+        memset(&c, 0, sizeof c);
+        /* 150: gptps_progress lets one report through per 100 ms (GPTPS_PROGRESS_MIN_MS),
+         * so steady's progress beats come 100 ms apart - an interval of 100 would be a
+         * coin toss for it */
+        c.default_stale_ms = 150; c.period_ms = 10;
+        CHECK(gptps_watchdog_install(e, &c, &wd) == GPTPS_OK);
+        g_wd = wd;
+        CHECK(gptps_watchdog_set_task(wd, "quiet", 0) == GPTPS_OK);
+        /* held until tracked: a run could otherwise end before submit_tag records
+         * its handle, and the observer would not know whose end it saw */
+        CHECK(gptps_set_task_dispatch_paused(e, "steady", 1) == GPTPS_OK);
+        CHECK(gptps_set_task_dispatch_paused(e, "hang", 1) == GPTPS_OK);
+        CHECK(gptps_set_task_dispatch_paused(e, "quiet", 1) == GPTPS_OK);
+        hs = submit_tag(e, "steady", 0);
+        hh = submit_tag(e, "hang", 0);
+        hl = submit_tag(e, "quiet", 0);
+        CHECK(gptps_set_task_dispatch_paused(e, "steady", 0) == GPTPS_OK);
+        CHECK(gptps_set_task_dispatch_paused(e, "hang", 0) == GPTPS_OK);
+        CHECK(gptps_set_task_dispatch_paused(e, "quiet", 0) == GPTPS_OK);
+        t0 = gptps_now_ms(NULL);
+        while ((__atomic_load_n(&g_end[slot_of(hs)], __ATOMIC_SEQ_CST) == 0
+                || __atomic_load_n(&g_end[slot_of(hh)], __ATOMIC_SEQ_CST) == 0
+                || __atomic_load_n(&g_end[slot_of(hl)], __ATOMIC_SEQ_CST) == 0)
+               && gptps_now_ms(NULL) - t0 < 20000) { }
+        CHECK(g_end[slot_of(hs)] == 1 && g_st[slot_of(hs)] == GPTPS_OK);
+        CHECK(g_end[slot_of(hl)] == 1 && g_st[slot_of(hl)] == GPTPS_OK);
+        CHECK(g_end[slot_of(hh)] == 1 && g_st[slot_of(hh)] == GPTPS_E_CANCELLED);
+        /* not cancelled while it still beat */
+        if (g_hang_cancel_seen < g_hang_last_beat + 150)
+            printf("hang: last beat %llu, cancel seen %llu\n", (unsigned long long)g_hang_last_beat, (unsigned long long)g_hang_cancel_seen);
+        CHECK(g_hang_cancel_seen >= g_hang_last_beat + 150);
+        gptps_watchdog_stop(wd);
+        gptps_watchdog_stop(wd);                                  /* idempotent */
+        CHECK(gptps_watchdog_stats_get(wd, &st) == GPTPS_OK && st.cancelled == 1 && st.watched == 0);
+        CHECK(gptps_shutdown(e) == GPTPS_OK);
+        gptps_watchdog_close(wd);
+    }
+
+    if (fails) { printf("test_watchdog: %d failure(s)\n", fails); return 1; }
+    printf("test_watchdog: OK\n");
+    return 0;
+}

@@ -13,7 +13,7 @@
 # two engines in one process. The dlopen tier is the supported way to get a binary
 # boundary, and it works precisely BECAUSE a plug-in links no core symbols at all.
 
-set(GPTPS_ADDON_ALL adapt await balance dedup durable_queue gpu_quota keyed orch pool ratelimit remote retry sched stats statslog timer tui wasm_exec xport)
+set(GPTPS_ADDON_ALL adapt await balance dedup durable_queue gpu_quota keyed ledger orch pool ratelimit remote retry sched stats statslog timer tui wasm_exec watchdog xport)
 
 # GPTPS_ADDONS is the human knob; the per-add-on GPTPS_ADDON_<NAME> booleans are what
 # a distro packager scripts against. The list only sets their DEFAULTS.
@@ -155,5 +155,7 @@ gptps_addon(timer         SOURCE gptps_timer.c         HEADER gptps_timer.h     
 gptps_addon(tui           SOURCE gptps_tui.c           HEADER gptps_tui.h           DESC "real-time terminal dashboard")
 gptps_addon(wasm_exec     SOURCE gptps_wasm_exec.c     HEADER gptps_wasm_exec.h     DESC "module-as-task, pluggable runtime")
 gptps_addon(xport         SOURCE gptps_xport.c         HEADER gptps_xport.h         DESC "worker processes, each with its own engine (scale-out; POSIX)" POSIX_ONLY)
+gptps_addon(ledger        SOURCE gptps_ledger.c        HEADER gptps_ledger.h        DESC "bounded handle -> state table: lookup, predicate search, bulk cancel")
+gptps_addon(watchdog      SOURCE gptps_watchdog.c      HEADER gptps_watchdog.h      DESC "cancel or requeue runs that stopped beating (heartbeats, ABI 2.12 progress)")
 
 set(GPTPS_BUILT_ADDONS "${_built}" PARENT_SCOPE)

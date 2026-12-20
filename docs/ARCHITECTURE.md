@@ -496,7 +496,7 @@ the `GPTPS_ADDON_INIT(...)` macro. The loader validates `magic` /
 `abi_version_major` / `struct_size` **before** using the add-on.
 
 Not every add-on must be a shared object — a module that only uses the public API
-and the observer/constraint seams can simply be compiled into the host. **Sixteen** ship
+and the observer/constraint seams can simply be compiled into the host. **Seventeen** ship
 in `addons/`: `durable_queue.c` (observer seam → crash-durable journal),
 `gptps_sched.c` (scheduler + observer + constraint seams → EDF, aging, weighted fair
 share, shed-late), `gptps_adapt.c` (observer seam + settings → `mem_bytes` from measured
@@ -511,7 +511,10 @@ bounded recent window),
 format), `gptps_statslog.c` (no seam: host calls + settings → `gptps_stats` snapshots
 appended to files as JSON lines, rotated and retained), `gptps_retry.c` (observer + constraint seams → retry rules by exit code,
 status or attempt: never, or after a wait that may grow exponentially with jitter), `gptps_keyed.c` (observer + constraint seams + settings → per-key
-concurrency limits and per-key ordered strands), `gptps_remote.c` (the cross-host wire codec `gptps_xport` is specified
+concurrency limits and per-key ordered strands),
+`gptps_ledger.c` (observer seam → a bounded handle → state table: lookup, predicate
+search, bulk cancel), `gptps_watchdog.c` (observer seam + its own thread → runs that
+stop beating are cancelled or requeued), `gptps_remote.c` (the cross-host wire codec `gptps_xport` is specified
 against), and the three composition libraries `gptps_pool.c` (N engines in one
 process, scale-up), `gptps_balance.c` (one queue in front of a pool, routed late to
 the least-loaded shard) and `gptps_xport.c` (N worker processes, scale-out).

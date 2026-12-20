@@ -317,6 +317,26 @@ the release version and is documented in `include/gptps.h`.
   exact quantiles, merging, fixed memory with no allocation over a million samples, the
   pool, and the oldest wait against a brute-force scan through random lives, deletes and
   rehashes.
+- **New add-on `gptps_ledger`: what became of each handle.** A bounded handle -> state
+  table on the observer seam - task, tag (`GPTPS_SUBMIT_TAG`), state (queued, running,
+  waiting, finished, cancelled, dead-lettered, dropped), attempt, runs, snoozes, last
+  status, last progress report and queue / start / end times - with `gptps_ledger_get`,
+  predicate search (`gptps_ledger_find`) and bulk cancel by predicate
+  (`gptps_ledger_cancel_where`, through `gptps_cancel_ex`). It generalises
+  `examples/item_ledger.c` without that example's host lock around submit: rows are made
+  by whichever event arrives first and never moved backwards by a late one. `capacity`
+  rows are allocated at install; ended rows are evicted first, oldest ended first, a
+  live row only when none has ended (counted), and a late event of a dropped row makes
+  no ghost row. Every event and lookup is O(1) expected. **`tests/test_ledger.c`.**
+- **New add-on `gptps_watchdog`: heartbeats.** Bodies beat - every ABI 2.12
+  `gptps_progress` report is a beat, and so is `gptps_watchdog_beat(wd, ctx)` (or
+  `_beat_handle` from whatever completes a pending attempt) - and a run silent for its
+  type's stale interval (`default_stale_ms`, `gptps_watchdog_set_task`) is cancelled, or
+  requeued with `GPTPS_CANCEL_REQUEUE`, or spared, as the config or a per-run `on_stale`
+  callback says. Ticked by the add-on's own thread (`period_ms`) or by the host
+  (`gptps_watchdog_tick`, which also says when the next run could go stale). `capacity`
+  runs watched, allocated at install; a tick is O(runs watched), a beat O(1).
+  **`tests/test_watchdog.c`.**
 
 ### Changed
 
