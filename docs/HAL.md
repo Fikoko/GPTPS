@@ -252,6 +252,16 @@ fails if either looks for a thread library or references `pthread_*`, `dlopen` o
 `fork`. Add-ons are hosted code (some use threads, sockets or `fork`) and are not part
 of a port.
 
+**Stack.** `gptps_step` (and the dispatcher thread) buffers a pass's events in a local
+array of `GPTPS_PENDING_CAP` entries, 256 by default and about 200 bytes each on a
+64-bit target: some 51 KB of the stack of the thread that calls `gptps_step`. A port
+with a small stack lowers it with `-DGPTPS_PENDING_CAP=16` (about 3 KB; any value from
+1 up keeps every guarantee, because a full buffer only makes the pass run again). The
+cap also bounds how many completions one pass accounts and how many items one pass of
+a shutdown ends, so a lower one spreads a burst over more passes, and more lock round
+trips; no outcome and no order changes. `freestanding/build.sh` builds the demo with a
+cap of 8 to keep that path exercised.
+
 ## Running it
 
 - **The stock backends.** CTest runs `hal_conformance` and `hal_conformance_dl` in

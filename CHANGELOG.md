@@ -173,6 +173,14 @@ the release version and is documented in `include/gptps.h`.
   `docs/BOUNDED.md` has the new figures (its previous ones were already stale).
 - **`tools/gptps_conformance` tests every ABI rung up to 2.12.** Its ladder now has
   rungs at 2.1, 2.8, 2.10 and 2.12.
+- **`GPTPS_PENDING_CAP` can be set at build time** (`-DGPTPS_PENDING_CAP=n`, n >= 1; the
+  default stays 256). It sizes the event buffer `gptps_step` and the dispatcher keep on
+  their stack, about 51 KB by default, which on a small target is the host's own stack. A
+  lower cap changes no outcome and no order - a full buffer makes the pass run again -
+  but also lowers how many completions one pass accounts and how many items one shutdown
+  pass ends (docs/HAL.md, Porting). `freestanding/build.sh` now builds with a cap of 8,
+  and `reconcile_cap1` / `step_cap1` (POSIX) run those tests against a core built with a
+  cap of 1.
 
 - **CI runs once per commit on a pull request.** `push` now triggers only on `main` and on
   tags, so a branch runs as its pull request instead of twice (push + pull_request). A branch

@@ -1376,6 +1376,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(UNIX)
+    # The core again, with a pass's event buffer cut to one entry (GPTPS_PENDING_CAP, the
+    # knob a small-stack port turns; docs/HAL.md, Porting): every pass that owes more
+    # than one event must stop and run again, and the terminal-event and per-handle
+    # order guarantees must hold all the same.
+    foreach(_cap1 reconcile step)
+        add_executable(test_${_cap1}_cap1 tests/test_${_cap1}.c ${GPTPS_SRC})
+        target_include_directories(test_${_cap1}_cap1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_definitions(test_${_cap1}_cap1 PRIVATE GPTPS_PENDING_CAP=1)
+        target_link_libraries(test_${_cap1}_cap1 PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+        add_test(NAME ${_cap1}_cap1 COMMAND test_${_cap1}_cap1)
+        set_tests_properties(${_cap1}_cap1 PROPERTIES TIMEOUT 120)
+    endforeach()
     # The core again, with the callback-record cap cut to 4 so a test can pass it.
     add_executable(test_cb_cap tests/test_cb_cap.c ${GPTPS_SRC})
     target_include_directories(test_cb_cap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)

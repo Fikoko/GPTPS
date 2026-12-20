@@ -2175,8 +2175,27 @@ static void *worker_main(void *arg)
  * report saturation through engine_pass's `out_more`, leaving the remaining work
  * queued for the next pass; both pumps re-run immediately while more is due. The
  * done-drain is bounded by max_concurrent_tasks, but a DENYing constraint hook is
- * bounded only by intake depth, which is unbounded by default. */
+ * bounded only by intake depth, which is unbounded by default.
+ *
+ * Overridable at build time (-DGPTPS_PENDING_CAP=n), because the buffer is a local
+ * array: n * sizeof(gptps_pending_ev), about 200 bytes an entry on LP64, so the
+ * default puts some 51 KB on the dispatcher's stack and - what matters on a small
+ * target - on the stack of whatever thread calls gptps_step. Any n >= 1 keeps every
+ * guarantee, since a full buffer only sets `more` and the pass runs again; a smaller
+ * n costs one lock round trip (and one re-run of the pass) per n events. The cap is
+ * not only an event count, though, and a port that lowers it lowers these with it:
+ *   - step 1 accounts at most n completions per pass (each may owe an event), so a
+ *     burst of finished work is released to admission n items per pass;
+ *   - the zero-backoff retries 2b holds a slot and memory back for are counted
+ *     against it (`held` <= n), as each comes from step 1 with its RETRIED in pend[];
+ *   - shutdown and the grace sweep end at most n items per pass.
+ * None of these changes an outcome or an order, only how many passes a burst takes. */
+#ifndef GPTPS_PENDING_CAP
 #define GPTPS_PENDING_CAP 256
+#endif
+#if GPTPS_PENDING_CAP < 1
+#error "GPTPS_PENDING_CAP must be at least 1: a pass must be able to buffer one event"
+#endif
 
 /* Default starvation guard: a budget-blocked highest-priority task may be skipped
  * by at most this many backfill admissions before the dispatcher reserves for it

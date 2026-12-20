@@ -10,7 +10,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CC="${CC:-cc}"
 OUT="${1:-./gptps_freestanding_demo}"
 
-$CC -ffreestanding -fno-builtin -std=c99 -Wall -Wextra -O2 \
+# GPTPS_PENDING_CAP=8: a small target's stack-sized event buffer (docs/HAL.md,
+# Porting), so the path a port takes when it lowers the cap is the one built here.
+$CC -ffreestanding -fno-builtin -std=c99 -Wall -Wextra -O2 -DGPTPS_PENDING_CAP=8 \
     -I "$ROOT/include" -I "$ROOT/src" \
     "$ROOT/src/alloc.c" "$ROOT/src/config.c" "$ROOT/src/config_toml.c" \
     "$ROOT/src/settings.c" "$ROOT/src/engine.c" \
