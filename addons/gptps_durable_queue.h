@@ -336,10 +336,13 @@ size_t gptps_dq_drain_quarantine_ex(gptps_dq *dq, gptps_dq_quarantine_cb cb,
  * at their next event until it is done: a pause about as long as writing the journal's
  * pending records once. gptps_dq_drain_quarantine compacts too.
  *
- * Not optional at scale: nothing else bounds the journal, and both replay on open
- * and the observer's per-completion lookup walk everything accumulated since the
- * last compaction. A process that never compacts pays for it in gptps_dq_open,
- * the one path that must be fast after a crash. */
+ * Not optional at scale: nothing else bounds the journal, or the queue's memory.
+ * Replay on open reads everything accumulated since the last compaction, and each
+ * record that the queue has held since then stays in memory until a compaction drops
+ * it - one completed in this run with its name and payload. (The observer's per-event lookup does not
+ * grow with it: it goes through an index of the open records only.) A process that
+ * never compacts pays for it in memory, and in gptps_dq_open, the one path that must
+ * be fast after a crash. */
 gptps_status gptps_dq_compact(gptps_dq *dq);
 
 /* Close the queue and free it. Call AFTER gptps_shutdown(e). */

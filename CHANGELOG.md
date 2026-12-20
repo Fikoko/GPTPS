@@ -240,6 +240,12 @@ the release version and is documented in `include/gptps.h`.
   re-counted the type's live items by walking intake, delayed, ready, done and running
   under the engine lock, after every dispatcher pass of any type, for as long as the
   drain lasted. It now reads the per-type counts (ABI 2.9), O(1).
+- **docs:** the Readme's cost of a deep queue is given shape by shape (admitting the
+  head O(1), saturated O(1), skip-to-fit O(s), a non-stable scheduler O(n log n) a pass,
+  submit and cancel O(log n)) instead of "O(1) in queue depth, never throughput", which
+  was false where memory binds; `gptps_durable_queue.h` no longer says the observer's
+  lookup walks every record since the last compaction (it goes through an index of the
+  open records) and says what compaction does bound: replay, and the queue's memory.
 - **A THREADED shutdown no longer waits out its grace for parked work that cannot run in
   it.** An item in `delayed` due at or after the grace's end is ended at once
   (`DEAD_LETTERED` / `DROPPED`, `GPTPS_E_SHUTDOWN`, `GPTPS_EV_FLAG_SHUTDOWN`), the way the

@@ -1152,12 +1152,28 @@ hang it hangs your host's exit path — so these are contractual, and
   is always counted rather than silent. The intake queue
   (`limits.max_intake_depth`) is **unbounded by default** — right for a host that
   submits its own work, wrong for one that accepts work from elsewhere; set it and
-  handle `GPTPS_E_FULL` if a submitter can outrun your workers. Admission and
-  `gptps_cancel` are O(1) in queue depth either way, so leaving it unbounded costs
-  memory, never throughput ([`tests/test_admission_perf.c`](tests/test_admission_perf.c)
-  and [`tests/test_cancel_perf.c`](tests/test_cancel_perf.c) gate both). Work parked
-  for a time - retries in backoff, deferred, or not yet at its start - costs a pass
-  nothing per item, and parking one is O(log d)
+  handle `GPTPS_E_FULL` if a submitter can outrun your workers. What a deep queue
+  costs besides memory, shape by shape:
+  - A submit and a `gptps_cancel` are O(log n): the queue is a balanced tree kept in
+    the items themselves ([`tests/test_cancel_perf.c`](tests/test_cancel_perf.c)).
+  - Admitting the head of the queue - every slot-bound workload, and any where the
+    highest-ranked waiting item fits - is O(1) in queue depth
+    ([`tests/test_admission_perf.c`](tests/test_admission_perf.c)).
+  - Saturated - every slot taken, or nothing queued fitting the memory and resource
+    budgets - a submit does not wake the dispatcher, and a pass that can admit
+    nothing costs O(1), not a walk of the queue: the engine remembers that nothing
+    fits until a completion, a budget, a cost or a pause says otherwise. A queue bound
+    by memory alone drains at O(1) an item
+    ([`tests/test_saturation_perf.c`](tests/test_saturation_perf.c)).
+  - Skip-to-fit is a search, not a pop: admitting an item that fits from behind `s`
+    higher-ranked ones that do not costs O(s), with memory and named resources both in
+    play (the starvation guard bounds how often the same items are passed), and one
+    pass that makes several decisions there pays O(s) once, not per decision.
+  - A scheduler hook not declared `GPTPS_SCHED_STABLE` is re-asked for every queued
+    item on every pass that could admit: O(n log n) a pass, by its own choice
+    ([`tests/test_sched_perf.c`](tests/test_sched_perf.c) gates the stable one).
+  Work parked for a time - retries in backoff, deferred, or not yet at its start -
+  costs a pass nothing per item, and parking one is O(log d)
   ([`tests/test_delayed_perf.c`](tests/test_delayed_perf.c)).
   [`docs/SECURITY.md`](docs/SECURITY.md) has the full table.
 - Every submitted handle reaches exactly one terminal event — the invariant the
