@@ -573,7 +573,7 @@ static void case_ahead(void)
     gptps *e = open_manual();
     gptps_timer *tm;
     gptps_timer_job j;
-    gptps_timer_id a, b, far;
+    gptps_timer_id a, b, far_id;
     gptps_timer_info ia, ib;
     gptps_item_phase ph;
     gptps_wait_reason why;
@@ -585,7 +585,7 @@ static void case_ahead(void)
     job_init(&j, GPTPS_TIMER_OVERLAP_ALLOW, GPTPS_TIMER_MISFIRE_COALESCE);
     CHECK(gptps_timer_add_interval(tm, &j, 3600000, 500, &a) == GPTPS_OK);
     CHECK(gptps_timer_add_interval(tm, &j, 3600000, 600, &b) == GPTPS_OK);
-    CHECK(gptps_timer_add_interval(tm, &j, 3600000, 60000, &far) == GPTPS_OK);
+    CHECK(gptps_timer_add_interval(tm, &j, 3600000, 60000, &far_id) == GPTPS_OK);
     CHECK(gptps_timer_tick(tm, &nx) == GPTPS_OK);
     CHECK(nx > 50000 && nx <= 59000);          /* the far one, a lead before its release */
     {
@@ -593,7 +593,7 @@ static void case_ahead(void)
         CHECK(gptps_step(e, &n) == GPTPS_OK && n == 0);   /* parked: nothing runs */
     }
     ia = info_of(tm, a); ib = info_of(tm, b);
-    CHECK(ia.fired == 1 && ib.fired == 1 && info_of(tm, far).fired == 0);
+    CHECK(ia.fired == 1 && ib.fired == 1 && info_of(tm, far_id).fired == 0);
     CHECK(gptps_item_state(e, ia.last_handle, &ph, &why) == GPTPS_OK);
     CHECK(ph == GPTPS_ITEM_DELAYED && why == GPTPS_WAIT_NOT_BEFORE);
     CHECK(ia.outstanding == 1);

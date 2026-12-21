@@ -180,7 +180,14 @@ static void test_snooze(void)
     CHECK(gptps_step(e, &ran) == GPTPS_OK && ran == 1);
     w = wake(e);
     CHECK(w > 0 && w <= 150);
-    sleep_ms(w);
+    /* The hint is in the engine's clock, which a HAL may coarsen (hal_chaos steps it
+     * 16 ms at a time), so one sleep of it can end just short: sleep again on what
+     * is left, as a tickless host does. It is never early, and never far off. */
+    {
+        int sleeps = 0;
+        while (w > 0 && w != GPTPS_WAKE_NONE && sleeps < 10) { sleep_ms(w); w = wake(e); ++sleeps; }
+        CHECK(sleeps <= 3);
+    }
     CHECK(wake(e) == 0);                                   /* its time has come */
     CHECK(gptps_step(e, &ran) == GPTPS_OK && ran == 1);
     CHECK(g_runs == 2);

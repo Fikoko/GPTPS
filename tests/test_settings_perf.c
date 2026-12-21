@@ -161,13 +161,13 @@ int main(void)
      * bar - a stall on a shared runner does not repeat, a quadratic path is slow in
      * every run. Not past twice the bar: that is no stall. */
     for (i = 0; i < 6 && !fails; ++i) {
-        int over = 0, far = 0;
+        int over = 0, too_far = 0;
         if (i >= 2) {
             for (p = 0; p < PHASES; ++p) {
                 double r = a[p] > 0.0 ? b[p] / a[p] : 0.0;
-                if (a[p] >= 10.0 && r >= MAX_RATIO) { if (r < 2.0 * MAX_RATIO) over = 1; else far = 1; }
+                if (a[p] >= 10.0 && r >= MAX_RATIO) { if (r < 2.0 * MAX_RATIO) over = 1; else too_far = 1; }
             }
-            if (!over || far) break;
+            if (!over || too_far) break;
             printf("  over the bar: measuring again\n");
             fflush(stdout);
         }
