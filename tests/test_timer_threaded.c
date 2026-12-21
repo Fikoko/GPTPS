@@ -4,9 +4,11 @@
  * test_timer_threaded.c - addons/gptps_timer driven by its own thread, on a THREADED
  * engine and the real clock.
  *
- *  1) an interval schedule (50 ms) for ~600 ms: every occurrence starts no EARLIER than
- *     its release t0 + (k-1)*50 - it was submitted up to lead_ms ahead with a start
- *     time, and the engine held it - and about as many ran as the grid has releases;
+ *  1) an interval schedule (50 ms) run for ~600 ms of releases: every occurrence starts
+ *     no EARLIER than its release t0 + (k-1)*50 - it was submitted up to lead_ms ahead
+ *     with a start time, and the engine held it - each occurrence runs once, and no
+ *     more ran than the grid has releases up to the remove, counted on the timer's own
+ *     clock (not assumed from the sleep, which a loaded or macOS host overshoots);
  *  2) QUEUE_ONE with a body that takes 120 ms against a 50 ms period: never two runs at
  *     once, and no backlog - about one run per 120 ms, not one per release;
  *  3) schedules added and removed while the thread runs: after a remove returns, at
@@ -107,8 +109,8 @@ static void case_interval(void)
     gptps_timer_job j;
     gptps_timer_id id;
     gptps_timer_info in;
-    uint64_t t0;
-    int i, n;
+    uint64_t t0, t_rm, due;
+    int i, k, n;
     CHECK(e != NULL);
     if (!e) return;
     tm = gptps_timer_create(e, NULL);
@@ -123,6 +125,9 @@ static void case_interval(void)
     CHECK(gptps_timer_tick(tm, NULL) == GPTPS_E_BUSY);     /* the thread drives it */
     sleep_ms(700);
     CHECK(gptps_timer_remove(tm, id) == GPTPS_OK);
+    /* Read after remove returned, on the timer's clock: no occurrence whose release is
+     * later than this may run (remove cancels the one parked for its release). */
+    t_rm = gptps_now_ms(NULL);
     n = __atomic_load_n(&g_n, __ATOMIC_SEQ_CST);
     sleep_ms(150);
     /* An occurrence already released when remove ran is due work and runs on (it may
@@ -130,12 +135,28 @@ static void case_interval(void)
      * one more start, never the 3 more 150 ms of releases would bring. */
     CHECK(__atomic_load_n(&g_n, __ATOMIC_SEQ_CST) <= n + 1);
     n = __atomic_load_n(&g_n, __ATOMIC_SEQ_CST);
-    printf("interval: %d runs in ~600 ms of releases\n", n);
-    CHECK(n >= 5 && n <= 13);
+    /* The releases the grid had reached by the remove: t0, t0+50, ..., <= t_rm. The sleep
+     * asks for 700 ms (100 ms to t0, then ~600 ms: 13 releases), but a sleep may run
+     * long - macOS routinely overshoots by tens of ms under load - and every release it
+     * passes is due work. So the bound is what the timer's clock covered, not 13. */
+    due = t_rm < t0 ? 0 : (t_rm - t0) / 50 + 1;
+    printf("interval: %d runs, %llu releases due by the remove (%llu ms after t0)\n", n,
+           (unsigned long long)due, (unsigned long long)(t_rm - t0));
+    /* At most one run per release (a starved timer may coalesce several into one, so
+     * fewer is allowed), and still a series, not one or two runs. */
+    CHECK(n >= 5 && (uint64_t)n <= due);
     for (i = 0; i < n && i < RMAX; ++i) {
         uint32_t seq = GPTPS_TIMER_TAG_SEQ(g_tag[i]);
         uint64_t rel = t0 + (uint64_t)(seq - 1) * 50;
         CHECK(GPTPS_TIMER_TAG_ID(g_tag[i]) == id);
+        /* Each submit consumes at least one release, so occurrence seq's release is no
+         * earlier than t0 + (seq-1)*50: a seq past `due` is one released after remove. */
+        CHECK(seq >= 1 && seq <= due);
+        for (k = 0; k < i; ++k)            /* no occurrence ran twice */
+            if (g_tag[k] == g_tag[i]) {
+                printf("FAIL occurrence %u ran twice\n", seq);
+                ++fails;
+            }
         if (g_start[i] < rel) {
             printf("FAIL occurrence %u started at %llu, before its release %llu\n", seq,
                    (unsigned long long)g_start[i], (unsigned long long)rel);
