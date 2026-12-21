@@ -145,6 +145,10 @@ static void case_interval(void)
     /* At most one run per release (a starved timer may coalesce several into one, so
      * fewer is allowed), and still a series, not one or two runs. */
     CHECK(n >= 5 && (uint64_t)n <= due);
+    CHECK(gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL) == GPTPS_OK);
+    gptps_shutdown(e);
+    /* The runs' own records, read once the shutdown has joined the workers that wrote
+     * them: before that, a body can still be writing its slot (TSan saw that race). */
     for (i = 0; i < n && i < RMAX; ++i) {
         uint32_t seq = GPTPS_TIMER_TAG_SEQ(g_tag[i]);
         uint64_t rel = t0 + (uint64_t)(seq - 1) * 50;
@@ -163,8 +167,6 @@ static void case_interval(void)
             ++fails;
         }
     }
-    CHECK(gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL) == GPTPS_OK);
-    gptps_shutdown(e);
     CHECK(g_queued == g_terminal);
     gptps_timer_close(tm);
 }
