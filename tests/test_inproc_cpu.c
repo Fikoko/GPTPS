@@ -55,15 +55,18 @@ static void on_event(const gptps_event *ev, void *ud)
 
 /* Burn until the thread's own counters say 60 ms went by (or, on a HAL that cannot
  * tell, 60 ms of the clock), so the expectation is the body's own reading. */
+/* File scope, so the compiler keeps the burn: newer GCCs call a local volatile
+ * that is only ever written set-but-unused (-Werror on the Windows runner). */
+static volatile uint64_t g_burn_sink;
+
 static gptps_status task_burn(gptps_ctx *c, void *u)
 {
     uint64_t u0 = 0, s0 = 0, u1 = 0, s1 = 0, t0 = gptps_now_ms(c), i, rounds;
-    volatile uint64_t sink = 0;
     const char *how = gptps_hal_thread_cpu(&u0, &s0);
     (void)u;
     /* bounded by rounds, not the clock: on the simulated HAL the clock is virtual */
     for (rounds = 0; rounds < 100000u; ++rounds) {
-        for (i = 0; i < 100000u; ++i) sink += i ^ (i << 3);
+        for (i = 0; i < 100000u; ++i) g_burn_sink += i ^ (i << 3);
         if (how) {
             if (!gptps_hal_thread_cpu(&u1, &s1)) break;
             if ((u1 - u0) + (s1 - s0) >= 60000u) break;
