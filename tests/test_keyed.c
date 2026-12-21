@@ -233,7 +233,12 @@ static void test_limit_manual(void)
     CHECK(pending_count(a, 6) == 2);
     complete(e, a[0], GPTPS_OK);
     STEP_UNTIL(e, pending_count(a, 6) == 2 && LD(g_term[a[0]]) == 1);
-    CHECK(LD(g_pend[a[2]]) == 1);                  /* the next in line */
+    /* One waiting A item took the freed count, and a[1] kept its own. Which one is not
+     * promised: LIMIT re-asks every waiting item each recheck_ms, and the first asked
+     * after the count frees up gets it (macOS asked a[3] first once). Submission order
+     * is a STRAND promise - test_strand_manual holds it. */
+    CHECK(LD(g_pend[a[1]]) == 1);
+    CHECK(pending_count(a + 2, 4) == 1);
     CHECK(gptps_keyed_running(k, 0xA) == 2);
     /* drain everything */
     for (;;) {
@@ -258,7 +263,10 @@ static int g_defer_n;
 static gptps_admit_decision defer_once(const gptps_constraint_input *in, uint32_t *ra, void *ud)
 {
     (void)ud;
-    if (in->handle == g_defer_h && g_defer_n == 0) { g_defer_n = 1; *ra = 1; return GPTPS_DEFER; }
+    /* 100 ms, not 1: step() keeps stepping while work runs, and on a slow runner (the
+     * 32-bit cross job) a 1 ms wait passed inside one step() - the item was running
+     * before the check that it waits. STEP_UNTIL lets the 100 ms pass. */
+    if (in->handle == g_defer_h && g_defer_n == 0) { g_defer_n = 1; *ra = 100; return GPTPS_DEFER; }
     return GPTPS_ADMIT;
 }
 

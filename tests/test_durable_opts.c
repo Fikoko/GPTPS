@@ -36,6 +36,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#if defined(_WIN32)
+#  include <windows.h>
+#endif
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
@@ -48,6 +52,7 @@ static uint64_t g_dl[256], g_enq[256];
 static int32_t  g_prio[256];
 static int      g_seen[256], g_runs[256];
 static uint64_t g_tag[256];
+static uint64_t g_p_start;   /* case 7: the 1 ms start, on wall_ms(), at least the queue's */
 
 static int64_t spy(const gptps_sched_input *in, void *ud)
 {
@@ -108,6 +113,26 @@ static gptps_submit_ext start_in(uint64_t ms)
     x.base.flags = GPTPS_SUBMIT_NOT_BEFORE;
     x.not_before_in_ms = ms;
     return x;
+}
+
+/* The clock the queue journals a start on (dq_wall_ms in gptps_durable_queue.c). On
+ * Windows it moves in ~15.6 ms ticks, so "one ms later" can take a tick to show. */
+static uint64_t wall_ms(void)
+{
+#if defined(_WIN32)
+    FILETIME ft;
+    uint64_t t;
+    GetSystemTimeAsFileTime(&ft);
+    t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return t / 10000u - 11644473600000ull;
+#elif defined(CLOCK_REALTIME)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    return (uint64_t)time(NULL) * 1000u;
+#else
+    return (uint64_t)time(NULL) * 1000u;
+#endif
 }
 
 static uint64_t parked(gptps *e)
@@ -235,6 +260,7 @@ int main(void)
         x = start_in(1);
         t = 'p';
         CHECK(gptps_dq_submit_ex(dq, "ok", &t, 1, &x.base, NULL) == GPTPS_OK);
+        g_p_start = wall_ms() + 1;                     /* read after: no earlier than the queue's */
     }
     {   /* 8) a tag, with a priority beside it */
         gptps_submit_ext x;
@@ -256,6 +282,15 @@ int main(void)
     CHECK(gptps_dq_pending(dq) == 10);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
     gptps_dq_close(dq);
+
+    /* "long gone by run 3" must hold on the clock the start was journaled on: on
+     * Windows that clock moves in ~15.6 ms ticks, and runs 1 to 3 can all fit in one.
+     * Wait (bounded) until it has passed the 1 ms start. */
+    {
+        uint64_t t0 = gptps_now_ms(NULL);
+        while (wall_ms() < g_p_start && gptps_now_ms(NULL) - t0 < 5000u) { }
+        CHECK(wall_ms() >= g_p_start);
+    }
 
     /* run 3: recover, and see what came back */
     reset_seen();
