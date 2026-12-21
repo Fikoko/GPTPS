@@ -263,7 +263,10 @@ static int g_defer_n;
 static gptps_admit_decision defer_once(const gptps_constraint_input *in, uint32_t *ra, void *ud)
 {
     (void)ud;
-    if (in->handle == g_defer_h && g_defer_n == 0) { g_defer_n = 1; *ra = 1; return GPTPS_DEFER; }
+    /* 100 ms, not 1: step() keeps stepping while work runs, and on a slow runner (the
+     * 32-bit cross job) a 1 ms wait passed inside one step() - the item was running
+     * before the check that it waits. STEP_UNTIL lets the 100 ms pass. */
+    if (in->handle == g_defer_h && g_defer_n == 0) { g_defer_n = 1; *ra = 100; return GPTPS_DEFER; }
     return GPTPS_ADMIT;
 }
 
