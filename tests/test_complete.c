@@ -54,6 +54,12 @@ static void sleep_ms(unsigned ms)
 #endif
 }
 
+/* Every wait below is bounded by the engine's monotonic clock, never by a count of
+ * sleeps: a sleep is promised to last at least as long as asked, not at most - a
+ * macOS runner oversleeps a 1 ms nanosleep by several ms - so a bound of "N sleeps"
+ * can stretch any wait past ctest's timeout. */
+static int waited_out(uint64_t since, uint64_t ms) { return gptps_now_ms(NULL) - since >= ms; }
+
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
@@ -299,7 +305,7 @@ static void test_timeout(void)
     gptps_handle a = 0;
     gptps_submit_options o;
     size_t n;
-    int k;
+    uint64_t t0;
     reset();
     e = open_eng(GPTPS_RUN_MANUAL, 2, 1u << 30, 0);
     CHECK(e != NULL); if (!e) return;
@@ -309,7 +315,8 @@ static void test_timeout(void)
     CHECK(gptps_submit_ex(e, "p", NULL, 0, &o, &a) == GPTPS_OK);
     CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1 && LD(g_tok_ready[a]) == 1);
     CHECK(gptps_step(e, &n) == GPTPS_OK && LD(g_term[a]) == 0);       /* not yet */
-    for (k = 0; k < 100 && LD(g_term[a]) == 0; ++k) { sleep_ms(10); (void)gptps_step(e, &n); }
+    t0 = gptps_now_ms(NULL);
+    while (LD(g_term[a]) == 0 && !waited_out(t0, 10000)) { sleep_ms(10); (void)gptps_step(e, &n); }
     CHECK(LD(g_term[a]) == 1 && LD(g_failed[a]) == 1 && LD(g_status[a]) == GPTPS_E_TIMEOUT);
     CHECK(gptps_complete(e, tok(a), GPTPS_OK, "ok", 2) == GPTPS_E_NOTFOUND);
     CHECK(LD(g_term[a]) == 1 && LD(g_finished[a]) == 0);
@@ -427,7 +434,7 @@ static void test_service_threaded(void)
     gptps *e;
     gptps_handle s = 0;
     gptps_task_def d;
-    unsigned w = 0;
+    uint64_t t0;
     reset();
     e = open_eng(GPTPS_RUN_THREADED, 2, 1u << 30, 0);
     CHECK(e != NULL); if (!e) return;
@@ -438,7 +445,8 @@ static void test_service_threaded(void)
     d.default_policy.struct_size = sizeof d.default_policy;
     CHECK(gptps_register_task(e, &d) == GPTPS_OK);
     CHECK(gptps_submit(e, "svc", NULL, 0, &s) == GPTPS_OK);
-    while (LD(g_body_rc) == -1000 && w < 5000) { (void)gptps_now_ms(NULL); sleep_ms(2); w += 2; }
+    t0 = gptps_now_ms(NULL);
+    while (LD(g_body_rc) == -1000 && !waited_out(t0, 20000)) sleep_ms(2);
     CHECK(LD(g_body_rc) == GPTPS_E_INVAL);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
     CHECK(LD(g_term[s]) == 1);
@@ -479,6 +487,7 @@ static int g_ok_completes;     /* gptps_complete calls that returned GPTPS_OK */
 static int g_okc[HMAX];        /* ... per handle */
 static int g_ok_cancels;       /* gptps_cancel calls that returned GPTPS_OK */
 static int g_stop;
+static int g_unstarted;        /* items the completers found ended before their body ran */
 
 static void *completer(void *arg)
 {
@@ -486,9 +495,20 @@ static void *completer(void *arg)
     for (i = from; i < RN; i += 2) {
         gptps_handle h = g_h[i];
         gptps_status st;
-        unsigned w = 0;
-        while (!LD(g_tok_ready[h]) && w < 10000 && !LD(g_stop)) { (void)gptps_now_ms(NULL); sleep_ms(1); ++w; }
-        if (!LD(g_tok_ready[h])) continue;
+        uint64_t t0 = gptps_now_ms(NULL);
+        /* Wait for the body to hand out its token - or for the item to end without
+         * one: the canceller can stop an item that is still queued or admitted and
+         * not started, and then no body runs and no token ever comes. Waiting for a
+         * token there (as this did, for 10000 sleeps) held up every item after it
+         * in this completer's share: they stayed pending, the main thread waited
+         * for their terminal events, and on a host whose 1 ms sleep takes ~8 ms
+         * one such item alone kept the test running for ~80 s, two past ctest's
+         * 90 s timeout - silently, the output still in stdout's buffer. A token
+         * is published before the body returns, and no terminal event comes
+         * before the body returned, so "ended and no token" is final. */
+        while (!LD(g_tok_ready[h]) && !LD(g_term[h]) && !LD(g_stop) && !waited_out(t0, 20000))
+            sleep_ms(1);
+        if (!LD(g_tok_ready[h])) { if (LD(g_term[h])) INC(g_unstarted); continue; }
         if ((i % 6) == 0) sleep_ms(1);   /* half the canceller's targets: let it win some */
         st = gptps_complete(g_eng, tok(h), (i % 5) ? GPTPS_OK : GPTPS_E_TASK, "ok", 2);
         if (st == GPTPS_OK) { INC(g_ok_completes); ST(g_okc[h], 1); }
@@ -515,9 +535,9 @@ static void test_threaded_races(void)
     gptps_submit_options o;
     gptps_thread *t1, *t2, *t3;
     int i, done, terms = 0, finished = 0, multi = 0;
-    unsigned w = 0;
+    uint64_t t0;
     reset();
-    ST(g_ok_completes, 0); ST(g_ok_cancels, 0); ST(g_stop, 0);
+    ST(g_ok_completes, 0); ST(g_ok_cancels, 0); ST(g_stop, 0); ST(g_unstarted, 0);
     memset(g_okc, 0, sizeof g_okc);
     e = open_eng(GPTPS_RUN_THREADED, 4, 1u << 30, 5000);
     CHECK(e != NULL); if (!e) return;
@@ -533,11 +553,13 @@ static void test_threaded_races(void)
     t2 = gptps_thread_start(completer, (void *)(size_t)1);
     t3 = gptps_thread_start(canceller, NULL);
     CHECK(t1 && t2 && t3);
+    t0 = gptps_now_ms(NULL);
     do {
         done = 0;
         for (i = 0; i < RN; ++i) done += LD(g_term[g_h[i]]) > 0;
-        if (done < RN) { (void)gptps_now_ms(NULL); sleep_ms(5); w += 5; }
-    } while (done < RN && w < 30000);
+        if (done < RN) sleep_ms(5);
+    } while (done < RN && !waited_out(t0, 30000));
+    CHECK(done == RN);          /* every item ended while the racers ran, none by the shutdown */
     ST(g_stop, 1);
     if (t1) gptps_thread_join(t1);
     if (t2) gptps_thread_join(t2);
@@ -572,8 +594,8 @@ static void test_threaded_races(void)
         CHECK(ended_by_complete + overruled == LD(g_ok_completes));
     }
     CHECK(finished > 0);
-    printf("races: %d completed, %d cancelled, %d finished of %d\n",
-           LD(g_ok_completes), LD(g_ok_cancels), finished, RN);
+    printf("races: %d completed, %d cancelled (%d before they started), %d finished of %d\n",
+           LD(g_ok_completes), LD(g_ok_cancels), LD(g_unstarted), finished, RN);
 }
 
 /* 9) */
@@ -585,14 +607,15 @@ static void test_threaded_shutdown(void)
     gptps_handle h[8];
     gptps_thread *st;
     int i;
-    unsigned w = 0;
+    uint64_t t0;
     reset();
     e = open_eng(GPTPS_RUN_THREADED, 2, 1u << 30, 10000);
     CHECK(e != NULL); if (!e) return;
     reg(e, "p", pend_body, 0, 0);
     for (i = 0; i < 8; ++i) CHECK(gptps_submit(e, "p", NULL, 0, &h[i]) == GPTPS_OK);
+    t0 = gptps_now_ms(NULL);
     for (i = 0; i < 8; ++i)
-        while (!LD(g_tok_ready[h[i]]) && w < 5000) { (void)gptps_now_ms(NULL); sleep_ms(2); w += 2; }
+        while (!LD(g_tok_ready[h[i]]) && !waited_out(t0, 20000)) sleep_ms(2);
     st = gptps_thread_start(shut_thread, e);
     CHECK(st != NULL); if (!st) return;
     sleep_ms(100);                                   /* the shutdown is in its grace */
@@ -609,9 +632,9 @@ static void test_threaded_shutdown(void)
     CHECK(e != NULL); if (!e) return;
     reg(e, "p", pend_body, 3, 0);
     for (i = 0; i < 8; ++i) CHECK(gptps_submit(e, "p", NULL, 0, &h[i]) == GPTPS_OK);
-    w = 0;
+    t0 = gptps_now_ms(NULL);
     for (i = 0; i < 8; ++i)
-        while (!LD(g_tok_ready[h[i]]) && w < 5000) { (void)gptps_now_ms(NULL); sleep_ms(2); w += 2; }
+        while (!LD(g_tok_ready[h[i]]) && !waited_out(t0, 20000)) sleep_ms(2);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
     for (i = 0; i < 8; ++i) {
         CHECK(LD(g_term[h[i]]) == 1 && LD(g_kind[h[i]]) == GPTPS_EV_FAILED);
@@ -619,19 +642,23 @@ static void test_threaded_shutdown(void)
     }
 }
 
+/* Each case's name before it runs, flushed: ctest reads stdout through a pipe, where
+ * it is fully buffered, so a test killed by its timeout showed nothing at all. */
+#define RUN(fn) do { printf("-- %s\n", #fn); fflush(stdout); fn(); fflush(stdout); } while (0)
+
 int main(void)
 {
-    test_basic();
-    test_retry();
-    test_early_void();
-    test_timeout();
-    test_cancel_remove_shutdown();
-    test_manual_shutdown_refuses();
-    test_args();
-    test_service_threaded();
-    test_bounded();
-    test_threaded_races();
-    test_threaded_shutdown();
+    RUN(test_basic);
+    RUN(test_retry);
+    RUN(test_early_void);
+    RUN(test_timeout);
+    RUN(test_cancel_remove_shutdown);
+    RUN(test_manual_shutdown_refuses);
+    RUN(test_args);
+    RUN(test_service_threaded);
+    RUN(test_bounded);
+    RUN(test_threaded_races);
+    RUN(test_threaded_shutdown);
     if (fails) { printf("%d completion check(s) FAILED\n", fails); return 1; }
     printf("all completion checks passed\n");
     return 0;
