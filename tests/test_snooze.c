@@ -7,14 +7,16 @@
  *  1) MANUAL: three snoozes then OK - STARTED x4, SNOOZED x3 (status GPTPS_SNOOZE,
  *     attempt 1, no flag), one FINISHED, no FAILED or RETRIED; gptps_ctx_snoozes counts
  *     0..3; while it waits it is DELAYED / GPTPS_WAIT_SNOOZED, counted as delayed and
- *     not as running; it is not re-run before its time;
+ *     not as running; it is not re-run before its time (each run begins at least the
+ *     snooze after the last one returned, on the engine's clock);
  *  2) the retry budget is untouched: max_retries = 0 and a failure after snoozes still
  *     dead-letters at attempt 1, attempts_run 1 (each set-aside run continues the one
  *     attempt); a snooze on a retried attempt keeps that attempt's number;
  *  3) the slot and the memory are given back while it waits: with one slot and a
  *     memory budget that fits one item, the other item runs meanwhile;
  *  4) GPTPS_SNOOZE returned without gptps_snooze is a 0 ms snooze (runs next step);
- *  5) each run gets a fresh attempt deadline: three 60 ms runs under a 100 ms timeout;
+ *  5) each run gets a fresh attempt deadline: runs far shorter than the timeout,
+ *     snoozing until they span more than it from the first start to the last return;
  *  6) a snooze after the item was asked to stop ends as the stop says (FAILED /
  *     GPTPS_E_CANCELLED, no SNOOZED);
  *  7) a cancel, a REMOVE_CANCEL removal and a MANUAL shutdown each end a snoozed item
@@ -103,13 +105,20 @@ static void on_event(const gptps_event *ev, void *ud)
     }
 }
 
-/* Snoozes g_plan times, then returns g_end. */
+/* Snoozes g_plan times, then returns g_end. Run k (counted by its snoozes so far)
+ * notes when it began and when it returned, on the engine's clock (MANUAL: only the
+ * gptps_step thread writes these). */
+#define RUN_LOG 8
+static uint64_t g_run_began[RUN_LOG], g_run_ended[RUN_LOG];
 static gptps_status sleepy(gptps_ctx *c, void *u)
 {
+    uint32_t k = gptps_ctx_snoozes(c);
     (void)u;
     INC(g_runs);
-    ST(g_last_snoozes, (int)gptps_ctx_snoozes(c));
-    if ((int)gptps_ctx_snoozes(c) < LD(g_plan)) return gptps_snooze(c, g_snooze_ms);
+    if (k < RUN_LOG) g_run_began[k] = gptps_now_ms(c);
+    ST(g_last_snoozes, (int)k);
+    if (k < RUN_LOG) g_run_ended[k] = gptps_now_ms(c);
+    if ((int)k < LD(g_plan)) return gptps_snooze(c, g_snooze_ms);
     return (gptps_status)LD(g_end);
 }
 
@@ -124,13 +133,26 @@ static gptps_status bare(gptps_ctx *c, void *u)
     return GPTPS_OK;
 }
 
-/* Runs 60 ms a time, snoozing 0 ms twice: 180 ms in all under a 100 ms deadline. */
+/* 5) Runs SLOW_RUN_MS a time and snoozes 0 ms until its runs span more than
+ * SLOW_TIMEOUT_MS, the attempt's timeout, from the first one's start to the last one's
+ * return. Each run is a twentieth of the timeout, so a run is only late if the host
+ * stalls it for nearly two seconds: a sleep may overrun by any amount (a loaded CI
+ * machine took 60 ms sleeps to 250 ms and more), and a fixed run length against a
+ * tight timeout failed there on a deadline the engine was right to enforce. What is checked is what
+ * the contract promises: the deadline restarts with each run, so runs that together
+ * pass it still finish - a deadline carried over from the first run would time out the
+ * last. Measured on the engine's clock (gptps_now_ms), the one the deadline uses. */
+#define SLOW_TIMEOUT_MS 2000u
+#define SLOW_RUN_MS     100u
+static uint64_t g_slow_first, g_slow_last;  /* MANUAL: only the gptps_step thread writes */
 static gptps_status slow_snoozer(gptps_ctx *c, void *u)
 {
     (void)u; INC(g_runs);
-    sleep_ms(60);
+    if (gptps_ctx_snoozes(c) == 0) g_slow_first = gptps_now_ms(c);
+    sleep_ms(SLOW_RUN_MS);
+    g_slow_last = gptps_now_ms(c);
     if (gptps_is_cancelled(c)) return GPTPS_E_CANCELLED;
-    if (gptps_ctx_snoozes(c) < 2) return gptps_snooze(c, 0);
+    if (g_slow_last - g_slow_first <= SLOW_TIMEOUT_MS) return gptps_snooze(c, 0);
     return GPTPS_OK;
 }
 
@@ -227,33 +249,50 @@ static void wait_until(int *flag, int want, unsigned ms)
 static void test_manual_basic(void)
 {
     gptps *e;
-    gptps_handle h = 0;
+    gptps_handle h = 0, w = 0;
     gptps_item_phase ph; gptps_wait_reason why;
     gptps_engine_totals t;
+    uint64_t t0;
+    uint32_t k;
     size_t n;
-    int k;
     reset();
     e = open_manual(4, 1u << 30);
     CHECK(e != NULL); if (!e) return;
     reg(e, "s", sleepy, 0, 0);
-    ST(g_plan, 3); g_snooze_ms = 40;
-    CHECK(gptps_submit(e, "s", NULL, 0, &h) == GPTPS_OK);
+    /* While it waits. Checked on an item that snoozes for 100 s: a snooze short
+     * enough to end in the test would let a host that stalls this thread past it -
+     * gptps_step itself took over 500 ms on a loaded runner - make the item due
+     * before the checks, and then it is rightly queued, not DELAYED. */
+    ST(g_plan, 1); g_snooze_ms = 100000;
+    CHECK(gptps_submit(e, "s", NULL, 0, &w) == GPTPS_OK);
     CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1);
-    CHECK(LD(g_snoozed[h]) == 1 && LD(g_last_snoozes) == 0);
-    CHECK(gptps_item_state(e, h, &ph, &why) == GPTPS_OK);
+    CHECK(LD(g_snoozed[w]) == 1 && LD(g_last_snoozes) == 0);
+    CHECK(gptps_item_state(e, w, &ph, &why) == GPTPS_OK);
     CHECK(ph == GPTPS_ITEM_DELAYED && why == GPTPS_WAIT_SNOOZED);
     memset(&t, 0, sizeof t); t.struct_size = sizeof t;
     CHECK(gptps_engine_counts(e, &t) == GPTPS_OK && t.delayed == 1 && t.running == 0 && t.pending == 0);
-    /* not re-run before its time */
-    CHECK(gptps_step(e, &n) == GPTPS_OK && n == 0 && LD(g_runs) == 1);
-    for (k = 0; k < 200 && LD(g_term[h]) == 0; ++k) { sleep_ms(10); (void)gptps_step(e, &n); }
+    CHECK(gptps_step(e, &n) == GPTPS_OK && n == 0 && LD(g_runs) == 1);   /* not before its time */
+    CHECK(gptps_cancel(e, w) == GPTPS_OK);
+    CHECK(LD(g_term[w]) == 1 && LD(g_started[w]) == 1);
+
+    /* Three snoozes then OK. "Not re-run before its time" is read off the runs' own
+     * times, on the clock the engine keeps the snooze by: each run began no sooner
+     * than the snooze after the previous one returned. That holds however late this
+     * thread gets round to stepping; a check made "right after" the step does not. */
+    ST(g_runs, 0); ST(g_last_snoozes, -1);
+    ST(g_plan, 3); g_snooze_ms = 40;
+    CHECK(gptps_submit(e, "s", NULL, 0, &h) == GPTPS_OK);
+    t0 = gptps_now_ms(NULL);
+    /* bounded by the clock, not a count of fixed sleeps, which a stalled host stretches */
+    while (LD(g_term[h]) == 0 && gptps_now_ms(NULL) - t0 < 30000u) { (void)gptps_step(e, &n); sleep_ms(5); }
     CHECK(LD(g_runs) == 4 && LD(g_last_snoozes) == 3);
     CHECK(LD(g_started[h]) == 4 && LD(g_snoozed[h]) == 3 && LD(g_sn_attempt[h]) == 1);
     CHECK(LD(g_failed[h]) == 0 && LD(g_retried[h]) == 0 && LD(g_finished[h]) == 1);
     CHECK(LD(g_term[h]) == 1 && LD(g_sn_bad) == 0);
+    for (k = 1; k <= 3; ++k) CHECK(g_run_began[k] >= g_run_ended[k - 1] + 40u);
     CHECK(gptps_item_state(e, h, &ph, &why) == GPTPS_E_NOTFOUND);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
-    CHECK(LD(g_term[h]) == 1);
+    CHECK(LD(g_term[h]) == 1 && LD(g_term[w]) == 1);
 }
 
 /* 2) */
@@ -365,11 +404,15 @@ static void test_bare_deadline_stop(void)
     CHECK(LD(g_term[h]) == 1);
 
     memset(&o, 0, sizeof o); o.struct_size = sizeof o;
-    o.flags = GPTPS_SUBMIT_TIMEOUT_MS; o.timeout_ms = 100;
+    o.flags = GPTPS_SUBMIT_TIMEOUT_MS; o.timeout_ms = SLOW_TIMEOUT_MS;
     ST(g_runs, 0);
     CHECK(gptps_submit_ex(e, "slow", NULL, 0, &o, &h2) == GPTPS_OK);
-    for (k = 0; k < 20 && LD(g_term[h2]) == 0; ++k) (void)gptps_step(e, &n);
-    CHECK(LD(g_runs) == 3 && LD(g_finished[h2]) == 1 && LD(g_failed[h2]) == 0 && LD(g_term[h2]) == 1);
+    /* one run per step, about SLOW_TIMEOUT_MS / SLOW_RUN_MS + 1 of them (fewer when
+     * the sleeps run long); the bound only stops a broken engine looping for ever */
+    for (k = 0; k < 1000 && LD(g_term[h2]) == 0; ++k) (void)gptps_step(e, &n);
+    CHECK(LD(g_finished[h2]) == 1 && LD(g_failed[h2]) == 0 && LD(g_term[h2]) == 1);
+    CHECK(LD(g_runs) >= 2 && LD(g_snoozed[h2]) == LD(g_runs) - 1);
+    CHECK(g_slow_last - g_slow_first > SLOW_TIMEOUT_MS);     /* together they passed it */
 
     CHECK(gptps_submit(e, "sc", NULL, 0, &h3) == GPTPS_OK);
     drain(e);
