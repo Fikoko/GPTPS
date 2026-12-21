@@ -13,8 +13,20 @@
  *
  * Each run holds n gates, each on its own dependency, then delivers n terminal events
  * that no gate names, then the n events that release them, one gate each (each release
- * submits into a MANUAL engine, which only queues it). Doubling n must roughly double
- * the time (~2); the old walk shows ~4.
+ * submits into a MANUAL engine, which only queues it). It runs twice: once with all n
+ * in one orchestrator, once dealt round-robin over PARTS orchestrators (each on its own
+ * engine), n/PARTS gates in each. O(1 + k) an event reads the same either way (~1.0);
+ * the old walk, O(gates held) an event, reads ~PARTS less what memory order saves a
+ * walk of one list over PARTS interleaved ones - 7 here, well past the bar.
+ *
+ * Why the same n split two ways and not n against 2n: what n gates cost depends on
+ * where they live as well as on the code. On a CI runner with a 32 MB last-level cache
+ * 128,000 gates and their engine items still mostly fit and 256,000 do not, and
+ * doubling n took 3.5x the time while the instructions run exactly doubled (callgrind:
+ * 401M, 803M, 1612M for 64,000, 128,000, 256,000; the simulated cache misses grew
+ * 2.3x a doubling past 64,000). Split PARTS ways the same n gates are in memory, made
+ * and touched in the same interleaved order, so a cache costs both runs alike and the
+ * ratio is left with what an event costs against the gates held where it lands.
  *
  * The add-on is compiled into this file so the events can be handed straight to its
  * observer: what is timed is the orchestrator, not the engine running items. Portable.
@@ -26,7 +38,9 @@
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
-/* Linear is 2.0 and quadratic 4.0: the bar sits between, as in test_admission_perf. */
+/* One orchestrator of n gates against PARTS of n/PARTS: O(1 + k) an event reads ~1.0,
+ * a walk over the gates held ~PARTS. The bar sits between, with room either side. */
+#define PARTS 16
 #define MAX_RATIO 3.0
 
 /* Handles no submit in this test reaches: the dependencies, and the unrelated events. */
@@ -45,26 +59,39 @@ static void deliver(gptps_orch *o, gptps_handle h)
     orch_obs(&ev, o);
 }
 
-static double run(int n)
+/* An engine with an orchestrator on it, or 0 (and *e NULL) */
+static gptps_orch *open_one(gptps **e)
 {
-    gptps_config cfg; gptps *e = NULL; gptps_task_def d; gptps_orch *o;
-    gptps_orch_spec s;
-    uint64_t t0;
-    double dt;
-    int i;
-
+    gptps_config cfg; gptps_task_def d; gptps_orch *o;
+    *e = NULL;
     memset(&cfg, 0, sizeof cfg); cfg.struct_size = sizeof cfg;
     cfg.limits.struct_size = sizeof cfg.limits;
     cfg.limits.max_concurrent_tasks = 1;
     cfg.mode = GPTPS_RUN_MANUAL;
-    if (gptps_open_ex(&cfg, &e) != GPTPS_OK || !e) { ++fails; return 0.0; }
+    if (gptps_open_ex(&cfg, e) != GPTPS_OK || !*e) { *e = NULL; return NULL; }
     memset(&d, 0, sizeof d); d.struct_size = sizeof d;
     d.name = "n"; d.run = noop; d.exec = GPTPS_EXEC_INPROC;
     d.default_cost.struct_size = sizeof d.default_cost;
     d.default_policy.struct_size = sizeof d.default_policy;
-    if (gptps_register_task(e, &d) != GPTPS_OK) { ++fails; gptps_shutdown(e); return 0.0; }
-    o = gptps_orch_install(e);
-    if (!o) { ++fails; gptps_shutdown(e); return 0.0; }
+    if (gptps_register_task(*e, &d) != GPTPS_OK || !(o = gptps_orch_install(*e))) {
+        gptps_shutdown(*e); *e = NULL; return NULL;
+    }
+    return o;
+}
+
+/* ms for n gates and 2n events, dealt round-robin over `parts` orchestrators */
+static double run(int n, int parts)
+{
+    gptps *e[PARTS]; gptps_orch *o[PARTS];
+    gptps_orch_spec s;
+    uint64_t t0;
+    double dt;
+    size_t held = 0;
+    int i, p;
+
+    for (p = 0; p < parts; ++p)
+        if (!(o[p] = open_one(&e[p]))) { ++fails; parts = p; break; }
+    if (fails) { for (p = 0; p < parts; ++p) { gptps_shutdown(e[p]); gptps_orch_close(o[p]); } return 0.0; }
 
     t0 = gptps_hal_monotonic_ms();
     memset(&s, 0, sizeof s);
@@ -73,42 +100,46 @@ static double run(int n)
         gptps_handle dep = DEP_BASE + (gptps_handle)i;
         /* half the gates have ids (and a forward node once released), half are
          * gptps_orch_after's: both kinds are on the index */
-        if (i & 1) { s.deps = &dep; if (gptps_orch_gate(o, &s, NULL) != GPTPS_OK) ++fails; }
-        else if (gptps_orch_after(o, "n", NULL, 0, &dep, 1, NULL) != GPTPS_OK) ++fails;
+        if (i & 1) { s.deps = &dep; if (gptps_orch_gate(o[i % parts], &s, NULL) != GPTPS_OK) ++fails; }
+        else if (gptps_orch_after(o[i % parts], "n", NULL, 0, &dep, 1, NULL) != GPTPS_OK) ++fails;
     }
-    for (i = 0; i < n; ++i) deliver(o, OTHER_BASE + (gptps_handle)i);   /* nobody's dependency */
-    CHECK(gptps_orch_pending(o) == (size_t)n);
-    for (i = 0; i < n; ++i) deliver(o, DEP_BASE + (gptps_handle)i);     /* each releases one */
+    for (i = 0; i < n; ++i) deliver(o[i % parts], OTHER_BASE + (gptps_handle)i);   /* nobody's dependency */
+    for (p = 0; p < parts; ++p) held += gptps_orch_pending(o[p]);
+    CHECK(held == (size_t)n);
+    for (i = 0; i < n; ++i) deliver(o[i % parts], DEP_BASE + (gptps_handle)i);     /* each releases one */
     dt = (double)(gptps_hal_monotonic_ms() - t0);
-    CHECK(gptps_orch_pending(o) == 0);
-    gptps_shutdown(e);
-    gptps_orch_close(o);
+    for (p = 0; p < parts; ++p) {
+        CHECK(gptps_orch_pending(o[p]) == 0);
+        gptps_shutdown(e[p]);
+        gptps_orch_close(o[p]);
+    }
     return dt;
 }
 
 int main(void)
 {
-    int n = 4000, i;
+    int n = 500 * PARTS, i;
     double a, b, ratio;
 
-    /* grow n until the smaller run is long enough that clock noise cannot dominate */
+    /* grow n until the split run is long enough that clock noise cannot dominate; a
+     * is the split run, b the one orchestrator */
     for (;;) {
-        a = run(n);
+        a = run(n, PARTS);
         if (fails) { printf("test_orch_perf: FAILED\n"); return 1; }
         if (a >= 100.0 || n >= 512000) break;
         n *= 2;
     }
-    b = run(2 * n);
-    /* best of three per size, then confirm before failing (see test_admission_perf):
+    b = run(n, 1);
+    /* best of three each, then confirm before failing (see test_admission_perf):
      * a stall does not repeat, a walk over every gate is slow in every run */
     for (i = 0; i < 2 && !fails; ++i) {
-        double a2 = run(n), b2 = run(2 * n);
+        double a2 = run(n, PARTS), b2 = run(n, 1);
         if (a2 < a) a = a2;
         if (b2 < b) b = b2;
     }
     ratio = (a > 0.0) ? b / a : 0.0;
     for (i = 0; i < 6 && ratio >= MAX_RATIO && ratio < 2.0 * MAX_RATIO && !fails; ++i) {
-        double a2 = run(n), b2 = run(2 * n);
+        double a2 = run(n, PARTS), b2 = run(n, 1);
         printf("  over the bar (%.2f): measuring again - %.0fms / %.0fms\n", ratio, a2, b2);
         fflush(stdout);
         if (a2 < a) a = a2;
@@ -116,8 +147,8 @@ int main(void)
         ratio = (a > 0.0) ? b / a : 0.0;
     }
     if (fails) { printf("test_orch_perf: FAILED\n"); return 1; }
-    printf("gates %d: %.0fms | gates %d: %.0fms | ratio %.2f (linear ~2.0, quadratic ~4.0)\n",
-           n, a, 2 * n, b, ratio);
+    printf("gates %d in %d orchestrators: %.0fms | in one: %.0fms | ratio %.2f (O(1 + k) ~1.0, a walk ~%d)\n",
+           n, PARTS, a, b, ratio, PARTS);
     CHECK(ratio < MAX_RATIO);
     if (ratio >= MAX_RATIO)
         printf("       a terminal event looks O(gates held) - see the reverse index in addons/gptps_orch.c\n");

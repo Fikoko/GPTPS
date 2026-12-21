@@ -4,9 +4,22 @@
  * test_settings_perf.c - the settings registry and the config file stay LINEAR in
  * their size.
  *
- * A complexity gate, as test_admission_perf.c is: it asserts on the SHAPE of a curve
- * (does doubling the size double the time?), never on a rate, so it means the same
- * thing on a laptop and a loaded runner. Linear is a ratio of ~2, quadratic ~4.
+ * A complexity gate, as test_admission_perf.c is: it asserts on the SHAPE of a curve,
+ * never on a rate, so it means the same thing on a laptop and a loaded runner. Each
+ * phase runs over t task types twice: all of them in one registry, and the same t
+ * dealt round-robin over PARTS registries, t/PARTS in each. A phase linear in its
+ * registry's size reads ~1.0 (the same work, split); a quadratic one ~PARTS.
+ *
+ * Why the same t split two ways and not t against 2t: what t types cost depends on
+ * where they live as well as on the code. Doubling t doubles the memory each phase
+ * reaches at random (the key index, the entries), and a phase that fit a runner's
+ * cache at t no longer fits at 2t: unregistering read 3.4 on a Windows runner, and
+ * lookup, list and parse 2.7-2.9, while the instructions each phase runs exactly
+ * doubled (callgrind: 9.6M and 19.2M for unregister; a simulated 2 MB cache missed
+ * 2.4-2.7x as often a doubling). Split PARTS ways the same t types are in memory, so
+ * a cache costs both runs alike - every phase but save and parse also touches them in
+ * the same interleaved order; those two take one registry or file at a time - and the
+ * ratio is left with what the code does with the size of the registry it works on.
  *
  * What it holds in place, each of which was quadratic:
  *  - registering t task types: each of a type's k settings was checked for a
@@ -28,7 +41,9 @@
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
-/* Between linear (2.0) and quadratic (4.0), with room for a noisy runner. */
+/* One registry of t types against PARTS of t/PARTS: linear reads ~1.0, quadratic
+ * ~PARTS. The bar sits between, with room either side. */
+#define PARTS 16
 #define MAX_RATIO 3.0
 #define PHASES 6
 
@@ -41,20 +56,32 @@ static gptps_status wr(void *t, const char *v) { *(int *)t = atoi(v); return GPT
 static int  g_val;
 static char g_path[512];
 
-/* Run every phase for t owners of K settings each; ms[] gets each phase's ms. */
-static void run(int t, double *ms)
+/* Run every phase for t owners of K settings each, the owners dealt round-robin over
+ * the first `parts` of PARTS registries; ms[] gets each phase's ms. Both runs have
+ * PARTS registries, and save and parse PARTS files, the unused ones empty: what a file
+ * costs to create or a parse to set up is the same in both, and only how the settings
+ * are spread over them differs. */
+static void run(int t, int parts, double *ms)
 {
-    gptps_settings *r = gptps_settings_create();
+    gptps_settings *r[PARTS];
     char *owner = (char *)malloc((size_t)t);  /* t owners: their addresses, nothing reads them */
     gptps_setting_def d;
     gptps_setting_info info;
-    char key[64], buf[64], prefix[32], *text;
-    size_t i, n, len, cap;
+    char key[64], buf[64], prefix[32], path[600], *text[PARTS];
+    size_t i, n, total, len[PARTS], cap;
     uint64_t t0;
-    int k, j;
-    gptps_toml *toml;
+    int k, j, p;
+    gptps_toml *toml[PARTS];
 
-    if (!r || !owner) { ++fails; gptps_settings_destroy(r); free(owner); return; }
+    for (p = 0; p < PHASES; ++p) ms[p] = 0.0;
+    for (p = 0; p < PARTS; ++p) r[p] = gptps_settings_create();
+    for (p = 0; p < PARTS; ++p) if (!r[p]) ++fails;
+    if (fails || !owner) {
+        ++fails;
+        for (p = 0; p < PARTS; ++p) gptps_settings_destroy(r[p]);
+        free(owner);
+        return;
+    }
     memset(&d, 0, sizeof d); d.struct_size = sizeof d;
     d.type = GPTPS_SETTING_INT; d.desc = "a knob"; d.hot = 1;
     d.target = &g_val; d.read = rd; d.write = wr;
@@ -66,7 +93,7 @@ static void run(int t, double *ms)
         for (j = 0; j < K; ++j) {
             snprintf(key, sizeof key, "tasks.t%d.k%d", k, j);
             d.key = key;
-            if (gptps_settings_add_owned(r, &d, owner + k) != GPTPS_OK) { ++fails; break; }
+            if (gptps_settings_add_owned(r[k % parts], &d, owner + k) != GPTPS_OK) { ++fails; break; }
         }
     ms[0] = (double)(gptps_hal_monotonic_ms() - t0);
 
@@ -75,64 +102,80 @@ static void run(int t, double *ms)
     for (k = 0; k < t && !fails; ++k)
         for (j = 0; j < K; ++j) {
             snprintf(key, sizeof key, "tasks.t%d.k%d", k, j);
-            if (gptps_settings_get_by(r, key, buf, sizeof buf) != GPTPS_OK) { ++fails; break; }
-            if (j == 0 && gptps_settings_set_by(r, key, "3") != GPTPS_OK) { ++fails; break; }
+            if (gptps_settings_get_by(r[k % parts], key, buf, sizeof buf) != GPTPS_OK) { ++fails; break; }
+            if (j == 0 && gptps_settings_set_by(r[k % parts], key, "3") != GPTPS_OK) { ++fails; break; }
         }
     ms[1] = (double)(gptps_hal_monotonic_ms() - t0);
 
+    /* every index of every registry, the registries in turn at each index */
     t0 = gptps_hal_monotonic_ms();
-    n = gptps_settings_size(r);
-    CHECK(n == (size_t)t * K);
-    for (i = 0; i < n && !fails; ++i) {
-        memset(&info, 0, sizeof info); info.struct_size = sizeof info;
-        if (gptps_settings_info_at(r, i, &info) != GPTPS_OK) { ++fails; break; }
-    }
+    n = gptps_settings_size(r[0]);
+    for (p = 0, total = 0; p < PARTS; ++p) total += gptps_settings_size(r[p]);
+    CHECK(total == (size_t)t * K);
+    for (i = 0; i < n && !fails; ++i)
+        for (p = 0; p < parts; ++p) {
+            memset(&info, 0, sizeof info); info.struct_size = sizeof info;
+            if (gptps_settings_info_at(r[p], i, &info) != GPTPS_OK) { ++fails; break; }
+        }
     ms[2] = (double)(gptps_hal_monotonic_ms() - t0);
 
-    /* a new file: t tables, each an addition the file does not have */
-    remove(g_path);
+    /* a new file a registry: its tables, each an addition the file does not have */
+    for (p = 0; p < PARTS; ++p) { snprintf(path, sizeof path, "%s.%d", g_path, p); remove(path); }
     t0 = gptps_hal_monotonic_ms();
-    CHECK(gptps_settings_save_to(r, g_path, NULL, NULL, NULL, NULL) == GPTPS_OK);
+    for (p = 0; p < PARTS; ++p) {
+        snprintf(path, sizeof path, "%s.%d", g_path, p);
+        CHECK(gptps_settings_save_to(r[p], path, NULL, NULL, NULL, NULL) == GPTPS_OK);
+    }
     ms[3] = (double)(gptps_hal_monotonic_ms() - t0);
+    for (p = 0; p < PARTS; ++p) { snprintf(path, sizeof path, "%s.%d", g_path, p); remove(path); }
 
     /* each type unregistered in turn: its own K settings go */
     t0 = gptps_hal_monotonic_ms();
     for (k = 0; k < t && !fails; ++k) {
         snprintf(prefix, sizeof prefix, "tasks.t%d.", k);
-        if (gptps_settings_remove_task(r, owner + k, prefix, NULL, 0) != K) { ++fails; break; }
+        if (gptps_settings_remove_task(r[k % parts], owner + k, prefix, NULL, 0) != K) { ++fails; break; }
     }
     ms[4] = (double)(gptps_hal_monotonic_ms() - t0);
-    CHECK(gptps_settings_size(r) == 0);
-    gptps_settings_destroy(r);
+    for (p = 0; p < PARTS; ++p) {
+        CHECK(gptps_settings_size(r[p]) == 0);
+        gptps_settings_destroy(r[p]);
+    }
     free(owner);
 
-    /* A file of 4t keys, a table each and some at the top level, parsed alone */
-    cap = (size_t)t * 96 + 64; len = 0;
-    if (!(text = (char *)malloc(cap))) { ++fails; return; }
-    for (k = 0; k < t; ++k)
-        len += (size_t)snprintf(text + len, cap - len, "top%d = %d\n[tasks.t%d]\npriority = 1\nmax_retries = 2\n"
-                                "\"q.x\" = \"y\"\n", k, k, k);
-    t0 = gptps_hal_monotonic_ms();
-    toml = gptps_toml_parse_text("perf.toml", text, NULL, 0, NULL);
-    ms[5] = (double)(gptps_hal_monotonic_ms() - t0);
-    CHECK(toml != NULL);
-    if (toml) {
-        CHECK(gptps_toml_count(toml) == (size_t)t * 4);
-        CHECK(gptps_toml_find_dotted(toml, "tasks.t0.q.x") >= 0);
-        CHECK(gptps_toml_find_dotted(toml, "tasks.t0.q") < 0);
+    /* A file of 4t keys, a table each and some at the top level, parsed alone: one
+     * file a registry, its types in it */
+    cap = (size_t)t * 96 + 64;
+    for (p = 0; p < PARTS; ++p) {
+        len[p] = 0; toml[p] = NULL;
+        if ((text[p] = (char *)malloc(cap)) != NULL) text[p][0] = '\0'; else ++fails;
     }
-    gptps_toml_free(toml);
-    free(text);
+    for (k = 0; k < t && !fails; ++k) {
+        p = k % parts;
+        len[p] += (size_t)snprintf(text[p] + len[p], cap - len[p], "top%d = %d\n[tasks.t%d]\npriority = 1\n"
+                                   "max_retries = 2\n\"q.x\" = \"y\"\n", k, k, k);
+    }
+    if (!fails) {
+        t0 = gptps_hal_monotonic_ms();
+        for (p = 0; p < PARTS; ++p) toml[p] = gptps_toml_parse_text("perf.toml", text[p], NULL, 0, NULL);
+        ms[5] = (double)(gptps_hal_monotonic_ms() - t0);
+        for (p = 0, total = 0; p < PARTS; ++p) { CHECK(toml[p] != NULL); if (toml[p]) total += gptps_toml_count(toml[p]); }
+        CHECK(total == (size_t)t * 4);
+        if (toml[0]) {
+            CHECK(gptps_toml_find_dotted(toml[0], "tasks.t0.q.x") >= 0);
+            CHECK(gptps_toml_find_dotted(toml[0], "tasks.t0.q") < 0);
+        }
+    }
+    for (p = 0; p < PARTS; ++p) { gptps_toml_free(toml[p]); free(text[p]); }
 }
 
 /* run() `reps` times, each phase's milliseconds summed */
-static void measure(int t, int reps, double *ms)
+static void measure(int t, int parts, int reps, double *ms)
 {
     double one[PHASES];
     int i, p;
     for (p = 0; p < PHASES; ++p) ms[p] = 0.0;
     for (i = 0; i < reps && !fails; ++i) {
-        run(t, one);
+        run(t, parts, one);
         for (p = 0; p < PHASES; ++p) ms[p] += one[p];
     }
 }
@@ -140,26 +183,26 @@ static void measure(int t, int reps, double *ms)
 int main(void)
 {
     double a[PHASES], b[PHASES], x[PHASES], y[PHASES];
-    int t = 1000, reps = 1, i, p;
+    int t = 64 * PARTS, reps = 1, i, p;
 
     snprintf(g_path, sizeof g_path, "settings_perf_%lu.toml", (unsigned long)gptps_hal_monotonic_ms());
-    /* Grow t until the slowest phase takes long enough for the clock (a ~16 ms tick on
-     * Windows) not to decide its ratio - a quadratic path stops it at the first size.
-     * Past 2000 types (24,000 settings), repeat instead: a bigger registry measures the
-     * caches as much as the code. Then repeat until the quickest phase is timed too. */
+    /* Grow t until the slowest phase of the split run (a) takes long enough for the
+     * clock (a ~16 ms tick on Windows) not to decide its ratio - a quadratic path stops
+     * it early. Past 4096 types (49,152 settings), repeat instead. Then repeat until
+     * the quickest phase is timed too. b is the one registry. */
     for (;;) {
         double slow = 0.0, quick = 1e300;
-        measure(t, reps, a);
+        measure(t, PARTS, reps, a);
         if (fails) break;
         for (p = 0; p < PHASES; ++p) { if (a[p] > slow) slow = a[p]; if (a[p] < quick) quick = a[p]; }
-        if (slow < 100.0 && t < 2000) t *= 2;
+        if (slow < 100.0 && t < 4096) t *= 2;
         else if (quick < 40.0 && reps < 32 && slow < 2000.0) reps *= 2;
         else break;
     }
-    if (!fails) measure(2 * t, reps, b);
-    /* Best of three per size, then up to four more pairs for a phase still over the
-     * bar - a stall on a shared runner does not repeat, a quadratic path is slow in
-     * every run. Not past twice the bar: that is no stall. */
+    if (!fails) measure(t, 1, reps, b);
+    /* Best of three each, then up to four more pairs for a phase still over the bar -
+     * a stall on a shared runner does not repeat, a quadratic path is slow in every
+     * run. Not past twice the bar: that is no stall. */
     for (i = 0; i < 6 && !fails; ++i) {
         int over = 0, too_far = 0;
         if (i >= 2) {
@@ -171,17 +214,16 @@ int main(void)
             printf("  over the bar: measuring again\n");
             fflush(stdout);
         }
-        measure(t, reps, x);
+        measure(t, PARTS, reps, x);
         if (fails) break;
-        measure(2 * t, reps, y);
+        measure(t, 1, reps, y);
         for (p = 0; p < PHASES; ++p) { if (x[p] < a[p]) a[p] = x[p]; if (y[p] < b[p]) b[p] = y[p]; }
     }
-    remove(g_path);
     if (fails) { printf("test_settings_perf: FAILED (engine error)\n"); return 1; }
     for (p = 0; p < PHASES; ++p) {
         double r = a[p] > 0.0 ? b[p] / a[p] : 0.0;
-        printf("%-10s t=%d x%d: %.0fms | t=%d x%d: %.0fms | ratio %.2f (linear ~2.0, quadratic ~4.0)\n",
-               PHASE[p], t, reps, a[p], 2 * t, reps, b[p], r);
+        printf("%-10s t=%d x%d in %d registries: %.0fms | in one: %.0fms | ratio %.2f (linear ~1.0, quadratic ~%d)\n",
+               PHASE[p], t, reps, PARTS, a[p], b[p], r, PARTS);
         /* A phase still too quick to time is linear enough: a quadratic one would not
          * be, at the size the slowest phase needed. */
         if (a[p] >= 10.0) CHECK(r < MAX_RATIO);

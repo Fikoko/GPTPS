@@ -13,7 +13,10 @@ single-machine figures. A cost here is a bound on work done, written in the vari
 below, and each claim can be checked against the source. Where a test enforces the
 shape of a cost, the test is named. Those tests check the shape of a curve, for example
 "doubling n doubles the time", not an absolute rate (see `tests/test_admission_perf.c`
-for the pattern).
+for the pattern). Where the structures are large enough that doubling them leaves a
+cache, a gate compares the same n in one structure and spread over several instead
+(`tests/test_orch_perf.c`), so the memory is the same and only the size of the structure
+each operation meets differs.
 
 **Status** takes one of five values:
 

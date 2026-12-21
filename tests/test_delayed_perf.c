@@ -19,8 +19,19 @@
  *     each its own due time), then time a fixed number of gptps_step calls, at d and at
  *     8d. Flat is 1.0; the old walk read ~8.
  *  2) parking itself: n start-later submits, each due EARLIER than every one before
- *     it - the worst case for a sorted list kept by walking - at n and 2n. Linear (n
- *     log n) reads ~2.1; a walk reads ~4.
+ *     it - the worst case for a sorted list kept by walking - into one engine, and
+ *     the same n dealt round-robin over PARTS engines, n/PARTS in each queue. Parking
+ *     is O(log d) a submit, so the two read about the same (~1.0); a walk reads
+ *     ~PARTS.
+ *
+ * Why shape 2 compares the same n split two ways and not n against 2n: what n items
+ * cost depends on where they live as well as on the code. 64,000 parked items are some
+ * 29 MB, which still fits a 32 MB last-level cache; 128,000 do not, and on a CI runner
+ * with that cache each submit then waits for memory it did not wait for at 64,000 -
+ * doubling n tripled the time (3.1-3.3) with the instructions run exactly doubled
+ * (callgrind: 84M and 168M). Split PARTS ways the same n items are in memory, made
+ * and touched in the same interleaved order, so a cache costs both runs alike and the
+ * ratio is left with what the code does per item: the depth of the queue it parks in.
  */
 #if !defined(_WIN32)
 #  define _POSIX_C_SOURCE 200809L
@@ -56,7 +67,10 @@ static int fails = 0;
 /* Shape 1: the d-independent pass is ~1.0 and the old walk read about 8 here; the
  * bar leaves room for a noisy runner while a walk cannot pass it. */
 #define MAX_PASS_RATIO 2.5
-/* Shape 2: n log n doubles to ~2.1-2.3, a walk to ~4, as in cancel_perf. */
+/* Shape 2: one queue of n against PARTS of n/PARTS. O(log d) a park reads ~1.0 (the
+ * log of the depth, 17 levels against 13, is a small part of a submit), a walk
+ * ~PARTS: the bar sits between, with room either side. */
+#define PARTS 16
 #define MAX_PARK_RATIO 3.0
 
 static gptps_status noop(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS_OK; }
@@ -79,9 +93,10 @@ static gptps *open_manual(void)
     return e;
 }
 
-/* Park n items, the i-th due an hour plus `stride` * i ms from now (a negative
- * stride: each due before every one parked before it). */
-static int park(gptps *e, int n, int stride)
+/* Park n items, dealt round-robin over the `parts` engines e[], the i-th due an hour
+ * plus `stride` * i ms from now (a negative stride: each due before every one parked
+ * before it, in its own engine as well). */
+static int park(gptps **e, int parts, int n, int stride)
 {
     gptps_submit_ext x;
     int i;
@@ -90,7 +105,7 @@ static int park(gptps *e, int n, int stride)
     x.base.flags = GPTPS_SUBMIT_NOT_BEFORE;
     for (i = 0; i < n; ++i) {
         x.not_before_in_ms = (uint64_t)(3600000 + (long)stride * i + (stride < 0 ? (long)n * -stride : 0));
-        if (gptps_submit_ex(e, "n", NULL, 0, &x.base, NULL) != GPTPS_OK) return 0;
+        if (gptps_submit_ex(e[i % parts], "n", NULL, 0, &x.base, NULL) != GPTPS_OK) return 0;
     }
     return 1;
 }
@@ -103,7 +118,7 @@ static double passes(int d, int steps)
     size_t ran = 0;
     int i;
     if (!e) { ++fails; return 0.0; }
-    if (!park(e, d, 1)) { ++fails; gptps_shutdown(e); return 0.0; }
+    if (!park(&e, 1, d, 1)) { ++fails; gptps_shutdown(e); return 0.0; }
     t0 = now_ms();
     for (i = 0; i < steps; ++i)
         if (gptps_step(e, &ran) != GPTPS_OK || ran != 0) { ++fails; break; }
@@ -112,22 +127,29 @@ static double passes(int d, int steps)
     return t;
 }
 
-/* ms that parking n items, each due before the last, takes */
-static double parking(int n)
+/* ms that parking n items, each due before the last, takes `reps` times over: into
+ * `parts` engines, n/parts each */
+static double parking(int n, int parts, int reps)
 {
-    gptps *e = open_manual();
-    double t0, t;
-    if (!e) { ++fails; return 0.0; }
-    t0 = now_ms();
-    if (!park(e, n, -1)) ++fails;
-    t = now_ms() - t0;
-    gptps_shutdown(e);
+    gptps *e[PARTS];
+    double t = 0.0, t0;
+    int p, r;
+    for (r = 0; r < reps && !fails; ++r) {
+        for (p = 0; p < parts; ++p)
+            if (!(e[p] = open_manual())) { ++fails; parts = p; break; }
+        if (!fails) {
+            t0 = now_ms();
+            if (!park(e, parts, n, -1)) ++fails;
+            t += now_ms() - t0;
+        }
+        for (p = 0; p < parts; ++p) gptps_shutdown(e[p]);
+    }
     return t;
 }
 
 int main(void)
 {
-    int d = 1000, steps = 2000, n = 2000, i;
+    int d = 1000, steps = 2000, n = 1000 * PARTS, reps = 1, i;
     double a, b, ratio;
 
     /* shape 1: enough steps that the small backlog's run takes 50ms */
@@ -159,30 +181,32 @@ int main(void)
     if (ratio >= MAX_PASS_RATIO)
         printf("       a pass looks linear in the parked backlog - see \"the delayed queue\" in src/engine.c\n");
 
-    /* shape 2: grow n until the smaller run takes 50ms, capped as cancel_perf caps it */
+    /* shape 2: grow n until the split run takes 50ms - past 128,000 items (some 58 MB),
+     * repeat instead - then time the one queue. a is the split run, b the one queue. */
     for (;;) {
-        a = parking(n);
+        a = parking(n, PARTS, reps);
         if (fails) { printf("test_delayed_perf: FAILED (engine error)\n"); return 1; }
-        if (a >= 50.0 || n >= 64000) break;
-        n *= 2;
+        if (a >= 50.0 || reps >= 16) break;
+        if (n < 128000) n *= 2; else reps *= 2;
     }
-    b = parking(2 * n);
+    b = parking(n, 1, reps);
     for (i = 0; i < 2 && !fails; ++i) {
-        double a2 = parking(n), b2 = fails ? 0.0 : parking(2 * n);
+        double a2 = parking(n, PARTS, reps), b2 = fails ? 0.0 : parking(n, 1, reps);
         if (a2 < a) a = a2;
         if (!fails && b2 < b) b = b2;
     }
     ratio = (a > 0.0) ? b / a : 0.0;
-    for (i = 0; i < 6 && ratio >= MAX_PARK_RATIO && !fails; ++i) {
-        double a2 = parking(n), b2 = fails ? 0.0 : parking(2 * n);
+    /* (not past twice the bar: that is no stall) */
+    for (i = 0; i < 6 && ratio >= MAX_PARK_RATIO && ratio < 2.0 * MAX_PARK_RATIO && !fails; ++i) {
+        double a2 = parking(n, PARTS, reps), b2 = fails ? 0.0 : parking(n, 1, reps);
         printf("  over the bar (%.2f): measuring again - %.0fms / %.0fms\n", ratio, a2, b2);
         if (a2 < a) a = a2;
         if (!fails && b2 < b) b = b2;
         ratio = (a > 0.0) ? b / a : 0.0;
     }
     if (fails) { printf("test_delayed_perf: FAILED (engine error)\n"); return 1; }
-    printf("park %d: %.0fms | park %d: %.0fms | ratio %.2f (n log n ~2.1, a walk ~4.0)\n",
-           n, a, 2 * n, b, ratio);
+    printf("park %d x%d in %d queues: %.0fms | in one: %.0fms | ratio %.2f (log d ~1.0, a walk ~%d)\n",
+           n, reps, PARTS, a, b, ratio, PARTS);
     CHECK(ratio < MAX_PARK_RATIO);
     if (ratio >= MAX_PARK_RATIO)
         printf("       parking looks super-linear - see \"the delayed queue\" in src/engine.c\n");

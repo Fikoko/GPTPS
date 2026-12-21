@@ -124,7 +124,12 @@ Two kinds of test are especially welcome, because they catch what unit tests do 
   order, so a change to the queue representation cannot silently reorder work.
 - **Complexity gates** — e.g. `tests/test_admission_perf.c` asserts on the *shape* of a
   curve (does doubling `n` double the time?) rather than an absolute rate, so it means
-  the same thing on a laptop and a loaded runner.
+  the same thing on a laptop and a loaded runner. Mind what doubling `n` also doubles: the
+  memory a run reaches. Once that passes a cache (a CI runner's last level is often
+  32 MB), linear code reads 3 or more. For a gate over large structures, compare the
+  same `n` in one structure and dealt over several instead (`tests/test_orch_perf.c`):
+  the memory is the same, and only the size of the structure each operation meets
+  differs.
 
 **Does the test notice when the code is wrong?** A test that passes against a broken
 build checks nothing. `tools/mutate.py` finds out: it breaks the code you changed, one

@@ -665,6 +665,20 @@ the release version and is documented in `include/gptps.h`.
   is now always charged, and the table takes items up to three quarters full before it
   stops remembering them (which only lets virtual time lag).
   `tests/test_sched_fair_unit.c` injects the allocation failure.
+- **Three complexity gates no longer measure the CI runner's cache.**
+  `tests/test_delayed_perf.c` (parking), `tests/test_orch_perf.c` and
+  `tests/test_settings_perf.c` compared a run at n with one at 2n, and on CI read 3.1-3.5
+  where the bar was 3.0, every time, while the code under them does exactly linear work
+  (callgrind: the instructions run at 2n are 2.00x those at n, in every phase). Doubling
+  n doubled the memory each run reaches as well: 64,000 parked items are some 29 MB and
+  fit a runner's 32 MB last-level cache, 128,000 do not, and the same held for 256,000
+  gates and for the settings index on Windows - so a doubling paid for main memory where
+  the smaller run had not, a constant factor that read like a worse curve (simulated
+  cache misses grew 2.3-4x a doubling). Each gate now runs the same n twice: in one
+  queue, orchestrator or registry, and dealt round-robin over 16 of them. Both runs hold
+  the same items in the same memory, so a cache costs them alike; linear code reads
+  ~1.0, the walks each gate exists for read 7-16, and the bar stays at 3.0. The engine
+  and add-ons are unchanged.
 
 ## [1.15.1] - 2026-12-03
 
