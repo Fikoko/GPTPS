@@ -233,7 +233,12 @@ static void test_limit_manual(void)
     CHECK(pending_count(a, 6) == 2);
     complete(e, a[0], GPTPS_OK);
     STEP_UNTIL(e, pending_count(a, 6) == 2 && LD(g_term[a[0]]) == 1);
-    CHECK(LD(g_pend[a[2]]) == 1);                  /* the next in line */
+    /* One waiting A item took the freed count, and a[1] kept its own. Which one is not
+     * promised: LIMIT re-asks every waiting item each recheck_ms, and the first asked
+     * after the count frees up gets it (macOS asked a[3] first once). Submission order
+     * is a STRAND promise - test_strand_manual holds it. */
+    CHECK(LD(g_pend[a[1]]) == 1);
+    CHECK(pending_count(a + 2, 4) == 1);
     CHECK(gptps_keyed_running(k, 0xA) == 2);
     /* drain everything */
     for (;;) {
