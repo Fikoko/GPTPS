@@ -27,7 +27,9 @@
  *  - listing every setting by index (gptps_settings_get_info walked to the index);
  *  - unregistering every type, one by one (each walked all s settings);
  *  - saving to a new file, where every changed setting is an addition placed by
- *    scanning the others and grouped into its table by scanning them again;
+ *    scanning the others and grouped into its table by scanning them again (timed
+ *    in thread CPU time where the HAL has it: the disk sync a save waits for is the
+ *    runner's storage, not the code - see save_clock_ms);
  *  - parsing a config file of E keys (each key was checked against all before it).
  * MANUAL mode: no threads, so nothing but the work measured runs.
  */
@@ -46,6 +48,8 @@ static int fails = 0;
 #define PARTS 16
 #define MAX_RATIO 3.0
 #define PHASES 6
+
+static double save_clock_ms(int *cpu);
 
 static const char *const PHASE[PHASES] = { "register", "lookup", "list", "save", "unregister", "parse" };
 
@@ -70,7 +74,8 @@ static void run(int t, int parts, double *ms)
     char key[64], buf[64], prefix[32], path[600], *text[PARTS];
     size_t i, n, total, len[PARTS], cap;
     uint64_t t0;
-    int k, j, p;
+    double s0;
+    int k, j, p, cpu = -1;
     gptps_toml *toml[PARTS];
 
     for (p = 0; p < PHASES; ++p) ms[p] = 0.0;
@@ -121,12 +126,12 @@ static void run(int t, int parts, double *ms)
 
     /* a new file a registry: its tables, each an addition the file does not have */
     for (p = 0; p < PARTS; ++p) { snprintf(path, sizeof path, "%s.%d", g_path, p); remove(path); }
-    t0 = gptps_hal_monotonic_ms();
+    s0 = save_clock_ms(&cpu);
     for (p = 0; p < PARTS; ++p) {
         snprintf(path, sizeof path, "%s.%d", g_path, p);
         CHECK(gptps_settings_save_to(r[p], path, NULL, NULL, NULL, NULL) == GPTPS_OK);
     }
-    ms[3] = (double)(gptps_hal_monotonic_ms() - t0);
+    ms[3] = save_clock_ms(&cpu) - s0;
     for (p = 0; p < PARTS; ++p) { snprintf(path, sizeof path, "%s.%d", g_path, p); remove(path); }
 
     /* each type unregistered in turn: its own K settings go */
@@ -166,6 +171,21 @@ static void run(int t, int parts, double *ms)
         }
     }
     for (p = 0; p < PARTS; ++p) { gptps_toml_free(toml[p]); free(text[p]); }
+}
+
+/* What save costs, in this thread's CPU time where the HAL can tell. A save syncs the
+ * new file and its directory to disk (gptps_hal_atomic_replace), and how long a disk
+ * takes to say "done" is the runner's storage, not the code: on CI runners the one
+ * big file's sync waited ten times as long as the sixteen small ones' (1991 against
+ * 194 ms), with the CPU work equal. CPU time counts every byte formatted and written,
+ * and leaves the wait out. *cpu: -1 unknown yet, then 1 or 0 for the run - both reads
+ * of a phase on the same clock. */
+static double save_clock_ms(int *cpu)
+{
+    uint64_t u = 0, sy = 0;
+    if (*cpu != 0 && gptps_hal_thread_cpu(&u, &sy)) { *cpu = 1; return (double)(u + sy) / 1000.0; }
+    *cpu = 0;
+    return (double)gptps_hal_monotonic_ms();
 }
 
 /* run() `reps` times, each phase's milliseconds summed */
