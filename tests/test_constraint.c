@@ -58,6 +58,39 @@ static gptps_admit_decision dedup_gate(const gptps_constraint_input *in, uint32_
     return GPTPS_ADMIT;
 }
 
+/* A hook that names the exact time its answer changes, as a rate limiter's booked
+ * token does: each item's first ask is DEFERred for SLOW_RETRY ms counted from
+ * that ask's now_ms, and it is admitted when asked at or after that - so an ask
+ * before it is the engine bringing the item back early. Each first ask also holds
+ * the dispatcher until the clock has moved SLOW_HOLD ms on, standing in for a pass
+ * that is slow (a sanitizer, a loaded host, many items deferred in one pass): the
+ * next item's hook is asked later than the pass began. */
+#define SLOW_N     4
+#define SLOW_RETRY 10u
+#define SLOW_HOLD  3u
+static gptps_handle g_slow_h[SLOW_N];
+static uint64_t     g_slow_due[SLOW_N];
+static int          g_slow_n, g_slow_early;
+static gptps_admit_decision slow_booker(const gptps_constraint_input *in, uint32_t *ra, void *ud)
+{
+    int i;
+    (void)ud;
+    for (i = 0; i < g_slow_n; ++i) {
+        if (g_slow_h[i] != in->handle) continue;
+        if (in->now_ms >= g_slow_due[i]) return GPTPS_ADMIT;
+        g_slow_early += 1;                              /* asked back before its time */
+        *ra = (uint32_t)(g_slow_due[i] - in->now_ms);
+        return GPTPS_DEFER;
+    }
+    if (g_slow_n >= SLOW_N) return GPTPS_DENY;
+    g_slow_h[g_slow_n] = in->handle;
+    g_slow_due[g_slow_n] = in->now_ms + SLOW_RETRY;
+    g_slow_n += 1;
+    while (gptps_now_ms(NULL) < in->now_ms + SLOW_HOLD) { }
+    *ra = SLOW_RETRY;
+    return GPTPS_DEFER;
+}
+
 static void reg_noop(gptps *e)
 {
     gptps_task_def d;
@@ -140,6 +173,33 @@ int main(void)
     CHECK(get(&g_finished) == 1);   /* ran: the deny-constraint was removed */
     CHECK(get(&g_dead) == 0);       /* not denied */
     CHECK(get(&g_obs) == 0);        /* the removed observer never fired */
+
+    /* 6) retry_after_ms counts from the ask's now_ms, not from when the pass began:
+     *    SLOW_N items deferred in one slow pass each come back at their own time,
+     *    none early (counted from the pass's start, the later ones came back up to
+     *    (SLOW_N-1)*SLOW_HOLD ms early and were deferred again). MANUAL, so the one
+     *    pass that defers them all is this thread's gptps_step. */
+    reset(); g_slow_n = 0; g_slow_early = 0;
+    {
+        gptps_config cfg;
+        uint64_t until;
+        memset(&cfg, 0, sizeof cfg); cfg.struct_size = sizeof cfg;
+        cfg.mode = GPTPS_RUN_MANUAL;
+        e = NULL;
+        CHECK(gptps_open_ex(&cfg, &e) == GPTPS_OK && e);
+        if (e) {
+            gptps_set_event_cb(e, cb, NULL);
+            CHECK(gptps_register_constraint(e, slow_booker, NULL) == GPTPS_OK);
+            reg_noop(e);
+            for (i = 0; i < SLOW_N; ++i) CHECK(gptps_submit(e, "noop", NULL, 0, &h) == GPTPS_OK);
+            until = gptps_now_ms(NULL) + 10000u;
+            while (get(&g_finished) < SLOW_N && gptps_now_ms(NULL) < until) gptps_step(e, NULL);
+            CHECK(get(&g_finished) == SLOW_N);
+            CHECK(g_slow_n == SLOW_N);
+            CHECK(g_slow_early == 0);
+            gptps_shutdown(e);
+        }
+    }
 
     if (fails) { printf("%d constraint check(s) FAILED\n", fails); return 1; }
     printf("all constraint/observer checks passed\n");

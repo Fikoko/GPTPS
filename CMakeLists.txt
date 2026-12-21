@@ -446,6 +446,36 @@ target_link_libraries(test_admission_perf PRIVATE gptps)
 add_test(NAME admission_perf COMMAND test_admission_perf)
 set_tests_properties(admission_perf PROPERTIES TIMEOUT 120)
 
+# Complexity gate, like admission_perf: registering, listing, saving and unregistering
+# task types' settings, and parsing a config file, stay LINEAR in their count. Each was
+# quadratic - 1,600 task types took 8 s to register.
+add_executable(test_settings_perf tests/test_settings_perf.c)
+target_include_directories(test_settings_perf
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_settings_perf PRIVATE gptps)
+add_test(NAME settings_perf COMMAND test_settings_perf)
+set_tests_properties(settings_perf PROPERTIES TIMEOUT 180)
+
+# Invariant oracle for the settings registry's indexes (by key, by owner, by
+# position): every answer equals the plain list's, also while index memory is refused.
+add_executable(test_settings_index tests/test_settings_index.c)
+target_include_directories(test_settings_index
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_settings_index PRIVATE gptps)
+add_test(NAME settings_index COMMAND test_settings_index)
+set_tests_properties(settings_index PROPERTIES TIMEOUT 60)
+
+# And where memory, not slots, binds: a queue saturated by memory, and a constraint
+# DEFERring a run of items behind ones that do not fit (the admission memo, and the
+# walk resuming where it stood).
+add_executable(test_saturation_perf tests/test_saturation_perf.c)
+target_include_directories(test_saturation_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_saturation_perf PRIVATE gptps)
+add_test(NAME saturation_perf COMMAND test_saturation_perf)
+set_tests_properties(saturation_perf PROPERTIES TIMEOUT 120)
+
 # Bounded mode (docs/BOUNDED.md): once the first submit has sealed the engine, the
 # work path neither allocates nor frees - a counting allocator holds it to that, in
 # MANUAL and THREADED mode.
@@ -485,6 +515,22 @@ add_test(NAME counts_seed2 COMMAND test_counts 2)
 add_test(NAME counts_seed3 COMMAND test_counts 3)
 set_tests_properties(counts counts_seed2 counts_seed3 PROPERTIES TIMEOUT 300)
 
+# White-box as well: the admission memo. Every change on its list, made to an engine
+# it declared blocked, must be acted on at the next step; nothing that fits may hide
+# behind it (re-proved by the walk after every step); and a saturated THREADED engine
+# is not woken once per submit, nor misses the wake that ends the saturation.
+add_executable(test_admission_memo tests/test_admission_memo.c ${_gptps_src_but_engine})
+target_include_directories(test_admission_memo
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_admission_memo PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+if(GPTPS_HAL_SOURCE MATCHES "hal_sim\\.c$")
+    target_compile_definitions(test_admission_memo PRIVATE GPTPS_TEST_HAL_SIM=1)
+endif()
+add_test(NAME admission_memo COMMAND test_admission_memo)
+add_test(NAME admission_memo_seed2 COMMAND test_admission_memo 2)
+set_tests_properties(admission_memo admission_memo_seed2 PROPERTIES TIMEOUT 120)
+
 # gptps_task_get_info and gptps_engine_counts stay O(1) in queue depth: 64 types and
 # 100k queued against one type and a short queue, as a ratio.
 add_executable(test_counts_perf tests/test_counts_perf.c)
@@ -504,6 +550,47 @@ target_include_directories(test_cancel_perf
 target_link_libraries(test_cancel_perf PRIVATE gptps)
 add_test(NAME cancel_perf COMMAND test_cancel_perf)
 set_tests_properties(cancel_perf PROPERTIES TIMEOUT 120)
+
+# And for `delayed`: a dispatcher pass costs nothing per parked item (retries in
+# backoff, DEFERs, NOT_BEFORE starts), and parking stays O(log d).
+add_executable(test_delayed_perf tests/test_delayed_perf.c)
+target_include_directories(test_delayed_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_delayed_perf PRIVATE gptps)
+add_test(NAME delayed_perf COMMAND test_delayed_perf)
+set_tests_properties(delayed_perf PROPERTIES TIMEOUT 120)
+
+# GPTPS_SUBMIT_NOT_BEFORE (ABI 2.12): a start time; due-order promotion, cancel,
+# shutdown hand-back, MANUAL and THREADED.
+add_executable(test_not_before tests/test_not_before.c)
+target_include_directories(test_not_before PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_not_before PRIVATE gptps)
+add_test(NAME not_before COMMAND test_not_before)
+set_tests_properties(not_before PROPERTIES TIMEOUT 60)
+
+# The per-item tag (ABI 2.12, GPTPS_SUBMIT_TAG): on every event, both seams, the dead
+# letter and the ctx, through retries, REQUEUE, re-drive, shutdown_ex and a service's
+# restarts; gptps_ctx_handle.
+add_executable(test_tag tests/test_tag.c)
+target_include_directories(test_tag PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_tag PRIVATE gptps)
+add_test(NAME tag COMMAND test_tag)
+set_tests_properties(tag PROPERTIES TIMEOUT 60)
+
+# The 2.12 control plane: a per-type dispatch pause, the per-type intake cap, cancelling
+# a type's items, and gptps_item_state's phase and wait reason; MANUAL and THREADED.
+add_executable(test_control_plane tests/test_control_plane.c)
+target_include_directories(test_control_plane PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_control_plane PRIVATE gptps)
+add_test(NAME control_plane COMMAND test_control_plane)
+set_tests_properties(control_plane PROPERTIES TIMEOUT 60)
+
+# A dispatch pause costs admission nothing per held item, and a resume is O(k log n):
+# a complexity gate on the shape of the curve, like delayed_perf.
+add_executable(test_pause_perf tests/test_pause_perf.c)
+target_include_directories(test_pause_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_pause_perf PRIVATE gptps)
+add_test(NAME pause_perf COMMAND test_pause_perf)
+set_tests_properties(pause_perf PROPERTIES TIMEOUT 120)
 
 add_executable(test_deadletter tests/test_deadletter.c) # dead-letter drain API
 target_include_directories(test_deadletter
@@ -752,6 +839,20 @@ if(UNIX)
     add_test(NAME fork COMMAND test_fork)
     set_tests_properties(fork PROPERTIES TIMEOUT 30)
 
+    # gptps_ctx_handle / gptps_ctx_tag in a forked OOP child and through the host table
+    add_library(addon_tag MODULE tests/addon_tag.c)
+    target_include_directories(addon_tag PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(addon_tag PROPERTIES PREFIX "")
+    add_executable(test_tag_proc tests/test_tag_proc.c)
+    target_include_directories(test_tag_proc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_tag_proc PRIVATE gptps)
+    target_compile_definitions(test_tag_proc PRIVATE ADDON_TAG_PATH="$<TARGET_FILE:addon_tag>")
+    add_dependencies(test_tag_proc addon_tag)
+    add_test(NAME tag_proc COMMAND test_tag_proc)
+    set_tests_properties(tag_proc PROPERTIES TIMEOUT 60)
+    add_test(NAME conformance_tag COMMAND gptps_conformance $<TARGET_FILE:addon_tag>)
+    set_tests_properties(conformance_tag PROPERTIES TIMEOUT 60)
+
     add_executable(test_oop tests/test_oop.c)
     target_include_directories(test_oop
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -790,6 +891,14 @@ if(UNIX)
     add_test(NAME program COMMAND test_program)
     set_tests_properties(program PROPERTIES TIMEOUT 30)
 
+    # ABI 2.12: preempting process jobs (GPTPS_CANCEL_REQUEUE), and snooze / external
+    # completion refused in an OOP child
+    add_executable(test_preempt_proc tests/test_preempt_proc.c)
+    target_include_directories(test_preempt_proc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_preempt_proc PRIVATE gptps)
+    add_test(NAME preempt_proc COMMAND test_preempt_proc)
+    set_tests_properties(preempt_proc PROPERTIES TIMEOUT 60)
+
     add_executable(test_cgroup tests/test_cgroup.c) # cgroup v2 memory enforcement (self-skips w/o delegation)
     target_include_directories(test_cgroup
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -814,6 +923,11 @@ if(UNIX)
     target_link_libraries(test_xport_opts PRIVATE gptps_xport)
     add_test(NAME xport_opts COMMAND test_xport_opts)
     set_tests_properties(xport_opts PROPERTIES TIMEOUT 30)
+    add_executable(test_xport_respawn tests/test_xport_respawn.c) # opt-in respawn of crashed workers
+    target_include_directories(test_xport_respawn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+    target_link_libraries(test_xport_respawn PRIVATE gptps_xport)
+    add_test(NAME xport_respawn COMMAND test_xport_respawn)
+    set_tests_properties(xport_respawn PROPERTIES TIMEOUT 60)
     if(TARGET gptps_stats)
     add_executable(test_xport_measure tests/test_xport_measure.c) # measurements carried back from worker processes
     target_include_directories(test_xport_measure PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
@@ -882,6 +996,14 @@ target_include_directories(test_durable_offset PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(test_durable_offset PRIVATE gptps)
 add_test(NAME durable_offset COMMAND test_durable_offset)
 set_tests_properties(durable_offset PROPERTIES TIMEOUT 30)
+# Closed records free their buffers and are squeezed out of memory; the observer's
+# markers allocate nothing; the tracked journal end matches the file (the add-on
+# compiled in, its allocator counted)
+add_executable(test_durable_mem tests/test_durable_mem.c)
+target_include_directories(test_durable_mem PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_durable_mem PRIVATE gptps)
+add_test(NAME durable_mem COMMAND test_durable_mem)
+set_tests_properties(durable_mem PROPERTIES TIMEOUT 30)
 # Crashed at every I/O call it makes, and recovered after each: compiles the add-on in
 # with its file calls wrapped (GNU ld's --wrap, so Linux only) and forks a child per run.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -916,6 +1038,18 @@ target_include_directories(test_orch_gc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(test_orch_gc PRIVATE gptps)
 add_test(NAME orch_gc COMMAND test_orch_gc)
 set_tests_properties(orch orch_gc PROPERTIES TIMEOUT 30)
+# graphs: gate ids as deps, trigger rules, data passing, propagation, cancel (MANUAL)
+add_executable(test_orch_dag tests/test_orch_dag.c)
+target_include_directories(test_orch_dag PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_orch_dag PRIVATE gptps_orch)
+add_test(NAME orch_dag COMMAND test_orch_dag)
+# complexity gate: a terminal event costs O(1 + gates it touches), not O(gates held)
+add_executable(test_orch_perf tests/test_orch_perf.c)
+target_include_directories(test_orch_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_orch_perf PRIVATE gptps)
+add_test(NAME orch_perf COMMAND test_orch_perf)
+set_tests_properties(orch_dag PROPERTIES TIMEOUT 30)
+set_tests_properties(orch_perf PROPERTIES TIMEOUT 120)
 endif()
 
 if(TARGET gptps_remote)
@@ -926,6 +1060,13 @@ add_test(NAME remote_codec COMMAND test_remote_codec)
 set_tests_properties(remote_codec PROPERTIES TIMEOUT 30)
 endif()
 
+if(TARGET gptps_keyed)
+add_executable(test_keyed tests/test_keyed.c)          # per-key limits and strands (MANUAL + THREADED)
+target_include_directories(test_keyed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_keyed PRIVATE gptps_keyed)
+add_test(NAME keyed COMMAND test_keyed)
+set_tests_properties(keyed PROPERTIES TIMEOUT 60)
+endif()
 if(TARGET gptps_retry)
 add_executable(test_retry_addon tests/test_retry_addon.c)   # retry rules by exit code (POSIX + Windows)
 target_include_directories(test_retry_addon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
@@ -939,6 +1080,29 @@ target_include_directories(test_retry_forget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(test_retry_forget PRIVATE gptps)
 add_test(NAME retry_forget COMMAND test_retry_forget)
 set_tests_properties(retry_forget PROPERTIES TIMEOUT 60)
+add_executable(test_retry_backoff tests/test_retry_backoff.c)   # status/attempt rules, backoff, jitter, hash (includes the source)
+target_include_directories(test_retry_backoff PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_retry_backoff PRIVATE gptps)
+add_test(NAME retry_backoff COMMAND test_retry_backoff)
+set_tests_properties(retry_backoff PROPERTIES TIMEOUT 60)
+add_executable(test_retry_perf tests/test_retry_perf.c)   # complexity gate: verdict lookup O(1) in pending verdicts
+target_include_directories(test_retry_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_retry_perf PRIVATE gptps)
+add_test(NAME retry_perf COMMAND test_retry_perf)
+set_tests_properties(retry_perf PROPERTIES TIMEOUT 120)
+endif()
+
+if(TARGET gptps_ratelimit)
+add_executable(test_ratelimit tests/test_ratelimit.c)   # token buckets in an engine: MANUAL, THREADED, settings
+target_include_directories(test_ratelimit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_ratelimit PRIVATE gptps_ratelimit)
+add_test(NAME ratelimit COMMAND test_ratelimit)
+set_tests_properties(ratelimit PROPERTIES TIMEOUT 60)
+add_executable(test_ratelimit_unit tests/test_ratelimit_unit.c)   # its arithmetic on a hand-set clock (includes the source)
+target_include_directories(test_ratelimit_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_ratelimit_unit PRIVATE gptps)
+add_test(NAME ratelimit_unit COMMAND test_ratelimit_unit)
+set_tests_properties(ratelimit_unit PROPERTIES TIMEOUT 60)
 endif()
 
 if(TARGET gptps_sched)
@@ -952,6 +1116,16 @@ target_include_directories(test_sched_addon PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(test_sched_addon PRIVATE gptps_sched)
 add_test(NAME sched_addon COMMAND test_sched_addon)
 set_tests_properties(sched_addon PROPERTIES TIMEOUT 30)
+add_executable(test_sched_fair_unit tests/test_sched_fair_unit.c)   # fair share out of memory / at max_tenants (includes the source)
+target_include_directories(test_sched_fair_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_sched_fair_unit PRIVATE gptps)
+add_test(NAME sched_fair_unit COMMAND test_sched_fair_unit)
+set_tests_properties(sched_fair_unit PROPERTIES TIMEOUT 30)
+add_executable(test_sched_tenant_perf tests/test_sched_tenant_perf.c)   # complexity gate: a full tenant table is O(1) per lookup
+target_include_directories(test_sched_tenant_perf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_sched_tenant_perf PRIVATE gptps)
+add_test(NAME sched_tenant_perf COMMAND test_sched_tenant_perf)
+set_tests_properties(sched_tenant_perf PROPERTIES TIMEOUT 120)
 endif()
 
 if(TARGET gptps_await)
@@ -960,6 +1134,57 @@ target_include_directories(test_await PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(test_await PRIVATE gptps_await)
 add_test(NAME await COMMAND test_await)
 set_tests_properties(await PROPERTIES TIMEOUT 30)
+if(UNIX)   # pthreads in the test itself
+add_executable(test_await_unit tests/test_await_unit.c)   # one wake-up per answer, not one per waiter (includes the source)
+target_include_directories(test_await_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_await_unit PRIVATE gptps Threads::Threads)
+add_test(NAME await_unit COMMAND test_await_unit)
+set_tests_properties(await_unit PROPERTIES TIMEOUT 60)
+endif()
+endif()
+if(TARGET gptps_ledger)
+add_executable(test_ledger tests/test_ledger.c)     # bounded handle -> state table on the observer seam
+target_include_directories(test_ledger PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_ledger PRIVATE gptps_ledger)
+add_test(NAME ledger COMMAND test_ledger)
+set_tests_properties(ledger PROPERTIES TIMEOUT 60)
+endif()
+if(TARGET gptps_watchdog)
+add_executable(test_watchdog tests/test_watchdog.c) # heartbeat watchdog: stale runs cancelled / requeued
+target_include_directories(test_watchdog PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_watchdog PRIVATE gptps_watchdog)
+add_test(NAME watchdog COMMAND test_watchdog)
+set_tests_properties(watchdog PROPERTIES TIMEOUT 60)
+endif()
+
+# gptps_timer: interval and cron schedules. timer is deterministic (MANUAL engine, the
+# timer's injectable clocks); timer_perf is its complexity gate (an idle tick is O(1)
+# in the number of schedules); timer_threaded drives it with its own thread on the
+# real clock.
+if(TARGET gptps_timer)
+add_executable(test_timer tests/test_timer.c)
+target_include_directories(test_timer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_timer PRIVATE gptps_timer)
+add_test(NAME timer COMMAND test_timer)
+add_test(NAME timer_perf COMMAND test_timer --perf)
+add_executable(test_timer_threaded tests/test_timer_threaded.c)
+target_include_directories(test_timer_threaded PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_timer_threaded PRIVATE gptps_timer)
+add_test(NAME timer_threaded COMMAND test_timer_threaded)
+set_tests_properties(timer timer_perf timer_threaded PROPERTIES TIMEOUT 60)
+add_executable(fuzz_replay_cron tests/fuzz/fuzz_cron.c tests/fuzz/replay.c)
+target_include_directories(fuzz_replay_cron PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(fuzz_replay_cron PRIVATE gptps_timer)
+add_test(NAME fuzz_corpus_cron COMMAND fuzz_replay_cron ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus/cron)
+set_tests_properties(fuzz_corpus_cron PROPERTIES TIMEOUT 120)
+endif()
+
+if(TARGET gptps_dedup)
+add_executable(test_dedup tests/test_dedup.c)       # coalescing submit by key; recent window
+target_include_directories(test_dedup PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_dedup PRIVATE gptps_dedup)
+add_test(NAME dedup COMMAND test_dedup)
+set_tests_properties(dedup PROPERTIES TIMEOUT 60)
 endif()
 
 if(TARGET gptps_wasm_exec)
@@ -998,6 +1223,16 @@ target_include_directories(test_stats_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(test_stats_unit PRIVATE gptps)
 add_test(NAME stats_unit COMMAND test_stats_unit)
 set_tests_properties(stats_unit PROPERTIES TIMEOUT 60)
+endif()
+
+# gptps_stats' latency histograms, percentiles and oldest wait (ABI 2.12): the add-on
+# compiled in, its clock set by hand, so every figure is deterministic. MANUAL engine only.
+if(TARGET gptps_stats)
+add_executable(test_stats_hist tests/test_stats_hist.c)
+target_include_directories(test_stats_hist PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_stats_hist PRIVATE gptps)
+add_test(NAME stats_hist COMMAND test_stats_hist)
+set_tests_properties(stats_hist PROPERTIES TIMEOUT 60)
 endif()
 
 # gptps_statslog (1.15): statistics history on disk - the add-on compiled in, with its
@@ -1043,6 +1278,11 @@ target_include_directories(test_balance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(test_balance PRIVATE gptps_balance gptps_stats)
 add_test(NAME balance COMMAND test_balance)
 set_tests_properties(balance PROPERTIES TIMEOUT 60)
+add_executable(test_balance_unit tests/test_balance_unit.c)   # the router heap: cancel removes, tables shrink (includes the source)
+target_include_directories(test_balance_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_balance_unit PRIVATE gptps_pool)
+add_test(NAME balance_unit COMMAND test_balance_unit)
+set_tests_properties(balance_unit PROPERTIES TIMEOUT 60)
 endif()
 
 if(TARGET gptps_durable_queue)
@@ -1313,6 +1553,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(UNIX)
+    # The core again, with a pass's event buffer cut to one entry (GPTPS_PENDING_CAP, the
+    # knob a small-stack port turns; docs/HAL.md, Porting): every pass that owes more
+    # than one event must stop and run again, and the terminal-event and per-handle
+    # order guarantees must hold all the same.
+    foreach(_cap1 reconcile step)
+        add_executable(test_${_cap1}_cap1 tests/test_${_cap1}.c ${GPTPS_SRC})
+        target_include_directories(test_${_cap1}_cap1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_definitions(test_${_cap1}_cap1 PRIVATE GPTPS_PENDING_CAP=1)
+        target_link_libraries(test_${_cap1}_cap1 PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+        add_test(NAME ${_cap1}_cap1 COMMAND test_${_cap1}_cap1)
+        set_tests_properties(${_cap1}_cap1 PROPERTIES TIMEOUT 120)
+    endforeach()
     # The core again, with the callback-record cap cut to 4 so a test can pass it.
     add_executable(test_cb_cap tests/test_cb_cap.c ${GPTPS_SRC})
     target_include_directories(test_cb_cap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1328,6 +1580,61 @@ target_include_directories(test_reconcile PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/in
 target_link_libraries(test_reconcile PRIVATE gptps)
 add_test(NAME reconcile COMMAND test_reconcile)
 set_tests_properties(reconcile PROPERTIES TIMEOUT 60)
+
+# --- ABI 2.12: gptps_next_wake_ms, the wake a tickless MANUAL host sleeps until -----
+add_executable(test_next_wake tests/test_next_wake.c)
+target_include_directories(test_next_wake PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_next_wake PRIVATE gptps)
+add_test(NAME next_wake COMMAND test_next_wake)
+set_tests_properties(next_wake PROPERTIES TIMEOUT 60)
+
+# --- ABI 2.12: gptps_config.worker_start / worker_stop on the engine's own threads ---
+add_executable(test_worker_hooks tests/test_worker_hooks.c)
+target_include_directories(test_worker_hooks PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_worker_hooks PRIVATE gptps)
+add_test(NAME worker_hooks COMMAND test_worker_hooks)
+set_tests_properties(worker_hooks PROPERTIES TIMEOUT 60)
+
+# --- ABI 2.12: gptps_progress, a body's rate-limited GPTPS_EV_PROGRESS ----------
+add_executable(test_progress tests/test_progress.c)
+target_include_directories(test_progress PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_progress PRIVATE gptps)
+add_test(NAME progress COMMAND test_progress)
+set_tests_properties(progress PROPERTIES TIMEOUT 60)
+
+# --- ABI 2.12: measure.inproc_cpu, an in-process body's thread CPU time ---------
+add_executable(test_inproc_cpu tests/test_inproc_cpu.c)
+target_include_directories(test_inproc_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_inproc_cpu PRIVATE gptps)
+add_test(NAME inproc_cpu COMMAND test_inproc_cpu)
+set_tests_properties(inproc_cpu PROPERTIES TIMEOUT 60)
+
+# --- ABI 2.12: snooze, external completion, preemption back to intake --------
+add_executable(test_snooze tests/test_snooze.c)
+target_include_directories(test_snooze PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_snooze PRIVATE gptps)
+add_test(NAME snooze COMMAND test_snooze)
+set_tests_properties(snooze PROPERTIES TIMEOUT 60)
+add_executable(test_complete tests/test_complete.c)
+target_include_directories(test_complete PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_complete PRIVATE gptps)
+add_test(NAME complete COMMAND test_complete)
+set_tests_properties(complete PROPERTIES TIMEOUT 90)
+add_executable(test_preempt tests/test_preempt.c)
+target_include_directories(test_preempt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(test_preempt PRIVATE gptps)
+add_test(NAME preempt COMMAND test_preempt)
+set_tests_properties(preempt PROPERTIES TIMEOUT 60)
+# White-box: a stop made in the window between a body's GPTPS_PENDING return and the
+# park in `pending`, made deterministic by a hook on the engine's lock (it includes
+# engine.c, as test_hidx does).
+add_executable(test_pend_stop tests/test_pend_stop.c ${_gptps_src_but_engine})
+target_include_directories(test_pend_stop
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_pend_stop PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME pend_stop COMMAND test_pend_stop)
+set_tests_properties(pend_stop PROPERTIES TIMEOUT 60)
 
 # --- the public API at random, from many threads, against its invariants ---
 # A logged seed drives every operation; the file says how to replay one. About 10 s
@@ -1442,21 +1749,40 @@ endif()
 # docs/CONFIG.md is generated from the settings registry (tools/gptps_config_reference.c);
 # this fails while the two disagree. It reads the shipped add-ons' keys too, so it
 # needs them built.
-if(TARGET gptps_tui AND TARGET gptps_gpu_quota AND TARGET gptps_statslog)
+if(TARGET gptps_tui AND TARGET gptps_gpu_quota AND TARGET gptps_statslog AND TARGET gptps_ratelimit AND TARGET gptps_keyed)
 add_executable(gptps_config_reference tools/gptps_config_reference.c)
 target_include_directories(gptps_config_reference
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
-target_link_libraries(gptps_config_reference PRIVATE gptps_tui gptps_gpu_quota gptps_statslog)
+target_link_libraries(gptps_config_reference PRIVATE gptps_tui gptps_gpu_quota gptps_statslog gptps_ratelimit gptps_keyed)
 add_test(NAME config_reference
          COMMAND gptps_config_reference --check ${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG.md)
 set_tests_properties(config_reference PROPERTIES TIMEOUT 30)
 endif()
 
+# wait-free intake (addons/gptps_ring): deterministic single-thread checks (the test
+# includes the source to reach the 32-bit wrap), and a producer/consumer stress run
+# with real threads, written for TSan (POSIX: pthreads).
+if(TARGET gptps_ring)
+add_executable(test_ring tests/test_ring.c)
+target_include_directories(test_ring PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_ring PRIVATE gptps)
+add_test(NAME ring COMMAND test_ring)
+set_tests_properties(ring PROPERTIES TIMEOUT 30)
+if(UNIX)
+add_executable(test_ring_stress tests/test_ring_stress.c)
+target_include_directories(test_ring_stress PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_ring_stress PRIVATE gptps_ring Threads::Threads)
+add_test(NAME ring_stress COMMAND test_ring_stress)
+set_tests_properties(ring_stress PROPERTIES TIMEOUT 120)
+endif()
+endif()
+
 endif() # GPTPS_BUILD_TESTS
 
 # --- fuzzing (tests/fuzz) ---------------------------------------------------
-# GPTPS_FUZZ=ON builds fuzz_toml, fuzz_config, fuzz_save and fuzz_journal: the
-# harnesses, over the core and the durable queue compiled again for them - traced
+# GPTPS_FUZZ=ON builds fuzz_toml, fuzz_config, fuzz_save, fuzz_journal and fuzz_cron:
+# the harnesses, over the core, the durable queue and the timer's cron parser
+# compiled again for them - traced
 # for coverage, under ASan and UBSan by default. The engine is tests/fuzz/driver.c,
 # which needs only -fsanitize-coverage=trace-pc,trace-cmp, so it works with GCC as
 # well as Clang; with Clang, GPTPS_FUZZ_ENGINE=libfuzzer builds the same harnesses
@@ -1497,7 +1823,7 @@ if(GPTPS_FUZZ)
         message(FATAL_ERROR "GPTPS_FUZZ_ENGINE is driver or libfuzzer, not '${GPTPS_FUZZ_ENGINE}'")
     endif()
     # The code under test, traced: a library of its own, since the default one is not.
-    add_library(gptps_fuzzcov STATIC ${GPTPS_SRC} addons/gptps_durable_queue.c)
+    add_library(gptps_fuzzcov STATIC ${GPTPS_SRC} addons/gptps_durable_queue.c addons/gptps_timer.c)
     target_include_directories(gptps_fuzzcov PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/addons)
     target_compile_options(gptps_fuzzcov PRIVATE ${_fz_cov} ${_fz_san} -g)
@@ -1507,7 +1833,7 @@ if(GPTPS_FUZZ)
         add_library(gptps_fuzz_driver OBJECT tests/fuzz/driver.c)
         target_compile_options(gptps_fuzz_driver PRIVATE ${_fz_san} -g)
     endif()
-    foreach(_fz toml config save journal)
+    foreach(_fz toml config save journal cron)
         if(GPTPS_FUZZ_ENGINE STREQUAL "driver")
             add_executable(fuzz_${_fz} tests/fuzz/fuzz_${_fz}.c $<TARGET_OBJECTS:gptps_fuzz_driver>)
         else()
@@ -1597,6 +1923,17 @@ add_test(NAME example_stats_log COMMAND example_stats_log ${CMAKE_CURRENT_BINARY
 set_tests_properties(example_stats_log PROPERTIES TIMEOUT 20)
 endif()
 
+# a gptps_stats snapshot as Prometheus text (ABI 2.12 histograms): host code, no sockets;
+# it prints one exposition and checks it.
+if(TARGET gptps_stats)
+add_executable(example_stats_prometheus examples/stats_prometheus.c)
+target_include_directories(example_stats_prometheus
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_stats_prometheus PRIVATE gptps_stats)
+add_test(NAME example_stats_prometheus COMMAND example_stats_prometheus)
+set_tests_properties(example_stats_prometheus PROPERTIES TIMEOUT 20)
+endif()
+
 if(UNIX)
     # external-program executor (forks + execs /bin/cat)
     add_executable(example_program examples/external_program.c)
@@ -1638,6 +1975,16 @@ if(UNIX)
                          -P ${CMAKE_CURRENT_SOURCE_DIR}/examples/edge_ai/smoke_test.cmake)
         set_tests_properties(example_edge_ai PROPERTIES TIMEOUT 30)
     endif()
+endif()
+
+# an interrupt handler feeding a MANUAL loop through addons/gptps_ring
+if(TARGET gptps_ring)
+add_executable(example_ring_isr examples/ring_isr.c)
+target_include_directories(example_ring_isr
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_ring_isr PRIVATE gptps_ring)
+add_test(NAME example_ring_isr COMMAND example_ring_isr)
+set_tests_properties(example_ring_isr PROPERTIES TIMEOUT 20)
 endif()
 
 endif() # GPTPS_BUILD_EXAMPLES

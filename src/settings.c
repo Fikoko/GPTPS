@@ -24,9 +24,9 @@
 #include <stdio.h>
 
 typedef struct gptps_setting_entry {
-    char                *key;       /* owned */
-    char                *desc;      /* owned */
-    char                *defval;    /* owned: value rendered at registration */
+    char                *key;       /* these three point into the entry's own block: */
+    char                *desc;      /* one allocation per setting (entry_make), freed */
+    char                *defval;    /* whole; defval is the value rendered at registration */
     gptps_setting_type   type;
     int                  hot, has_range;
     double               min, max;
@@ -39,7 +39,9 @@ typedef struct gptps_setting_entry {
     const void          *tag;       /* the add-on load that registered it, while one runs */
     int                  dirty;     /* last set live (gptps_settings_set), not by a file */
     int                  nosave;    /* a statistic, not configuration: save leaves it out */
-    struct gptps_setting_entry *next;
+    uint32_t             hash;      /* of key (gptps_hash_bytes), for the key index */
+    struct gptps_setting_entry *next, *prev;          /* registration order */
+    struct gptps_setting_entry *own_next, *own_prev;  /* its owner's chain (see `chained`) */
 } gptps_setting_entry;
 
 typedef struct gptps_setting_watcher {
@@ -52,14 +54,205 @@ typedef struct gptps_setting_watcher {
     struct gptps_setting_watcher *next;  /* set once, at creation: notifiers walk it unlocked */
 } gptps_setting_watcher;
 
+/* The list keeps registration order, which enumeration and save show. Three indexes
+ * sit beside it, because every walk of it was O(s) per call and registration made
+ * that quadratic: registering t tasks looked each of their k keys up among the k*t
+ * already there (1,600 tasks took 8 s, nearly all of it in the duplicate check).
+ *  - kidx: the entries by key, open addressing with linear probing at a load of at
+ *    most 1/2 and no tombstones (removal shifts back, as hidx_del does). Expected
+ *    O(L) per lookup.
+ *  - oidx: the head of each owner's chain (own_next), so a type's unregister visits
+ *    its own k entries, not all s. Unowned keys under "tasks." form one more chain
+ *    (owner NULL): an unregister also removes a host's keys under the type's prefix.
+ *  - vec: the entries by position, for gptps_settings_get_info(index). A removal only
+ *    marks it stale; the next read refills it in place - its room never shrinks below
+ *    n, so that read allocates nothing (settings reads are allocation-free in bounded
+ *    mode, docs/BOUNDED.md).
+ * They grow only where a setting is added, before any seal. When growing one fails,
+ * it is dropped and the old walk of the list takes its place until the next add
+ * manages to rebuild it: a setting is never refused, nor a batch of them made to fail
+ * part-way (publish_locked), because an index could not grow. Cost: 8 bytes a slot,
+ * some 32-48 bytes a setting in all. */
 struct gptps_settings {
     gptps_mutex           *m;
     gptps_setting_entry   *head, *tail;
     size_t                 n;
     gptps_setting_watcher *watchers;
+    gptps_setting_entry  **kidx;     /* NULL: walk the list */
+    size_t                 kcap;
+    gptps_setting_entry  **oidx;     /* NULL: walk the list */
+    size_t                 ocap, on; /* on: chains in it */
+    gptps_setting_entry  **vec;      /* NULL: walk the list; else vcap >= n */
+    size_t                 vcap;
+    int                    vstale;   /* a removal since vec was filled */
 };
 
-static char *dupz(const char *s) { size_t n = strlen(s) + 1; char *o = (char *)gptps_malloc(n); if (o) memcpy(o, s, n); return o; }
+#define SIDX_MIN 64     /* a fresh index's slots: no rebuild for the first 32 settings */
+
+/* Whether the entry is on an owner chain: every owned one, and the unowned ones a
+ * type's unregister may remove by prefix (gptps_settings_remove_task). */
+static int chained(const gptps_setting_entry *e)
+{
+    return e->owner != NULL || strncmp(e->key, "tasks.", 6) == 0;
+}
+
+static uint32_t owner_hash(const void *owner)
+{
+    return gptps_hash_bytes(GPTPS_HASH_SEED, (const char *)&owner, sizeof owner);
+}
+
+/* The slot an entry hashes to: by key in kidx, by owner in oidx. */
+static size_t sidx_home(const gptps_setting_entry *e, int by_owner, size_t cap)
+{
+    return (size_t)(by_owner ? owner_hash(e->owner) : e->hash) & (cap - 1);
+}
+
+static void sidx_put(gptps_setting_entry **t, size_t cap, gptps_setting_entry *e, int by_owner)
+{
+    size_t i = sidx_home(e, by_owner, cap);
+    while (t[i]) i = (i + 1) & (cap - 1);
+    t[i] = e;
+}
+
+/* Empty slot i, shifting back what probed past it (Knuth's Algorithm R): no
+ * tombstones, so a table that sees many removals never fills up with them. */
+static void sidx_del_at(gptps_setting_entry **t, size_t cap, size_t i, int by_owner)
+{
+    size_t j = i, k;
+    for (;;) {
+        j = (j + 1) & (cap - 1);
+        if (!t[j]) { t[i] = NULL; return; }
+        k = sidx_home(t[j], by_owner, cap);
+        /* t[j] stays when its home lies cyclically in (i, j]: moving it to i would put
+         * it before its home, where a probe never looks */
+        if (i <= j ? (i < k && k <= j) : (i < k || k <= j)) continue;
+        t[i] = t[j];
+        i = j;
+    }
+}
+
+static size_t sidx_cap_for(size_t n)
+{
+    size_t cap = SIDX_MIN;
+    while (cap < 2 * n + 2) cap *= 2;
+    return cap;
+}
+
+/* Fill the key and owner indexes afresh from the list, sized for n + 1 entries and
+ * chains: when one is missing (it failed to grow) or would pass half full. Out of
+ * memory drops it. Caller holds r->m. */
+static void sidx_reserve(gptps_settings *r)
+{
+    gptps_setting_entry *e;
+    if (!r->kidx || 2 * (r->n + 1) > r->kcap) {
+        size_t cap = sidx_cap_for(r->n + 1);
+        gptps_setting_entry **t = (gptps_setting_entry **)gptps_calloc(cap, sizeof *t);
+        gptps_free(r->kidx);
+        r->kidx = t; r->kcap = t ? cap : 0;
+        for (e = r->head; t && e; e = e->next) sidx_put(t, cap, e, 0);
+    }
+    if (!r->oidx || 2 * (r->on + 1) > r->ocap) {
+        size_t cap, chains = 0;
+        gptps_setting_entry **t;
+        for (e = r->head; e; e = e->next) if (chained(e) && !e->own_prev) ++chains;
+        cap = sidx_cap_for(chains + 1);
+        t = (gptps_setting_entry **)gptps_calloc(cap, sizeof *t);
+        gptps_free(r->oidx);
+        r->oidx = t; r->ocap = t ? cap : 0; r->on = t ? chains : 0;
+        for (e = r->head; t && e; e = e->next) if (chained(e) && !e->own_prev) sidx_put(t, cap, e, 1);
+    }
+    if (!r->vec || r->n + 1 > r->vcap) {
+        size_t cap = r->vcap ? r->vcap * 2 : SIDX_MIN;
+        gptps_setting_entry **v;
+        while (cap < r->n + 1) cap *= 2;
+        v = (gptps_setting_entry **)gptps_realloc(r->vec, cap * sizeof *v);
+        if (!v) { gptps_free(r->vec); r->vec = NULL; r->vcap = 0; }
+        else if (!r->vec) { r->vec = v; r->vcap = cap; r->vstale = 1; }   /* filled at the next read */
+        else { r->vec = v; r->vcap = cap; }
+    }
+}
+
+/* The slot in oidx holding `owner`'s chain, or (size_t)-1. */
+static size_t oidx_slot(const gptps_settings *r, const void *owner)
+{
+    size_t i;
+    if (!r->oidx) return (size_t)-1;
+    for (i = (size_t)owner_hash(owner) & (r->ocap - 1); r->oidx[i]; i = (i + 1) & (r->ocap - 1))
+        if (r->oidx[i]->owner == owner) return i;
+    return (size_t)-1;
+}
+
+/* Link a new entry in: the list's tail, the indexes, its owner's chain. Never
+ * fails (see struct gptps_settings). Caller holds r->m. */
+static void entry_link(gptps_settings *r, gptps_setting_entry *e)
+{
+    sidx_reserve(r);
+    e->next = NULL; e->prev = r->tail;
+    e->own_next = e->own_prev = NULL;
+    if (r->tail) r->tail->next = e; else r->head = e;
+    r->tail = e;
+    if (r->kidx) sidx_put(r->kidx, r->kcap, e, 0);
+    if (r->vec && !r->vstale) r->vec[r->n] = e;
+    r->n += 1;
+    if (chained(e)) {
+        size_t s = oidx_slot(r, e->owner);
+        gptps_setting_entry *h = NULL;
+        gptps_setting_entry *x;
+        if (s != (size_t)-1) h = r->oidx[s];
+        else if (!r->oidx)              /* no index: the chain's head is the one with no prev */
+            for (x = r->head; x && x != e; x = x->next)
+                if (chained(x) && x->owner == e->owner && !x->own_prev) { h = x; break; }
+        e->own_next = h;                /* the new entry heads its chain */
+        if (h) h->own_prev = e;
+        if (s != (size_t)-1) r->oidx[s] = e;
+        else if (r->oidx) { sidx_put(r->oidx, r->ocap, e, 1); r->on += 1; }
+    }
+}
+
+/* Unlink an entry and free it. Allocates nothing. Caller holds r->m. */
+static void entry_unlink(gptps_settings *r, gptps_setting_entry *e)
+{
+    size_t i;
+    if (e->prev) e->prev->next = e->next; else r->head = e->next;
+    if (e->next) e->next->prev = e->prev; else r->tail = e->prev;
+    if (r->kidx) {
+        for (i = (size_t)e->hash & (r->kcap - 1); r->kidx[i] != e; i = (i + 1) & (r->kcap - 1)) { }
+        sidx_del_at(r->kidx, r->kcap, i, 0);
+    }
+    if (chained(e)) {
+        if (e->own_next) e->own_next->own_prev = e->own_prev;
+        if (e->own_prev) e->own_prev->own_next = e->own_next;
+        else if ((i = oidx_slot(r, e->owner)) != (size_t)-1) {    /* it headed the chain */
+            if (e->own_next) r->oidx[i] = e->own_next;
+            else { sidx_del_at(r->oidx, r->ocap, i, 1); r->on -= 1; }
+        }
+    }
+    r->vstale = 1;
+    r->n -= 1;
+    gptps_free(e);
+}
+
+/* One block for the entry and its three strings, the default at its own length:
+ * most defaults are "0" or "false", and a fixed 256-byte buffer each, with the key
+ * and the description apart, was four allocations and some 450 bytes a setting. */
+static gptps_setting_entry *entry_make(const gptps_setting_def *def, const void *owner, const char *defval)
+{
+    size_t kn = strlen(def->key) + 1, dn = strlen(def->desc ? def->desc : "") + 1, vn = strlen(defval) + 1;
+    gptps_setting_entry *e = (gptps_setting_entry *)gptps_calloc(1, sizeof *e + kn + dn + vn);
+    if (!e) return NULL;
+    e->key = (char *)(e + 1);
+    e->desc = e->key + kn;
+    e->defval = e->desc + dn;
+    memcpy(e->key, def->key, kn);
+    memcpy(e->desc, def->desc ? def->desc : "", dn);
+    memcpy(e->defval, defval, vn);
+    e->hash = gptps_hash_bytes(GPTPS_HASH_SEED, def->key, kn - 1);
+    e->type = def->type; e->hot = def->hot; e->has_range = def->has_range;
+    e->min = def->min; e->max = def->max; e->choices = def->choices;
+    e->target = def->target; e->read = def->read; e->write = def->write;
+    e->owner = owner;
+    return e;
+}
 
 gptps_settings *gptps_settings_create(void)
 {
@@ -75,8 +268,9 @@ void gptps_settings_destroy(gptps_settings *r)
     gptps_setting_entry *e;
     if (!r) return;
     e = r->head;
-    while (e) { gptps_setting_entry *n = e->next; gptps_free(e->key); gptps_free(e->desc); gptps_free(e->defval); gptps_free(e); e = n; }
+    while (e) { gptps_setting_entry *n = e->next; gptps_free(e); e = n; }
     { gptps_setting_watcher *w = r->watchers; while (w) { gptps_setting_watcher *n = w->next; gptps_free(w); w = n; } }
+    gptps_free(r->kidx); gptps_free(r->oidx); gptps_free(r->vec);
     gptps_mutex_destroy(r->m);
     gptps_free(r);
 }
@@ -103,7 +297,7 @@ gptps_status gptps_settings_watch_add(gptps_settings *r, gptps_settings_cb cb, v
 void gptps_settings_forget_tag(gptps_settings *r, const void *tag)
 {
     gptps_setting_watcher *w;
-    gptps_setting_entry *e, *prev = NULL;
+    gptps_setting_entry *e;
     if (!r || !tag) return;
     gptps_mutex_lock(r->m);
     for (w = r->watchers; w; w = w->next)
@@ -111,14 +305,7 @@ void gptps_settings_forget_tag(gptps_settings *r, const void *tag)
     e = r->head;
     while (e) {
         gptps_setting_entry *next = e->next;
-        if (e->tag == tag) {
-            if (prev) prev->next = next; else r->head = next;
-            if (r->tail == e) r->tail = prev;
-            gptps_free(e->key); gptps_free(e->desc); gptps_free(e->defval); gptps_free(e);
-            r->n -= 1;
-        } else {
-            prev = e;
-        }
+        if (e->tag == tag) entry_unlink(r, e);
         e = next;
     }
     gptps_mutex_unlock(r->m);
@@ -139,6 +326,13 @@ void gptps_settings_set_tag(gptps_settings *r, const char *key, const void *tag)
 static gptps_setting_entry *setting_find(gptps_settings *r, const char *key)
 {
     gptps_setting_entry *e;
+    if (r->kidx) {
+        uint32_t h = gptps_hash_bytes(GPTPS_HASH_SEED, key, strlen(key));
+        size_t i;
+        for (i = (size_t)h & (r->kcap - 1); (e = r->kidx[i]) != NULL; i = (i + 1) & (r->kcap - 1))
+            if (e->hash == h && strcmp(e->key, key) == 0) return e;
+        return NULL;
+    }
     for (e = r->head; e; e = e->next) if (strcmp(e->key, key) == 0) return e;
     return NULL;
 }
@@ -153,24 +347,15 @@ gptps_status gptps_settings_add_owned(gptps_settings *r, const gptps_setting_def
                                       const void *owner)
 {
     gptps_setting_entry *e;
+    char dv[GPTPS_SETTINGS_VALUE_MAX];
     if (!r || !def || !def->key || !def->read || !def->write) return GPTPS_E_INVAL;
     gptps_mutex_lock(r->m);
     if (setting_find(r, def->key)) { gptps_mutex_unlock(r->m); return GPTPS_E_DUP; }
-    e = (gptps_setting_entry *)gptps_calloc(1, sizeof *e);
-    if (e) { e->key = dupz(def->key); e->desc = dupz(def->desc ? def->desc : ""); e->defval = (char *)gptps_malloc(GPTPS_SETTINGS_VALUE_MAX); }
-    if (!e || !e->key || !e->desc || !e->defval) {
-        if (e) { gptps_free(e->key); gptps_free(e->desc); gptps_free(e->defval); gptps_free(e); }
-        gptps_mutex_unlock(r->m);
-        return GPTPS_E_NOMEM;
-    }
-    e->type = def->type; e->hot = def->hot; e->has_range = def->has_range;
-    e->min = def->min; e->max = def->max; e->choices = def->choices;
-    e->target = def->target; e->read = def->read; e->write = def->write;
-    e->owner = owner;
-    e->defval[0] = 0;
-    e->read(e->target, e->defval, GPTPS_SETTINGS_VALUE_MAX);   /* snapshot the default */
-    if (r->tail) r->tail->next = e; else r->head = e;
-    r->tail = e; r->n += 1;
+    dv[0] = 0;
+    def->read(def->target, dv, sizeof dv);    /* snapshot the default */
+    dv[sizeof dv - 1] = 0;
+    if (!(e = entry_make(def, owner, dv))) { gptps_mutex_unlock(r->m); return GPTPS_E_NOMEM; }
+    entry_link(r, e);
     gptps_mutex_unlock(r->m);
     return GPTPS_OK;
 }
@@ -179,31 +364,21 @@ gptps_status gptps_settings_add_owned(gptps_settings *r, const gptps_setting_def
 gptps_status gptps_settings_prepare(const gptps_setting_def *def, const void *owner,
                                     const char *defval, gptps_setting_prep **out)
 {
-    gptps_setting_entry *e;
+    char dv[GPTPS_SETTINGS_VALUE_MAX];
     if (!out) return GPTPS_E_INVAL;
     *out = NULL;
     if (!def || !def->key || !def->read || !def->write) return GPTPS_E_INVAL;
-    e = (gptps_setting_entry *)gptps_calloc(1, sizeof *e);
-    if (e) { e->key = dupz(def->key); e->desc = dupz(def->desc ? def->desc : ""); e->defval = (char *)gptps_malloc(GPTPS_SETTINGS_VALUE_MAX); }
-    if (!e || !e->key || !e->desc || !e->defval) {
-        gptps_settings_prep_free(e);
-        return GPTPS_E_NOMEM;
-    }
-    e->type = def->type; e->hot = def->hot; e->has_range = def->has_range;
-    e->min = def->min; e->max = def->max; e->choices = def->choices;
-    e->target = def->target; e->read = def->read; e->write = def->write;
-    e->owner = owner;
-    e->defval[0] = 0;
-    if (defval) snprintf(e->defval, GPTPS_SETTINGS_VALUE_MAX, "%s", defval);
-    else        e->read(e->target, e->defval, GPTPS_SETTINGS_VALUE_MAX);   /* no lock held */
-    *out = e;
+    dv[0] = 0;
+    if (defval) snprintf(dv, sizeof dv, "%s", defval);
+    else        def->read(def->target, dv, sizeof dv);   /* no lock held */
+    dv[sizeof dv - 1] = 0;
+    if (!(*out = entry_make(def, owner, dv))) return GPTPS_E_NOMEM;
     return GPTPS_OK;
 }
 
 void gptps_settings_prep_free(gptps_setting_prep *p)
 {
-    if (!p) return;
-    gptps_free(p->key); gptps_free(p->desc); gptps_free(p->defval); gptps_free(p);
+    gptps_free(p);
 }
 
 void gptps_settings_lock(gptps_settings *r)   { gptps_mutex_lock(r->m); }
@@ -212,9 +387,7 @@ void gptps_settings_unlock(gptps_settings *r) { gptps_mutex_unlock(r->m); }
 int gptps_settings_publish_locked(gptps_settings *r, gptps_setting_prep *p)
 {
     if (setting_find(r, p->key)) return 0;      /* someone else's: it stays theirs */
-    p->next = NULL;
-    if (r->tail) r->tail->next = p; else r->head = p;
-    r->tail = p; r->n += 1;
+    entry_link(r, p);
     return 1;
 }
 
@@ -228,30 +401,40 @@ size_t gptps_settings_size(gptps_settings *r)
 
 static int has_prefix(const char *s, const char *p) { return strncmp(s, p, strlen(p)) == 0; }
 
+/* Whether an unowned key under `prefix` goes with the type: not when it lies under a
+ * live sibling's own prefix as well. */
+static int host_key_goes(const gptps_setting_entry *e, const char *prefix, const char *const *keep, size_t nkeep)
+{
+    size_t k;
+    if (e->owner || !prefix || !has_prefix(e->key, prefix)) return 0;   /* a host's key under this type's prefix */
+    for (k = 0; k < nkeep; ++k)
+        if (has_prefix(e->key, keep[k])) return 0;                      /* ...or a live sibling's */
+    return 1;
+}
+
 size_t gptps_settings_remove_task(gptps_settings *r, const void *owner, const char *prefix,
                                   const char *const *keep, size_t nkeep)
 {
-    gptps_setting_entry *e, *prev = NULL;
-    size_t removed = 0, k;
+    gptps_setting_entry *e, *next;
+    size_t removed = 0, s;
     if (!r || !owner) return 0;
     gptps_mutex_lock(r->m);
-    e = r->head;
-    while (e) {
-        gptps_setting_entry *next = e->next;
-        int drop = (e->owner == owner);
-        if (!drop && !e->owner && prefix && has_prefix(e->key, prefix)) {
-            drop = 1;                       /* a host's key under this type's prefix */
-            for (k = 0; k < nkeep && drop; ++k)
-                if (has_prefix(e->key, keep[k])) drop = 0;   /* ...or a live sibling's */
-        }
-        if (drop) {
-            if (prev) prev->next = next; else r->head = next;
-            if (r->tail == e) r->tail = prev;
-            gptps_free(e->key); gptps_free(e->desc); gptps_free(e->defval); gptps_free(e);
-            r->n -= 1; ++removed;
-            e = next;        /* prev unchanged */
-        } else {
-            prev = e; e = next;
+    if (r->oidx && (!prefix || has_prefix(prefix, "tasks."))) {
+        /* The type's own chain, then the chain of unowned "tasks." keys: O(k + u) for
+         * its k settings and the host's u keys under "tasks.", where walking the list
+         * made unregistering t types one by one O(t * s). A prefix outside "tasks."
+         * could name keys off that chain, so it takes the walk below. */
+        if ((s = oidx_slot(r, owner)) != (size_t)-1)
+            for (e = r->oidx[s]; e; e = next) { next = e->own_next; entry_unlink(r, e); ++removed; }
+        if (prefix && (s = oidx_slot(r, NULL)) != (size_t)-1)
+            for (e = r->oidx[s]; e; e = next) {
+                next = e->own_next;
+                if (host_key_goes(e, prefix, keep, nkeep)) { entry_unlink(r, e); ++removed; }
+            }
+    } else {
+        for (e = r->head; e; e = next) {
+            next = e->next;
+            if (e->owner == owner || host_key_goes(e, prefix, keep, nkeep)) { entry_unlink(r, e); ++removed; }
         }
     }
     gptps_mutex_unlock(r->m);
@@ -531,7 +714,8 @@ static gptps_status apply_entry(gptps_setting_entry *e, const char *value, char 
  * which, for save: a value set live is the operator's change, one a file set is
  * already in a file. */
 static gptps_status set_value(gptps_settings *r, const char *key, const char *value,
-                              char *why, size_t whylen, int live, int *by_write, int *writing)
+                              char *why, size_t whylen, int live, int *by_write, int *writing,
+                              gptps_settings_check_fn check, void *check_ud)
 {
     gptps_setting_entry *e;
     gptps_setting_watcher *head = NULL;
@@ -544,6 +728,7 @@ static gptps_status set_value(gptps_settings *r, const char *key, const char *va
     gptps_mutex_lock(r->m);
     e = setting_find(r, key);
     if (!e) { gptps_mutex_unlock(r->m); return GPTPS_E_NOTFOUND; }
+    if (check && !check(e->type, check_ud, why, whylen)) { gptps_mutex_unlock(r->m); return GPTPS_E_CONFIG; }
     if (live && e->type != GPTPS_SETTING_STRING && strlen(value) < sizeof typed) {
         /* What a person types into a dashboard, or a form posts, may carry white
          * space at either end; for anything but a string it is not part of the
@@ -574,25 +759,26 @@ static gptps_status set_value(gptps_settings *r, const char *key, const char *va
 
 gptps_status gptps_settings_set_by(gptps_settings *r, const char *key, const char *value)
 {
-    return set_value(r, key, value, NULL, 0, 1, NULL, NULL);
+    return set_value(r, key, value, NULL, 0, 1, NULL, NULL, NULL, NULL);
 }
 
 gptps_status gptps_settings_set_live(gptps_settings *r, const char *key, const char *value,
                                      char *why, size_t whylen)
 {
-    return set_value(r, key, value, why, whylen, 1, NULL, NULL);
+    return set_value(r, key, value, why, whylen, 1, NULL, NULL, NULL, NULL);
 }
 
 gptps_status gptps_settings_set_text(gptps_settings *r, const char *key, const char *value,
                                      char *why, size_t whylen)
 {
-    return set_value(r, key, value, why, whylen, 0, NULL, NULL);
+    return set_value(r, key, value, why, whylen, 0, NULL, NULL, NULL, NULL);
 }
 
 gptps_status gptps_settings_set_file(gptps_settings *r, const char *key, const char *value,
-                                     char *why, size_t whylen, int *by_write, int *writing)
+                                     char *why, size_t whylen, int *by_write, int *writing,
+                                     gptps_settings_check_fn check, void *check_ud)
 {
-    return set_value(r, key, value, why, whylen, 0, by_write, writing);
+    return set_value(r, key, value, why, whylen, 0, by_write, writing, check, check_ud);
 }
 
 void gptps_settings_nosave(gptps_settings *r, const char *key)
@@ -611,7 +797,18 @@ gptps_status gptps_settings_info_at(gptps_settings *r, size_t index, gptps_setti
     if (!r || !out) return GPTPS_E_INVAL;
     if (out->struct_size < GPTPS_SETTING_INFO_MIN_SIZE) return GPTPS_E_INVAL;
     gptps_mutex_lock(r->m);
-    for (e = r->head; e && i < index; e = e->next) ++i;
+    if (r->vec) {
+        /* O(1): listing every setting by index was O(s) a call, O(s^2) a listing - a
+         * dashboard that refreshes the list paid that on every refresh. Refilled in
+         * place after a removal: vcap >= n, so nothing is allocated here. */
+        if (r->vstale) {
+            for (e = r->head; e; e = e->next) r->vec[i++] = e;
+            r->vstale = 0;
+        }
+        e = index < r->n ? r->vec[index] : NULL;
+    } else {
+        for (e = r->head; e && i < index; e = e->next) ++i;
+    }
     if (!e) { gptps_mutex_unlock(r->m); return GPTPS_E_NOTFOUND; }
     if (out->struct_size >= GPTPS_SETTING_INFO_COPY_SIZE) {   /* ABI 2.8: copies that outlive the entry */
         size_t kn = strlen(e->key), dn = e->desc ? strlen(e->desc) : 0;
@@ -629,8 +826,7 @@ gptps_status gptps_settings_info_at(gptps_settings *r, size_t index, gptps_setti
     out->choices = e->choices;
     out->value[0] = 0;
     e->read(e->target, out->value, sizeof out->value);
-    memcpy(out->defval, e->defval, sizeof out->defval);
-    out->defval[sizeof out->defval - 1] = 0;
+    gptps_copy_cut(out->defval, sizeof out->defval, e->defval);   /* held at its own length */
     gptps_mutex_unlock(r->m);
     return GPTPS_OK;
 }
@@ -763,6 +959,8 @@ typedef struct {
     int         comment;        /* a line with only a comment */
     long        entry;          /* key = value: its index in the parsed file; else -1 */
     size_t      block;          /* 0 before the first header; each header starts the next */
+    const char *dotted;         /* a key line's key, dotted in full; else NULL */
+    size_t      dlen;
 } save_line;
 
 typedef struct {
@@ -777,6 +975,8 @@ typedef struct {
     int                  at_end;/* or in a new section at the end */
     size_t               skip;  /* bytes of e->key the written key leaves out */
     int                  file;  /* write `val`, the loaded file's value, not the current one */
+    size_t               next;  /* the next addition after the same line, or in the same new table */
+    size_t               tail;  /* a new table's first addition: its chain's last */
     char                 val[GPTPS_SETTINGS_VALUE_MAX];
 } save_add;
 
@@ -834,17 +1034,75 @@ static void put_add(FILE *f, const save_add *A)
     fputc('\n', f);
 }
 
+/* A table of byte strings to a number, for a save's lookups (write_settings): a
+ * string's first insertion wins, as the first match of the scans it replaces did.
+ * Open addressing, at most half full. */
+typedef struct {
+    const char *s;              /* NULL: empty */
+    size_t      len;
+    uint32_t    h;
+    size_t      val;
+} save_slot;
+
+typedef struct {
+    save_slot  *t;
+    size_t      cap;
+} save_map;
+
+static int smap_init(save_map *m, size_t n)
+{
+    m->cap = 16;
+    while (m->cap < 2 * n + 2) m->cap *= 2;
+    m->t = (save_slot *)gptps_calloc(m->cap, sizeof *m->t);
+    return m->t ? 0 : -1;
+}
+
+static size_t smap_probe(const save_map *m, const char *s, size_t len, uint32_t h)
+{
+    size_t i;
+    for (i = (size_t)h & (m->cap - 1); m->t[i].s; i = (i + 1) & (m->cap - 1))
+        if (m->t[i].h == h && m->t[i].len == len && memcmp(m->t[i].s, s, len) == 0) break;
+    return i;
+}
+
+/* Insert unless present. The caller sized the table for every insertion. */
+static void smap_put(save_map *m, const char *s, size_t len, uint32_t h, size_t val)
+{
+    size_t i = smap_probe(m, s, len, h);
+    if (m->t[i].s) return;
+    m->t[i].s = s; m->t[i].len = len; m->t[i].h = h; m->t[i].val = val;
+}
+
+/* The value s[0..len) maps to, or (size_t)-1. */
+static size_t smap_get(const save_map *m, const char *s, size_t len)
+{
+    size_t i = smap_probe(m, s, len, gptps_hash_bytes(GPTPS_HASH_SEED, s, len));
+    return m->t[i].s ? m->t[i].val : (size_t)-1;
+}
+
+#define SAVE_NONE ((size_t)-1)
+
 /* `text` (`t` parsed; NULL for a new file) with the changed settings, to `f`. With
  * `refused` - `text` is a copy of the loaded file - a line whose value the engine
  * refused gets the setting's current value, or is left out if no setting has it.
- * Caller holds r->m. 0, or -1 out of memory. */
+ * Caller holds r->m. 0, or -1 out of memory.
+ *
+ * O(B + s*L) expected, for a file of B bytes and s settings of keys of L bytes: every
+ * question a save asks - which line holds this key, which table is this one's, where
+ * are its siblings, which additions go after this line, which go in the same new
+ * table - is a lookup in a table built once, where each used to be a scan. The
+ * scans made a save O(F*s + A*F + A^2) for F lines and A additions: thousands of
+ * settings saved to a new file, where every one is an addition, took seconds. */
 static int write_settings(gptps_settings *r, FILE *f, const char *text, const gptps_toml *t,
                           gptps_settings_in_file_fn in_file, gptps_settings_refused_fn refused, void *ud)
 {
     save_line  *lines = NULL;
     save_block *blocks = NULL;
     save_add   *adds = NULL;
-    size_t nlines = 0, nblocks = 1, nadds = 0, cap = 0, i, j, wrote = 0;
+    char       *dots = NULL;            /* every entry line's dotted key, NUL after each */
+    size_t     *after = NULL;           /* the first addition after line i-1, at [i] */
+    save_map    secs = { NULL, 0 }, sibs = { NULL, 0 }, groups = { NULL, 0 };
+    size_t nlines = 0, nblocks = 1, nadds = 0, cap = 0, i, j, wrote = 0, dn = 0, nsib = 0;
     long top_at = -2;                   /* block 0 has no keys: where its additions go */
     int  top_gap = 0;                   /* ... and whether a blank line follows them */
     int  gb_alias = t && gptps_toml_find_dotted(t, SAVE_GB_KEY) >= 0 && gptps_toml_find_dotted(t, SAVE_BYTES_KEY) < 0;
@@ -864,7 +1122,7 @@ static int write_settings(gptps_settings *r, FILE *f, const char *text, const gp
             lines = grown; cap = nc;
         }
         L = &lines[nlines];
-        L->start = p; L->len = len; L->header = -1; L->comment = 0; L->entry = -1;
+        L->start = p; L->len = len; L->header = -1; L->comment = 0; L->entry = -1; L->dotted = NULL;
         while (k < len && save_ws((unsigned char)p[k])) ++k;
         if (k < len && p[k] == '#') L->comment = 1;
         ++nlines;
@@ -874,7 +1132,10 @@ static int write_settings(gptps_settings *r, FILE *f, const char *text, const gp
      * reading, by line number (1-based), so nothing here re-reads TOML */
     for (i = 0; t && i < gptps_toml_count(t); ++i) {
         int ln = gptps_toml_line_at(t, i);
-        if (ln >= 1 && (size_t)ln <= nlines) lines[ln - 1].entry = (long)i;
+        if (ln >= 1 && (size_t)ln <= nlines) {
+            lines[ln - 1].entry = (long)i;
+            dn += strlen(gptps_toml_section_at(t, i)) + strlen(gptps_toml_key_at(t, i)) + 2;
+        }
     }
     for (i = 0; t && i < gptps_toml_table_count(t); ++i) {
         int ln = gptps_toml_table_line_at(t, i);
@@ -882,20 +1143,51 @@ static int write_settings(gptps_settings *r, FILE *f, const char *text, const gp
     }
     blocks = (save_block *)gptps_calloc(nblocks, sizeof *blocks);
     adds = (save_add *)gptps_calloc(r->n ? r->n : 1, sizeof *adds);
-    if (!blocks || !adds) goto out;
+    dots = (char *)gptps_malloc(dn ? dn : 1);
+    after = (size_t *)gptps_malloc((nlines + 1) * sizeof *after);
+    if (!blocks || !adds || !dots || !after || smap_init(&secs, nblocks)) goto out;
     for (j = 0; j < nblocks; ++j) blocks[j].last_key = -1;
-    for (i = 0, j = 0; i < nlines; ++i) {
+    for (i = 0, j = 0, dn = 0; i < nlines; ++i) {
         save_block *B;
+        after[i] = SAVE_NONE;
         if (lines[i].header >= 0) {
             const char *name = gptps_toml_table_at(t, (size_t)lines[i].header);
             B = &blocks[++j];
             if (strlen(name) < sizeof B->section) memcpy(B->section, name, strlen(name) + 1);
             B->first_line = i;
+            /* the first table of each name: where a setting under it goes */
+            smap_put(&secs, B->section, strlen(B->section),
+                     gptps_hash_bytes(GPTPS_HASH_SEED, B->section, strlen(B->section)), j);
         } else {
             B = &blocks[j];
-            if (lines[i].entry >= 0) B->last_key = (long)i;
+            if (lines[i].entry >= 0) {
+                const char *d;
+                B->last_key = (long)i;
+                lines[i].dotted = dots + dn;
+                gptps_toml_dotted_at(t, (size_t)lines[i].entry, dots + dn, strlen(gptps_toml_section_at(t, (size_t)lines[i].entry)) +
+                                     strlen(gptps_toml_key_at(t, (size_t)lines[i].entry)) + 2);
+                lines[i].dlen = strlen(lines[i].dotted);
+                dn += lines[i].dlen + 1;
+                for (d = lines[i].dotted; *d; ++d) nsib += *d == '.';
+            }
         }
         lines[i].block = j;
+    }
+    after[nlines] = SAVE_NONE;
+    /* Every dotted prefix of every key, at a dot no earlier than the end of its
+     * table's name, to the first line that has it: the line a setting with no table
+     * of its own is written by. Only there: [tasks.x.resources] holds the sibling
+     * tasks.x.resources.gpu, but cannot hold tasks.x.priority. */
+    if (smap_init(&sibs, nsib)) goto out;
+    for (i = 0; i < nlines; ++i) {
+        size_t secl, k;
+        uint32_t h = GPTPS_HASH_SEED;
+        if (!lines[i].dotted) continue;
+        secl = strlen(blocks[lines[i].block].section);
+        for (k = 0; k < lines[i].dlen; ++k) {
+            if (lines[i].dotted[k] == '.' && k >= secl) smap_put(&sibs, lines[i].dotted, k, h, i);
+            h = gptps_hash_bytes(h, lines[i].dotted + k, 1);
+        }
     }
 
     /* the settings to add, and where each goes */
@@ -909,27 +1201,17 @@ static int write_settings(gptps_settings *r, FILE *f, const char *text, const gp
         ++nadds;
         leaf_of(e->key, &sl);
         A->e = e;
+        A->next = SAVE_NONE;
         if (sl == 0 || sl >= 255) {
             target = 0; A->skip = 0;                    /* a key with no table - or one whose table
                                                          * name is past what a [table] line holds */
         } else {
-            for (j = 1; j < nblocks; ++j)               /* its own [section] */
-                if (strlen(blocks[j].section) == sl && memcmp(blocks[j].section, e->key, sl) == 0) {
-                    target = (long)j; A->skip = sl + 1; break;
-                }
-            for (i = 0; target < 0 && i < nlines; ++i) {    /* its siblings, as dotted keys */
-                char d[512];
-                const char *sec;
-                size_t secl;
-                if (lines[i].entry < 0) continue;
-                gptps_toml_dotted_at(t, (size_t)lines[i].entry, d, sizeof d);
-                if (strncmp(d, e->key, sl) != 0 || d[sl] != '.') continue;
-                /* only in a table the key lies under: [tasks.x.resources] holds the
-                 * sibling tasks.x.resources.gpu, but cannot hold tasks.x.priority */
-                sec = blocks[lines[i].block].section;
-                secl = strlen(sec);
-                if (secl && (secl > sl || strncmp(e->key, sec, secl) != 0 || e->key[secl] != '.')) continue;
-                target = (long)lines[i].block;
+            size_t at;
+            if ((at = smap_get(&secs, e->key, sl)) != SAVE_NONE) {          /* its own [section] */
+                target = (long)at; A->skip = sl + 1;
+            } else if ((at = smap_get(&sibs, e->key, sl)) != SAVE_NONE) {   /* its siblings, as dotted keys */
+                size_t secl = strlen(blocks[lines[at].block].section);
+                target = (long)lines[at].block;
                 A->skip = secl ? secl + 1 : 0;
             }
             if (target < 0) { A->at_end = 1; A->skip = sl + 1; continue; }
@@ -950,13 +1232,19 @@ static int write_settings(gptps_settings *r, FILE *f, const char *text, const gp
             A->after = top_at;
         }
     }
+    /* each line's additions, in the order they were registered: chained from the
+     * last, so each goes in at its chain's head */
+    for (j = nadds; j-- > 0; ) {
+        if (adds[j].at_end) continue;
+        adds[j].next = after[adds[j].after + 1];
+        after[adds[j].after + 1] = j;
+    }
 
     /* the file, with the changed values rewritten and the additions in place */
     for (i = 0; i <= nlines; ++i) {
         long at = (long)i - 1;                          /* additions after line i-1 */
         int any = 0;
-        for (j = 0; j < nadds; ++j) {
-            if (adds[j].at_end || adds[j].after != at) continue;
+        for (j = after[i]; j != SAVE_NONE; j = adds[j].next) {
             put_add(f, &adds[j]);
             any = 1; ++wrote;
         }
@@ -964,11 +1252,8 @@ static int write_settings(gptps_settings *r, FILE *f, const char *text, const gp
         if (i == nlines) break;
         if (lines[i].entry >= 0) {
             size_t ei = (size_t)lines[i].entry;
-            size_t dn = strlen(gptps_toml_section_at(t, ei)) + strlen(gptps_toml_key_at(t, ei)) + 2;
-            char *d = (char *)gptps_malloc(dn);
+            const char *d = lines[i].dotted;
             int gb, bad;
-            if (!d) goto out;
-            gptps_toml_dotted_at(t, ei, d, dn);
             gb = gb_alias && !strcmp(d, SAVE_GB_KEY);
             e = setting_find(r, gb ? SAVE_BYTES_KEY : d);
             if (e && e->nosave) e = NULL;
@@ -976,7 +1261,6 @@ static int write_settings(gptps_settings *r, FILE *f, const char *text, const gp
              * is opened: the setting's value goes there instead - the one the engine runs
              * with - and a key no setting has is left out. */
             bad = refused && refused(d, gptps_toml_text_at(t, ei), ud);
-            gptps_free(d);
             if (bad && !e) continue;
             if (e && (e->dirty || bad)) {
                 size_t vs, vl;
@@ -1013,26 +1297,38 @@ static int write_settings(gptps_settings *r, FILE *f, const char *text, const gp
         fwrite(lines[i].start, 1, lines[i].len, f);
         fputc('\n', f);
     }
-    /* sections the file does not have, at the end, in the order they were registered */
+    /* sections the file does not have, at the end, in the order they were registered:
+     * each new table's additions chained behind its first, found by the table's name */
+    if (smap_init(&groups, nadds)) goto out;
+    for (j = 0; j < nadds; ++j) {
+        size_t sl, g;
+        if (!adds[j].at_end) continue;
+        leaf_of(adds[j].e->key, &sl);
+        g = smap_get(&groups, adds[j].e->key, sl);
+        if (g == SAVE_NONE) {
+            smap_put(&groups, adds[j].e->key, sl, gptps_hash_bytes(GPTPS_HASH_SEED, adds[j].e->key, sl), j);
+            adds[j].tail = j;                           /* a new table: it heads its chain */
+        } else {
+            adds[adds[g].tail].next = j;
+            adds[g].tail = j;
+            adds[j].at_end = 0;                         /* written with its table's first */
+        }
+    }
     for (j = 0; j < nadds; ++j) {
         size_t sl, k;
         if (!adds[j].at_end) continue;
         leaf_of(adds[j].e->key, &sl);
         if (nlines || wrote) fputc('\n', f);
         put_table(f, adds[j].e->key, sl);
-        for (k = j; k < nadds; ++k) {
-            size_t kl;
-            if (!adds[k].at_end) continue;
-            leaf_of(adds[k].e->key, &kl);
-            if (kl != sl || memcmp(adds[k].e->key, adds[j].e->key, sl) != 0) continue;
-            put_add(f, &adds[k]);
-            ++wrote;
-            if (k != j) adds[k].at_end = 0;
-        }
-        adds[j].at_end = 0;
+        for (k = j; k != SAVE_NONE; k = adds[k].next) { put_add(f, &adds[k]); ++wrote; }
     }
     rc = 0;
 out:
+    gptps_free(groups.t);
+    gptps_free(sibs.t);
+    gptps_free(secs.t);
+    gptps_free(after);
+    gptps_free(dots);
     gptps_free(adds);
     gptps_free(blocks);
     gptps_free(lines);

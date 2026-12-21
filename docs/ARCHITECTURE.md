@@ -7,7 +7,10 @@ work under a declared resource budget, with per-task failure policies and an
 add-on seam for anything domain-specific.
 
 This document describes how it is built. For *usage*, see the [README](../Readme.md);
-for the *API contract*, see [`include/gptps.h`](../include/gptps.h).
+for the *API contract*, see [`include/gptps.h`](../include/gptps.h). What each
+operation costs, set against the best possible for the same goal, is in
+[COMPLEXITY.md](COMPLEXITY.md); what the library covers, and deliberately does not, is in
+[CAPABILITIES.md](CAPABILITIES.md).
 
 ---
 
@@ -38,8 +41,9 @@ general-purpose**, pushing platform specifics into the HAL.
         │                      │  failure engine               │
         │                      │  deadline watchdog            │
         │   queues:  intake → ready → (worker pool) → done      │
-        │            delayed (backoff)   running_items          │
+        │            delayed (by due time) running_items        │
         │            dead_letter (retained terminal failures)   │
+        │            held (per type, under a dispatch pause)    │
         │                                                      │
         │   executors:  INPROC | OOP (fork) | PROGRAM (exec)    │
         └───────────┬───────────────────────────┬──────────────┘
@@ -75,7 +79,11 @@ Source layout:
 
 GPTPS has two **execution modes**, selected at open via `gptps_config.mode`:
 
-- **`GPTPS_RUN_THREADED`** (default) — the dispatcher + worker pool below.
+- **`GPTPS_RUN_THREADED`** (default) — the dispatcher + worker pool below. The
+  host sets those threads up through `gptps_config.worker_start` / `worker_stop`
+  (ABI 2.12), which each thread calls first and last, with no lock held: priority,
+  affinity, names and thread-local state belong to the host, and this is cheaper for
+  it than a HAL of its own, which `gptps_thread_start` would otherwise mean.
 - **`GPTPS_RUN_MANUAL`** — **no threads.** The caller drives the engine via
   `gptps_step()`, which runs the same scheduling pass and then executes the
   admitted tasks inline on the calling thread. This is the portable path for
@@ -115,13 +123,28 @@ without deadlock or re-entrancy under the lock.
 
 1. **Drain `done`** — release each finished item's budget, then decide its fate
    (ok → free; failed with retries left → a pass-local list, its `RETRIED` buffered;
-   failed & exhausted → `on_failure`).
-2. **Promote `delayed`** — move backoff-ready items back to `intake`. Then **2b.**
+   failed & exhausted → `on_failure`; set aside by a snooze or a preempt (ABI 2.12,
+   outcome `GPTPS_SNOOZE`, its `SNOOZED` already emitted) → `delayed`, due when the
+   snooze ends or at once for a preempt, with the same attempt).
+2. **Promote `delayed`** — move the items that are due back to `intake`. `delayed`
+   holds everything waiting for a time (a retry's backoff, a REQUEUE cycle, a service
+   restart, a constraint's DEFER, a `GPTPS_SUBMIT_NOT_BEFORE` start) in due order, on
+   the same in-item treap as `intake`, so this reads its head and stops at the first
+   item not due: O(1) when nothing is, O(log d) per item promoted, earliest due first
+   and FIFO among equal due times. An item of a type whose dispatch is paused
+   (`gptps_set_task_dispatch_paused`, ABI 2.12) goes to that type's own `held` list
+   instead, out of the admission queue, so step 4 never walks, skips or reserves for
+   it; a resume puts each held item back in `intake` at the place it left (its
+   `intake_seq` is kept), O(log n) each. Then **2b.**
    step 1's retries join `delayed`, only now, so none is promotable in the pass that
    announced it: its `RETRIED` goes out (step 5) before any pass can admit it, even at
    zero backoff. One already due sets `more`, so the next pass runs at once.
 3. **Enforce deadlines** — flip the cancel flag on any running task past its
-   deadline (cooperative for in-process; the OOP path hard-kills separately).
+   deadline (cooperative for in-process; the OOP path hard-kills separately). Then
+   attempts left pending for `gptps_complete` (ABI 2.12): `pending` is kept in deadline
+   order on the same treap, so this reads its head, and one past its deadline moves to
+   `done` and ends FAILED / `GPTPS_E_TIMEOUT` - O(1) when none is due, however many
+   attempts are pending.
 4. **Admit** — priority-ordered, skip-to-fit, with reservation, holding a slot for
    each due retry from 2b (see §5). Nothing once a shutdown's grace has expired.
 5. **Emit** buffered events with the lock released, then `continue` (re-runs the
@@ -130,8 +153,13 @@ without deadlock or re-entrancy under the lock.
    drain is BOUNDED: `gptps_shutdown` arms a deadline (`limits.shutdown_grace_ms`,
    default 30s, `0` = wait forever), and once it passes, step 3b raises every
    in-flight item's cancel flag so one stuck child cannot hang the host's exit, and
+   ends every pending attempt FAILED / `GPTPS_E_CANCELLED` (they count as in flight:
+   the dispatcher does not exit while any is pending), and
    ends everything still queued or in backoff by its policy (`DEAD_LETTERED`, or
-   `DROPPED` under drop, with `GPTPS_E_SHUTDOWN` and `GPTPS_EV_FLAG_SHUTDOWN`).
+   `DROPPED` under drop, with `GPTPS_E_SHUTDOWN` and `GPTPS_EV_FLAG_SHUTDOWN`). Work in
+   `delayed` that is not due until the deadline or after is ended that way at once,
+   since it could not run before the deadline anyway, and so is work `held` by a
+   dispatch pause, which nothing resumes once stopping.
 7. **Sleep** — `cond_timedwait` until the nearest deadline/backoff, or `cond_wait`
    until signalled. (Steps 1–7 hold the lock continuously when no events were
    emitted, so no wakeup can be lost.)
@@ -161,6 +189,17 @@ deadline can't *preempt* it — cooperative tasks poll `gptps_is_cancelled()` /
 `gptps_deadline_ms()`; hard timeout/kill needs an out-of-process executor. Threaded
 engines reject `gptps_step` with `GPTPS_E_INVAL`; MANUAL `gptps_shutdown` skips the
 joins and drains the in-flight queues directly.
+
+A host that sleeps between steps asks `gptps_next_wake_ms` (ABI 2.12) how long it
+may. It is the dispatcher's sleep, made public: the pass already folds every timed
+thing - the head of `delayed`, running and pending deadlines, the shutdown grace -
+into `next_wake`, and stores it on the engine; and every site that would wake a
+sleeping dispatcher goes through `disp_wake` (or `disp_poke`, for a wake that leaves
+the admission memo standing), which also sets `wake_poked`, cleared as a pass starts.
+A submit that leaves a saturated dispatcher asleep (section 5) still sets it. A poke since the last pass, or anything in `ready` or `done`, is
+"step now"; otherwise the stored time, or `GPTPS_WAKE_NONE`. It is deliberately not
+"is anything queued": intake held back by a budget that a pending attempt holds would
+read as due, and a tickless host would spin until the completion came - which pokes.
 
 ### 3.2 The allocator seam (`gptps_set_allocator`)
 
@@ -282,6 +321,21 @@ Then:
 Priority is per task type, set via `gptps_set_task_priority()` or config
 (`[task_defaults]` / `[tasks.<name>]`). Default-0 priorities reduce the scan to
 plain FIFO when the budget isn't the constraint.
+
+**What the scan costs.** `intake` is kept in admission order, so `best` is the first
+item from the head that fits: O(1) when the head does. Past items that do not fit it is
+a walk, O(s) for the s it passes - with memory and named resources both in play, "the
+first that fits" is a dominance query no ordered structure answers in general below a
+walk. Two things keep that walk from repeating. Within a pass, it does not restart from
+the head after a decision: what it passed did not fit, and admitting more cannot change
+that, so a pass making k decisions pays O(s + k) to find them. Across passes, a walk that
+reaches the end of `intake` with nothing fitting is remembered (*the admission memo*,
+`src/engine.c`), with a lower bound of every queued item's memory; until a release, an
+arrival that fits or can never fit, or a change to a budget, a cost, the resources, a
+pause, the registry or the scheduler says otherwise, a pass skips the walk - O(1) - and
+a submit does not wake the dispatcher at all, as it does not while every slot is taken.
+A queue bound by memory alone so drains at O(1) an item
+(`tests/test_saturation_perf.c`).
 
 ---
 
@@ -414,7 +468,9 @@ The core is mechanism-only; variety lives in add-ons. There are **four called se
 
 - **task** — register task types (frozen v1.0);
 - **constraint** — an admission hook (`ADMIT` / `DENY` / `DEFER`), consulted in
-  the dispatcher so it MUST be non-blocking; used for rate limits, quotas,
+  the dispatcher so it MUST be non-blocking; used for rate limits
+  ([`gptps_ratelimit`](../addons/README.md#ratelimit--token-bucket-rate-limits-at-admission):
+  token buckets per task, tag or key, `DEFER` until the next token), quotas,
   time-of-day windows, GPU caps;
 - **observer** — an extra event sink (analytics, durable queue, dead-letter sink),
   run with the engine lock RELEASED so it MAY call back into the engine;
@@ -443,7 +499,7 @@ the `GPTPS_ADDON_INIT(...)` macro. The loader validates `magic` /
 `abi_version_major` / `struct_size` **before** using the add-on.
 
 Not every add-on must be a shared object — a module that only uses the public API
-and the observer/constraint seams can simply be compiled into the host. **Fifteen** ship
+and the observer/constraint seams can simply be compiled into the host. **Twenty-two** ship
 in `addons/`: `durable_queue.c` (observer seam → crash-durable journal),
 `gptps_sched.c` (scheduler + observer + constraint seams → EDF, aging, weighted fair
 share, shed-late), `gptps_adapt.c` (observer seam + settings → `mem_bytes` from measured
@@ -451,11 +507,23 @@ peaks),
 `gpu_quota.c` (a thin wrapper over the core's named-resource budgets),
 `wasm_exec.c` (module-as-task with a pluggable wasm runtime), `tui.c` (observer +
 settings → live dashboard), `gptps_orch.c` (observer + submit → run-after/fan-in
-dependencies), `gptps_await.c` (observer seam → block until a handle is terminal),
+dependencies, and graphs of gates with trigger rules), `gptps_await.c` (observer seam → block until a handle is terminal),
+`gptps_dedup.c` (observer seam + submit → one item per key: a coalescing submit and a
+bounded recent window),
 `gptps_stats.c` (observer seam → counters, gauges and latency, bound to no wire
 format), `gptps_statslog.c` (no seam: host calls + settings → `gptps_stats` snapshots
-appended to files as JSON lines, rotated and retained), `gptps_retry.c` (observer + constraint seams → retry rules by exit code:
-never, or after a wait), `gptps_remote.c` (the cross-host wire codec `gptps_xport` is specified
+appended to files as JSON lines, rotated and retained), `gptps_retry.c` (observer + constraint seams → retry rules by exit code,
+status or attempt: never, or after a wait that may grow exponentially with jitter), `gptps_keyed.c` (observer + constraint seams + settings → per-key
+concurrency limits and per-key ordered strands),
+`gptps_ledger.c` (observer seam → a bounded handle → state table: lookup, predicate
+search, bulk cancel), `gptps_watchdog.c` (observer seam + its own thread → runs that
+stop beating are cancelled or requeued), `gptps_ratelimit.c` (observer + constraint
+seams + settings → token-bucket rate limits per task, tag, key or engine),
+`gptps_timer.c` (observer seam + its own thread or host ticks + `GPTPS_SUBMIT_NOT_BEFORE` →
+interval and cron schedules), `gptps_ring.c` (no seam: lock-free single-producer lanes
+of fixed-size submit records that an interrupt handler or a real-time thread fills
+wait-free, drained into `gptps_submit_ex` by the host's one consumer; public calls and
+the HAL's acquire/release pair only), `gptps_remote.c` (the cross-host wire codec `gptps_xport` is specified
 against), and the three composition libraries `gptps_pool.c` (N engines in one
 process, scale-up), `gptps_balance.c` (one queue in front of a pool, routed late to
 the least-loaded shard) and `gptps_xport.c` (N worker processes, scale-out).
@@ -544,6 +612,30 @@ in the add-on. Validation (range / enum / parseable) runs in the generic layer
 - **Extensible:** add-ons register settings via the public `gptps_register_setting`
   or the host-table `register_setting` routine; the `tui` Settings pane (`s`) is a
   thin editor over the registry.
+- **Cost, against its floor:** the entries sit on a list in registration order -
+  the order enumeration and save show - with three indexes beside it, built where a
+  setting is added (before any seal, so bounded mode's reads and writes stay
+  allocation-free): by key (open addressing, load at most 1/2, removal by backward
+  shift, so no tombstones), by owner (the head of each task type's chain of its own
+  entries, and one chain of the unowned keys under `tasks.`), and by position (marked
+  stale by a removal and refilled in place by the next read, its room never below the
+  count). A lookup is then O(L) expected for a key of L bytes - the floor, since the key
+  has to be read - where it was O(s L); registering t types of k settings is O(t k L)
+  where the duplicate checks made it O(t^2 k^2 L); unregistering one is O(k + u), u being
+  the host's own keys under `tasks.`, where it walked all s; `gptps_settings_get_info` is
+  O(1) an index where it walked to the index. Each entry is one allocation - the struct,
+  its key, description and default at their own lengths - where it was four, with a
+  256-byte buffer for the default. An index that cannot grow is dropped and the list
+  walked until the next add rebuilds it, so a registration is never refused for an
+  index's memory. The save asks each of its questions - which line holds this key,
+  which table is its own, where its siblings are, what goes after this line, what goes
+  in the same new table - of a table built once: O(B + s L) for B bytes of file, where it
+  was O(F s + A F + A^2) for F lines and A additions. The parser indexes its entries by
+  dotted key as it reads them, so the "set twice" check, and every lookup after the
+  parse, is O(L) expected: a file parses in O(B) expected, where E keys cost O(E^2).
+  `tests/test_settings_perf.c` gates every one of these shapes;
+  `tests/test_settings_index.c` holds the indexes to the list's answers, also while
+  their memory is refused.
 
 ### Generic settings (define without per-key glue)
 
@@ -589,7 +681,8 @@ needed). Removal is therefore **tombstone + drain**:
 - `gptps_clone_task` deep-copies a reg's def under a new name (sharing the run fn);
   `gptps_set_task_enabled` flips a reversible `enabled` flag; `gptps_task_count/
   get_info` enumerate (including draining types, with live queue counts), while
-  `gptps_task_exists` and `gptps_task_flags` look a name up and skip them.
+  `gptps_task_exists`, `gptps_task_flags` and `gptps_task_lookup` (both at once, one
+  lock) look a name up and skip them.
 - The `tui` add-on's **tasks** and **dead-letter** panes are thin views over these
   calls; deleting from the TUI uses DRAIN (cancel-force on demand).
 
@@ -618,7 +711,53 @@ same kind of step: `gptps_engine_counts` and its `gptps_engine_totals` are new, 
 lists them in (cfg_apply's passes in `src/engine.c`). 2.11 adds `gptps_shutdown_ex` (a dead-letter
 callback in `gptps_shutdown_options`: every dead letter a shutdown leaves, the ones it
 made itself included, goes to the host before the engine is freed) and appends
-`attempts_run` to `gptps_dead_letter`.
+`attempts_run` to `gptps_dead_letter`. 2.12 adds a start time, `GPTPS_SUBMIT_NOT_BEFORE`,
+and appends `not_before_in_ms` to `gptps_dead_letter`. It also adds `gptps_submit_ext`,
+because `gptps_submit_options` had stopped being growable: `gptps_dead_letter` embeds it
+by value with fields after it, so appending to it would have been a reshape after all.
+`gptps_submit_ext` begins with one, `gptps_submit_ex` takes `&x.base` unchanged, and
+struct_size tells the engine which it was given. 2.12 also adds a per-item tag
+(`GPTPS_SUBMIT_TAG`, `gptps_submit_ext.tag`): an opaque value the engine stores in the
+item and only echoes - in `gptps_event`, the seam inputs and `gptps_dead_letter` (each
+appends `tag`; the event also appends `deadline_ms`) and through `gptps_ctx_tag` /
+`gptps_ctx_handle`, which the host table appends as `ctx_handle` and `ctx_tag`. It is
+copied with the item through every retry, REQUEUE and hand-back, and passed to the
+out-of-process child in `gptps_exec_caps`, so nothing has to look it up.
+
+2.12 also adds three ways for an attempt to end without being spent, each a new
+function, status, event kind or enumerator, and none a new exception to the
+terminal-event invariant. `gptps_snooze` sets the attempt aside for a time
+(`GPTPS_EV_SNOOZED`, then `delayed`). `gptps_complete_later` / `gptps_complete`
+leave it open after the body returns `GPTPS_PENDING`. The item moves from
+`running_items` to `pending` under the lock hold that saw the return, so no
+completion can find it in between. Its slot is given back there and its memory
+and resources at the end. A token is the handle plus a 32-bit generation kept in
+the item, so a stale token is told apart in O(1) through the handle index.
+`gptps_cancel_ex` with `GPTPS_CANCEL_REQUEUE` raises the cancel word with its own
+reason, `CANCEL_PREEMPT`. A stop (`CANCEL_STOP`) may overwrite it; no other raise can.
+`execute()` reads the reason once and turns a preempted attempt into a set-aside one.
+An admitted item that has not started is given back through `done` without an event.
+The host table appends `snooze`, `ctx_snoozes`, `complete_later`, `complete` and
+`cancel_ex`; `gptps_engine_totals` appends `pending`. An item grows by 8 bytes for
+this state (336 on LP64).
+
+2.12's last addition is `gptps_progress` (`GPTPS_EV_PROGRESS`, host-table slot
+`progress`). `execute()` already snapshots the event callback for the attempt; it
+puts it in the ctx, so a report goes out on the body's thread exactly as STARTED did,
+ordered with it and with the run's end for every observer. The rate limit lives in
+the ctx too - the last report's time, per attempt - so it takes no lock and touches no
+shared state; the item does not grow.
+
+`measure.inproc_cpu` reads the HAL's `gptps_hal_thread_cpu` on each side of `run()`
+in `execute()` - not around the whole attempt, so the STARTED emit and the bookkeeping
+after the body are the engine's, not the body's - and puts `cpu.user_ms` /
+`cpu.sys_ms` into the attempt's meter, the stack array process jobs fill. From there
+they follow the process path unchanged: the FINISHED / FAILED event, and the
+dead-letter copy (which, like a process job's, bounded mode does not allocate). A
+thread clock, not a process one: the in-process body shares its process with the host
+and with every other body, so only its thread's counters can be its own. The HAL
+function is optional because a platform with only a total (POSIX's
+`CLOCK_THREAD_CPUTIME_ID`) cannot honour "measured or absent" for user vs. system.
 
 ---
 

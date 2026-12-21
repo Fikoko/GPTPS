@@ -185,7 +185,13 @@ gptps_status gptps_dq_submit(gptps_dq *dq, const char *task_name,
  * This run's engine gets `opts` exactly as given. GPTPS_E_INVAL, before anything is
  * written, for an `opts` smaller than gptps_submit_ex accepts. A journal with options
  * still opens in a build without this call: it skips them and recovers the work as
- * gptps_dq_submit journaled it. */
+ * gptps_dq_submit journaled it.
+ * A start time (GPTPS_SUBMIT_NOT_BEFORE, ABI 2.12 - pass a gptps_submit_ext's &base)
+ * is journaled on the wall clock too: a record recovered before its start waits for
+ * what is left of it, and one whose start passed while the host was down starts at
+ * once. An older build recovers such a record to start at once. A tag
+ * (GPTPS_SUBMIT_TAG, ABI 2.12, in the same struct) is journaled as given, so the
+ * recovered item carries the same tag; an older build recovers it untagged. */
 gptps_status gptps_dq_submit_ex(gptps_dq *dq, const char *task_name, const void *payload,
                                 size_t len, const gptps_submit_options *opts,
                                 gptps_handle *out_handle);
@@ -330,10 +336,18 @@ size_t gptps_dq_drain_quarantine_ex(gptps_dq *dq, gptps_dq_quarantine_cb cb,
  * at their next event until it is done: a pause about as long as writing the journal's
  * pending records once. gptps_dq_drain_quarantine compacts too.
  *
- * Not optional at scale: nothing else bounds the journal, and both replay on open
- * and the observer's per-completion lookup walk everything accumulated since the
- * last compaction. A process that never compacts pays for it in gptps_dq_open,
- * the one path that must be fast after a crash. */
+ * Not optional at scale: nothing else bounds the journal. Replay on open reads
+ * everything accumulated since the last compaction, so a process that never compacts
+ * pays for it on disk, and in gptps_dq_open, the one path that must be fast after a
+ * crash. Memory does not wait for a compaction: a record that closes gives back its
+ * name and payload at once, and the closed records' headers are squeezed out of the
+ * in-memory table once they are more than half of it (amortized O(1) per record), so
+ * names and payloads take memory for the records still open and quarantined only, not
+ * for everything submitted since the last compaction - at open too. The squeeze does
+ * not reallocate (it runs on the engine's threads), so the table of headers, about 130
+ * bytes each, keeps its peak capacity until a compaction gives the rest back: after a
+ * burst, call this to return it. The observer's
+ * per-event lookup goes through an index of the open records only. */
 gptps_status gptps_dq_compact(gptps_dq *dq);
 
 /* Close the queue and free it. Call AFTER gptps_shutdown(e). */

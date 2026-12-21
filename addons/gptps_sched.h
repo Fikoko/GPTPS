@@ -90,7 +90,11 @@ gptps_status gptps_sched_aging(gptps *e, uint32_t ms_per_level, gptps_sched **ou
  * tenant whose items run ten times longer gets ten times the machine. Weight by cost
  * yourself (a tenant per cost class) if that matters.
  *
- * `max_tenants` bounds the tenant table (0 = 64). Past it, further tenants share one
+ * `max_tenants` is how many tenants get a share of their own (0 = 64, at most 2^20),
+ * exactly that many (up to 1.15 it was max_tenants rounded up to a power of two). The
+ * table holds at least twice that many slots, about 48 bytes per tenant, so finding a
+ * tenant - or learning a new one is past the cap - stays O(1) when it is full. Past it,
+ * further tenants share one
  * share (of weight 1) between them - a share of its own, which no tenant in the table
  * loses anything to; size it for the tenants you have. The first such merge is warned
  * of once (WARN, to the core's log sink), and gptps_sched_fair_overflow counts the

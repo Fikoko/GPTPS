@@ -54,8 +54,10 @@ struct gptps_sched {
     /* fair */
     gptps_sched_tenant_fn tenant_fn;
     void      *tenant_ud;
-    tenant    *tenants;   /* open addressing on id */
-    size_t     ntenants;
+    tenant    *tenants;   /* open addressing on id, at most half full (see tenant_slot) */
+    size_t     tcap;      /* slots: a power of two, at least 2 * max_tenants */
+    size_t     max_tenants;  /* exactly what the caller asked for (0 = 64) */
+    size_t     ntused;    /* tenants holding a slot; never more than max_tenants */
     tenant     overflow;  /* the one share every tenant past max_tenants is merged into */
     uint64_t   overflowed;   /* items tagged in it (gptps_sched_fair_overflow) */
     int        warn_due;     /* the first merge: warned once, from the observer */
@@ -125,16 +127,33 @@ static size_t mix(uint64_t x, size_t cap)
     return (size_t)(x & (uint64_t)(cap - 1));     /* cap is a power of two */
 }
 
-/* The tenant's slot, claimed if it has none; NULL when the table is full. */
+/* The tenant's slot, claimed if it has none; NULL once max_tenants are claimed.
+ *
+ * The table has at least twice as many slots as max_tenants, and slots are never
+ * freed, so it is never more than half full and every probe sequence meets an empty
+ * slot: an expected O(1) probes to find a tenant (about 1.5) or to learn it has none
+ * (about 2.5), however many tenants there are. It used to have exactly
+ * next_pow2(max_tenants) slots and claim every one of them, so once full, each item of
+ * an unseen tenant scanned the whole table before reaching the overflow share - Theta(T)
+ * per item, inside the scheduler hook with the engine lock held, T up to 2^20 - and a
+ * near-full table's hits were long probes too.
+ *
+ * The cap is now max_tenants EXACTLY, counted, not the table size: the old one was
+ * next_pow2(max_tenants), so max_tenants = 100 took 128 tenants before overflowing. The
+ * header promised max_tenants, and with the slack a table-size cap would be twice it. */
 static tenant *tenant_slot(gptps_sched *s, uint64_t id)
 {
-    size_t i = mix(id, s->ntenants), n;
-    for (n = 0; n < s->ntenants; ++n, i = (i + 1) & (s->ntenants - 1)) {
+    size_t i;
+    for (i = mix(id, s->tcap); ; i = (i + 1) & (s->tcap - 1)) {
         tenant *t = &s->tenants[i];
-        if (!t->used) { t->used = 1; t->id = id; t->weight = 1; t->finish = 0; return t; }
-        if (t->id == id) return t;
+        if (t->used && t->id == id) return t;
+        if (!t->used) {
+            if (s->ntused >= s->max_tenants) return NULL;
+            t->used = 1; t->id = id; t->weight = 1; t->finish = 0;
+            s->ntused += 1;
+            return t;
+        }
     }
-    return NULL;
 }
 
 /* The tenant an item is charged to. Past max_tenants, every further tenant shares
@@ -209,16 +228,25 @@ static int64_t fair_score(const gptps_sched_input *in, void *ud)
     } else {
         tenant *t = tenant_of(s, s->tenant_fn(in, s->tenant_ud));
         start = t->finish > s->vtime ? t->finish : s->vtime;
-        /* Keep the table at most half full, so probes stay short. If it cannot grow
-         * the item is scored without being remembered - and without charging its
-         * tenant, so a later pass tags it properly: degraded order for a moment, never
-         * a wrong share. */
-        if ((s->ilen + 1) * 2 <= s->icap || item_grow(s) == 0) {
+        /* The tenant is charged whether or not the tag can be remembered. The scheduler
+         * is installed GPTPS_SCHED_STABLE, so the core scores an item ONCE, as it enters
+         * intake, and never asks again: this is the only chance to charge it. This used
+         * to skip the charge when the table could not grow, expecting "a later pass" to
+         * tag the item properly - no later pass comes, so every such item went uncharged
+         * and its tenant got them for free, all on one start tag
+         * (tests/test_sched_fair_unit.c). */
+        t->finish = start + FAIR_UNIT / t->weight;
+        /* Keep the table at most half full, so probes stay short. If it cannot grow it
+         * still takes the item up to three quarters full - longer probes, nothing worse.
+         * Past that the item is not remembered: its order and its tenant's share are
+         * still right, but its STARTED cannot move virtual time on to its tag, so a
+         * tenant arriving next may start a little early - until the next remembered
+         * item starts. Degraded, never wrong in share. */
+        if ((s->ilen + 1) * 2 <= s->icap || item_grow(s) == 0 || (s->ilen + 1) * 4 <= s->icap * 3) {
             size_t j = mix(in->handle, s->icap);
             while (s->items[j].h) j = (j + 1) & (s->icap - 1);
             s->items[j].h = in->handle; s->items[j].start = start;
             s->ilen += 1;
-            t->finish = start + FAIR_UNIT / t->weight;
         }
     }
     apx_mutex_unlock(&s->mu);
@@ -247,7 +275,7 @@ static void fair_obs(const gptps_event *ev, void *ud)
         if (ev->kind == GPTPS_EV_STARTED && it->start > s->vtime) s->vtime = it->start;
         item_del(s, it);
     }
-    warn = s->warn_due; s->warn_due = 0; cap = s->ntenants;
+    warn = s->warn_due; s->warn_due = 0; cap = s->max_tenants;
     apx_mutex_unlock(&s->mu);
     if (warn) {                                    /* never silent: once per scheduler */
         char msg[256];
@@ -316,17 +344,19 @@ gptps_status gptps_sched_fair(gptps *e, gptps_sched_tenant_fn tenant_fn, void *u
 {
     gptps_sched *s;
     gptps_status st;
-    size_t n = 1;
+    size_t n = 2;
     if (!e || !out) return GPTPS_E_INVAL;
     *out = NULL;
     if (max_tenants == 0) max_tenants = FAIR_DEF_TENANTS;
     if (max_tenants > ((size_t)1 << 20)) return GPTPS_E_INVAL;
-    while (n < max_tenants) n <<= 1;                    /* a power of two, for the probe mask */
+    /* a power of two, for the probe mask, and at least twice max_tenants so the
+     * table is never more than half full (see tenant_slot) */
+    while (n < 2 * max_tenants) n <<= 1;
     s = new_sched(K_FAIR);
     if (!s) return GPTPS_E_NOMEM;
     s->tenant_fn = tenant_fn ? tenant_fn : name_tenant;
     s->tenant_ud = tenant_fn ? user_data : NULL;
-    s->ntenants = n;
+    s->tcap = n; s->max_tenants = max_tenants;
     s->overflow.used = 1; s->overflow.weight = 1;
     s->tenants = (tenant *)calloc(n, sizeof *s->tenants);
     if (!s->tenants || item_grow(s) != 0) { gptps_sched_close(s); return GPTPS_E_NOMEM; }

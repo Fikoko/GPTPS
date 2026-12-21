@@ -64,8 +64,14 @@ A plain `FAILED` is per-**attempt** and does NOT close the handle, so `it->start
 alone is not the test — an item whose attempt merely failed is still owed one, and so
 is one parked in `delayed`, whose `started` describes the attempt before. For an
 always-up `GPTPS_TASK_SERVICE` a `FINISHED` closes one run, not the instance, which is
-still owed the `FAILED`/`GPTPS_E_CANCELLED` its stop produces. `terminal_reported()` in
-`src/engine.c` is that rule in code; `tests/test_reconcile.c` enforces it.
+still owed the `FAILED`/`GPTPS_E_CANCELLED` its stop produces. The same goes for ABI
+2.12's set-aside runs: a `GPTPS_EV_SNOOZED` (a snooze or a preempt) ends a run, never the
+handle, and an outcome of `GPTPS_SNOOZE` or `GPTPS_PENDING` is non-terminal, so a path
+that ends a snoozed, preempted or pending item owes it its terminal event like any other.
+They are not exceptions to this rule. `terminal_reported()` in
+`src/engine.c` is that rule in code; `tests/test_reconcile.c` enforces it, and
+`tests/test_snooze.c`, `tests/test_complete.c` and `tests/test_preempt.c` hold the 2.12
+paths to it.
 
 The two documented exceptions are opt-in policies, not licence to add more: a
 `GPTPS_ON_FAILURE_REQUEUE` item stays open while it requeues (a THREADED shutdown closes
@@ -118,7 +124,12 @@ Two kinds of test are especially welcome, because they catch what unit tests do 
   order, so a change to the queue representation cannot silently reorder work.
 - **Complexity gates** — e.g. `tests/test_admission_perf.c` asserts on the *shape* of a
   curve (does doubling `n` double the time?) rather than an absolute rate, so it means
-  the same thing on a laptop and a loaded runner.
+  the same thing on a laptop and a loaded runner. Mind what doubling `n` also doubles: the
+  memory a run reaches. Once that passes a cache (a CI runner's last level is often
+  32 MB), linear code reads 3 or more. For a gate over large structures, compare the
+  same `n` in one structure and dealt over several instead (`tests/test_orch_perf.c`):
+  the memory is the same, and only the size of the structure each operation meets
+  differs.
 
 **Does the test notice when the code is wrong?** A test that passes against a broken
 build checks nothing. `tools/mutate.py` finds out: it breaks the code you changed, one
@@ -166,7 +177,8 @@ test that fails on a seed may have found a race - the job found one in `test_orc
 so read the seed's log before you exclude it.
 
 The code that reads files is fuzzed: the config parser, a config file's whole life
-(open, check, reload, save), the in-place save, and the durable queue's journal. The
+(open, check, reload, save), the in-place save, and the durable queue's journal - and
+so is the timer add-on's cron parser, which reads what a host may take from a user. The
 harnesses are in `tests/fuzz/`, and the inputs kept from fuzzing are in
 `tests/fuzz/corpus/<target>/`, which the `fuzz_corpus_*` tests replay in every build.
 To fuzz, with GCC or Clang:

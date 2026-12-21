@@ -867,7 +867,9 @@ typedef struct {
     size_t   struct_size;         /* the dashboard sets row_size instead; ignored */
     uint32_t flags;               /* GPTPS_TUI_SRC_ROW_* */
     char     name[GPTPS_TUI_SOURCE_NAME]; /* the task type; a gptps_tui_add_task label and hotkey
-                                   * for that name are shown with it. Cut at its last byte */
+                                   * for that name are shown with it (found by a hash of the
+                                   * name: O(name), whatever the number of entries). Cut at
+                                   * its last byte */
     uint64_t started, finished, failed, dead, dropped;
     uint64_t lat_n, lat_sum_ms, lat_max_ms;  /* avg ms and max ms (the source says what latency
                                    * it is: the stats adapter's is run time); lat_n 0: "--" */
@@ -998,7 +1000,8 @@ void gptps_tui_snapshot(gptps_tui *t);
  * with its task, status and why it failed (exit code or start error, and its stderr's
  * last line), and re-submitted ('r' all, 'e' the selected one) or discarded ('x' the
  * selected one, 'D' all). A re-submit the engine refuses keeps the item held, with the
- * reason. gptps_tui_close discards what is still held, with a WARN.
+ * reason, in its order; 'r' is one pass over what is held (O(held), not O(held^2)).
+ * gptps_tui_close discards what is still held, with a WARN.
  *
  * THE TERMINAL. The loop draws on the terminal's alternate screen and gives the main
  * screen back at quit. While it runs, SIGINT / SIGTERM / SIGHUP / SIGQUIT (Windows:

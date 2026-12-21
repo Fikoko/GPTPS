@@ -13,7 +13,10 @@
  *  3) a failure policy arrives too: a body that fails runs 1 + max_retries times, and
  *     the reply's status is the last attempt's under on_failure = drop;
  *  4) the async form carries them the same way;
- *  5) an undersized options struct is refused here, before anything is sent.
+ *  5) an undersized options struct is refused here, before anything is sent;
+ *  6) a gptps_submit_ext crosses whole (ABI 2.12): its tag reaches the worker's item -
+ *     the body echoes gptps_ctx_tag - and the flag in a plain gptps_submit_options,
+ *     which has no room for one, arrives as no tag.
  * POSIX only, like gptps_xport.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -45,6 +48,12 @@ static gptps_status bad_body(gptps_ctx *ctx, void *ud)
     n = (unsigned char)++g_runs;
     gptps_result_set(ctx, &n, 1);            /* a failure's result is not delivered; the count is in g_runs */
     return GPTPS_E_TASK;
+}
+static gptps_status tag_body(gptps_ctx *ctx, void *ud)
+{
+    uint64_t t = gptps_ctx_tag(ctx);
+    (void)ud;
+    return gptps_result_set(ctx, &t, sizeof t);
 }
 static gptps_status count_body(gptps_ctx *ctx, void *ud)
 {
@@ -85,7 +94,7 @@ static gptps_status send(gptps_xport *xp, const char *task, const gptps_submit_o
 
 int main(void)
 {
-    gptps_task_def tasks[3];
+    gptps_task_def tasks[4];
     gptps_config ecfg;
     gptps_xport_config cfg;
     gptps_xport *xp;
@@ -94,7 +103,7 @@ int main(void)
     int i;
 
     memset(tasks, 0, sizeof tasks);
-    for (i = 0; i < 3; ++i) {
+    for (i = 0; i < 4; ++i) {
         tasks[i].struct_size = sizeof tasks[i];
         tasks[i].default_cost.struct_size = sizeof tasks[i].default_cost;
         tasks[i].default_policy.struct_size = sizeof tasks[i].default_policy;
@@ -102,12 +111,13 @@ int main(void)
     tasks[0].name = "ok";    tasks[0].run = ok_body;
     tasks[1].name = "bad";   tasks[1].run = bad_body;    /* no retries by default */
     tasks[2].name = "count"; tasks[2].run = count_body;
+    tasks[3].name = "tag";   tasks[3].run = tag_body;
     memset(&ecfg, 0, sizeof ecfg);
     ecfg.struct_size = sizeof ecfg; ecfg.limits.struct_size = sizeof ecfg.limits;
     ecfg.limits.max_concurrent_tasks = 1; ecfg.limits.max_memory_bytes = 1024;
     memset(&cfg, 0, sizeof cfg);
     cfg.struct_size = sizeof cfg; cfg.nworkers = 1;    /* one worker: g_runs is one process's */
-    cfg.engine_cfg = &ecfg; cfg.tasks = tasks; cfg.ntasks = 3; cfg.child_init = child_init;
+    cfg.engine_cfg = &ecfg; cfg.tasks = tasks; cfg.ntasks = 4; cfg.child_init = child_init;
     xp = gptps_xport_open_ex(&cfg);
     CHECK(xp != NULL);
     if (!xp) return 1;
@@ -144,6 +154,29 @@ int main(void)
     {
         gptps_xport_reply r; memset(&r, 0, sizeof r); r.struct_size = sizeof r;
         CHECK(gptps_xport_submit_opts(xp, "ok", "x", 1, &o, &r) == GPTPS_E_INVAL);
+    }
+
+    /* 6) the tag */
+    {
+        gptps_submit_ext x;
+        gptps_xport_reply r;
+        uint64_t got = 1;
+        memset(&x, 0, sizeof x);
+        x.base.struct_size = sizeof x; x.base.flags = GPTPS_SUBMIT_TAG; x.tag = 0x5EED5EED5EEDull;
+        memset(&r, 0, sizeof r); r.struct_size = sizeof r;
+        CHECK(gptps_xport_submit_opts(xp, "tag", "x", 1, &x.base, &r) == GPTPS_OK);
+        CHECK(r.task_status == GPTPS_OK && r.result_len == sizeof got);
+        if (r.result_len == sizeof got) memcpy(&got, r.result, sizeof got);
+        CHECK(got == 0x5EED5EED5EEDull);
+        gptps_xport_result_free(&r);
+        memset(&o, 0, sizeof o);
+        o.struct_size = sizeof o; o.flags = GPTPS_SUBMIT_TAG;
+        memset(&r, 0, sizeof r); r.struct_size = sizeof r;
+        CHECK(gptps_xport_submit_opts(xp, "tag", "x", 1, &o, &r) == GPTPS_OK);
+        got = 1;
+        if (r.result_len == sizeof got) memcpy(&got, r.result, sizeof got);
+        CHECK(r.task_status == GPTPS_OK && got == 0);
+        gptps_xport_result_free(&r);
     }
 
     gptps_xport_close(xp);

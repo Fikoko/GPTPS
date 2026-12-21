@@ -218,14 +218,20 @@ jobs:
             dist/gptps_await.h
             dist/gptps_balance.c
             dist/gptps_balance.h
+            dist/gptps_dedup.c
+            dist/gptps_dedup.h
             dist/gptps_durable_queue.c
             dist/gptps_durable_queue.h
             dist/gptps_gpu_quota.c
             dist/gptps_gpu_quota.h
+            dist/gptps_keyed.c
+            dist/gptps_keyed.h
             dist/gptps_orch.c
             dist/gptps_orch.h
             dist/gptps_pool.c
             dist/gptps_pool.h
+            dist/gptps_ratelimit.c
+            dist/gptps_ratelimit.h
             dist/gptps_retry.c
             dist/gptps_retry.h
             dist/gptps_sched.c
@@ -238,5 +244,13 @@ jobs:
             dist/gptps_stats.h
             dist/gptps_statslog.c
             dist/gptps_statslog.h
+            dist/gptps_timer.c
+            dist/gptps_timer.h
             dist/gptps_xport.c
             dist/gptps_xport.h
+            dist/gptps_ledger.c
+            dist/gptps_ledger.h
+            dist/gptps_watchdog.c
+            dist/gptps_watchdog.h
+            dist/gptps_ring.c
+            dist/gptps_ring.h

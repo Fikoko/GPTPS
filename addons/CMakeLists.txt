@@ -13,7 +13,7 @@
 # two engines in one process. The dlopen tier is the supported way to get a binary
 # boundary, and it works precisely BECAUSE a plug-in links no core symbols at all.
 
-set(GPTPS_ADDON_ALL adapt await balance durable_queue gpu_quota orch pool remote retry sched stats statslog tui wasm_exec xport)
+set(GPTPS_ADDON_ALL adapt await balance dedup durable_queue gpu_quota keyed ledger orch pool ratelimit remote retry ring sched stats statslog timer tui wasm_exec watchdog xport)
 
 # GPTPS_ADDONS is the human knob; the per-add-on GPTPS_ADDON_<NAME> booleans are what
 # a distro packager scripts against. The list only sets their DEFAULTS.
@@ -116,8 +116,10 @@ endfunction()
 
 gptps_addon(adapt         SOURCE gptps_adapt.c         HEADER gptps_adapt.h         DESC "memory declarations from measured peaks")
 gptps_addon(await         SOURCE gptps_await.c         HEADER gptps_await.h         DESC "blocking wait(handle) on the observer seam")
+gptps_addon(dedup         SOURCE gptps_dedup.c         HEADER gptps_dedup.h         DESC "coalescing submit: one item per key, plus a recent window")
 gptps_addon(durable_queue SOURCE gptps_durable_queue.c HEADER gptps_durable_queue.h DESC "crash-durable submission journal")
 gptps_addon(gpu_quota     SOURCE gptps_gpu_quota.c     HEADER gptps_gpu_quota.h     DESC "named-resource admission quota")
+gptps_addon(keyed         SOURCE gptps_keyed.c         HEADER gptps_keyed.h         DESC "per-key concurrency limits and per-key ordered strands")
 gptps_addon(orch          SOURCE gptps_orch.c          HEADER gptps_orch.h          DESC "run-after / fan-in orchestration")
 gptps_addon(pool          SOURCE gptps_pool.c          HEADER gptps_pool.h          DESC "N-shard engine router (scale-up)")
 gptps_addon(balance       SOURCE gptps_balance.c       HEADER gptps_balance.h       DESC "late-binding load balancer above pool" REQUIRES pool)
@@ -134,6 +136,7 @@ gptps_addon(remote        SOURCE gptps_remote.c        HEADER gptps_remote.h    
 # tui is TTY-dependent at RUNTIME only - gptps_tui_run self-skips without a TTY, and
 # render/press are headless and unit-tested. It compiles everywhere (POSIX termios and
 # the Windows console are both handled inside the add-on), so there is nothing to gate.
+gptps_addon(ratelimit     SOURCE gptps_ratelimit.c     HEADER gptps_ratelimit.h     DESC "token-bucket rate limits per task, tag, key or engine")
 gptps_addon(retry         SOURCE gptps_retry.c         HEADER gptps_retry.h         DESC "retry rules by exit code: never, or after a wait")
 gptps_addon(sched         SOURCE gptps_sched.c         HEADER gptps_sched.h         DESC "EDF, aging and fair-share orderings; shed late work")
 gptps_addon(stats         SOURCE gptps_stats.c         HEADER gptps_stats.h         DESC "counters, gauges and latency on the observer seam")
@@ -146,8 +149,17 @@ if(TARGET gptps_statslog)
     endif()
     target_link_libraries(gptps_statslog PUBLIC gptps_stats)
 endif()
+# timer runs one thread of its own when the host asks (gptps_timer_start): pthreads on
+# POSIX, _beginthreadex on Windows, so it builds everywhere the core does.
+gptps_addon(timer         SOURCE gptps_timer.c         HEADER gptps_timer.h         DESC "interval and cron schedules, submitted ahead with a start time")
 gptps_addon(tui           SOURCE gptps_tui.c           HEADER gptps_tui.h           DESC "real-time terminal dashboard")
 gptps_addon(wasm_exec     SOURCE gptps_wasm_exec.c     HEADER gptps_wasm_exec.h     DESC "module-as-task, pluggable runtime")
 gptps_addon(xport         SOURCE gptps_xport.c         HEADER gptps_xport.h         DESC "worker processes, each with its own engine (scale-out; POSIX)" POSIX_ONLY)
+gptps_addon(ledger        SOURCE gptps_ledger.c        HEADER gptps_ledger.h        DESC "bounded handle -> state table: lookup, predicate search, bulk cancel")
+gptps_addon(watchdog      SOURCE gptps_watchdog.c      HEADER gptps_watchdog.h      DESC "cancel or requeue runs that stopped beating (heartbeats, ABI 2.12 progress)")
+
+# ring is plain C99 with no lock, thread or platform call: an interrupt handler or a
+# real-time thread pushes into it, so it builds everywhere, the freestanding port too.
+gptps_addon(ring          SOURCE gptps_ring.c          HEADER gptps_ring.h          DESC "wait-free intake: ISR / real-time producers into lock-free lanes")
 
 set(GPTPS_BUILT_ADDONS "${_built}" PARENT_SCOPE)

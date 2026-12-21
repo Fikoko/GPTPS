@@ -54,6 +54,9 @@ typedef struct {
     uint64_t  deferred;  /* the apply that put it off, to retry after other keys (engine.c,
                           * cfg_apply: its mark); 0 = not deferred */
     int       big;       /* an integer past LLONG_MAX: only its text holds it */
+    size_t    sl, kl;    /* strlen(section), strlen(key): a comparison of a dotted key
+                          * against an entry is O(1) when the lengths differ */
+    uint32_t  h;         /* gptps_hash_bytes of the dotted key: section "." key */
 } toml_entry;
 
 typedef struct {
@@ -68,6 +71,13 @@ struct gptps_toml {
     size_t      ntb, captb;
     char       *path;
     int         oom;     /* a line failed because memory ran out, not because of its text */
+    /* The entries by dotted key, open addressing at a load of at most 1/2: each slot
+     * holds an entry's index + 1, 0 when empty. The "set twice" check looked every
+     * key up among all the ones before it - a file of E keys parsed in O(E^2), 16k
+     * keys in 0.7 s and a generated file of a million in hours - and so did each
+     * lookup after the parse. Entries are never removed, so neither is a slot. */
+    size_t     *ix;
+    size_t      ixcap;
 };
 
 /* A settings file is kilobytes. The cap exists because fopen() on a DIRECTORY
@@ -213,28 +223,79 @@ static int fail(char *errbuf, size_t errlen, const char *path, int line, const c
     return -1;
 }
 
-static const toml_entry *find(const gptps_toml *t, const char *section, const char *key)
+uint32_t gptps_hash_bytes(uint32_t h, const char *s, size_t n)
 {
-    size_t k;
-    for (k = 0; k < t->n; ++k)
-        if (strcmp(t->e[k].section, section) == 0 && strcmp(t->e[k].key, key) == 0)
-            return &t->e[k];
+    size_t i;
+    for (i = 0; i < n; ++i) { h ^= (unsigned char)s[i]; h *= 16777619u; }
+    return h;
+}
+
+/* An entry's dotted key's hash, from its parts. */
+static uint32_t dotted_hash(const char *section, size_t sl, const char *key, size_t kl)
+{
+    uint32_t h = gptps_hash_bytes(GPTPS_HASH_SEED, section, sl);
+    if (sl) h = gptps_hash_bytes(h, ".", 1);
+    return gptps_hash_bytes(h, key, kl);
+}
+
+/* Whether the entry's dotted key - section "." key, or the key alone at the top
+ * level - is s[0..n). */
+static int dotted_is(const toml_entry *e, const char *s, size_t n)
+{
+    if (!e->sl) return e->kl == n && memcmp(e->key, s, n) == 0;
+    return e->sl + 1 + e->kl == n && memcmp(e->section, s, e->sl) == 0 && s[e->sl] == '.' &&
+           memcmp(e->key, s + e->sl + 1, e->kl) == 0;
+}
+
+/* The entry whose section + "." + key is `dotted` (see gptps_toml_find_dotted):
+ * expected O(L) through the index. */
+static const toml_entry *find_dotted(const gptps_toml *t, const char *dotted)
+{
+    size_t i, dl = strlen(dotted);
+    uint32_t h;
+    if (!t->ix) return NULL;
+    h = gptps_hash_bytes(GPTPS_HASH_SEED, dotted, dl);
+    for (i = (size_t)h & (t->ixcap - 1); t->ix[i]; i = (i + 1) & (t->ixcap - 1)) {
+        const toml_entry *e = &t->e[t->ix[i] - 1];
+        if (e->h == h && dotted_is(e, dotted, dl)) return e;
+    }
     return NULL;
 }
 
-/* The entry whose section + "." + key is `dotted` (see gptps_toml_find_dotted). */
-static const toml_entry *find_dotted(const gptps_toml *t, const char *dotted)
+/* The entry with exactly this section and key. One dotted key has one entry at most
+ * (the "set twice" check), so the probe ends at the first whose dotted key matches:
+ * [a] "b.c" is not section a.b, key c. */
+static const toml_entry *find(const gptps_toml *t, const char *section, const char *key)
 {
-    size_t k, dl = strlen(dotted);
-    for (k = 0; k < t->n; ++k) {
-        const toml_entry *e = &t->e[k];
-        size_t sl = strlen(e->section), kl = strlen(e->key);
-        if (sl == 0) { if (kl == dl && memcmp(e->key, dotted, dl) == 0) return e; continue; }
-        if (sl + 1 + kl == dl && memcmp(e->section, dotted, sl) == 0 && dotted[sl] == '.' &&
-            memcmp(e->key, dotted + sl + 1, kl) == 0)
+    size_t i, sl = strlen(section), kl = strlen(key);
+    uint32_t h;
+    if (!t->ix) return NULL;
+    h = dotted_hash(section, sl, key, kl);
+    for (i = (size_t)h & (t->ixcap - 1); t->ix[i]; i = (i + 1) & (t->ixcap - 1)) {
+        const toml_entry *e = &t->e[t->ix[i] - 1];
+        if (e->h == h && e->sl == sl && e->kl == kl && memcmp(e->section, section, sl) == 0 &&
+            memcmp(e->key, key, kl) == 0)
             return e;
     }
     return NULL;
+}
+
+/* Room in the index for one more entry; -1 out of memory. */
+static int ix_reserve(struct gptps_toml *t)
+{
+    size_t cap, k, i;
+    size_t *nx;
+    if (2 * (t->n + 1) <= t->ixcap) return 0;
+    cap = t->ixcap ? t->ixcap * 2 : 64;
+    nx = (size_t *)gptps_calloc(cap, sizeof *nx);
+    if (!nx) return -1;
+    for (k = 0; k < t->n; ++k) {
+        for (i = (size_t)t->e[k].h & (cap - 1); nx[i]; i = (i + 1) & (cap - 1)) { }
+        nx[i] = k + 1;
+    }
+    gptps_free(t->ix);
+    t->ix = nx; t->ixcap = cap;
+    return 0;
 }
 
 static toml_entry *push(struct gptps_toml *t)
@@ -373,10 +434,17 @@ static int parse_dotted_value(struct gptps_toml *t, const char *section, const c
                     "true or false, or a [\"list\"]", dotted, val, val);
     }
 
-    if (!(tmp.section = dupn(section, strlen(section))) || !(tmp.key = dupn(key, strlen(key))) ||
-        !(e = push(t)))
+    tmp.sl = strlen(section); tmp.kl = strlen(key);
+    tmp.h = dotted_hash(section, tmp.sl, key, tmp.kl);
+    if (!(tmp.section = dupn(section, tmp.sl)) || !(tmp.key = dupn(key, tmp.kl)) ||
+        ix_reserve(t) != 0 || !(e = push(t)))
         goto oom;
     *e = tmp;
+    {
+        size_t i;
+        for (i = (size_t)tmp.h & (t->ixcap - 1); t->ix[i]; i = (i + 1) & (t->ixcap - 1)) { }
+        t->ix[i] = t->n;                    /* push made it entry n - 1 */
+    }
     return 0;
 
 oom:
@@ -806,7 +874,7 @@ void gptps_toml_free(gptps_toml *t)
     if (!t) return;
     for (k = 0; k < t->n; ++k) entry_free(&t->e[k]);
     for (k = 0; k < t->ntb; ++k) gptps_free(t->tb[k].name);
-    gptps_free(t->e); gptps_free(t->tb); gptps_free(t->path); gptps_free(t);
+    gptps_free(t->e); gptps_free(t->tb); gptps_free(t->path); gptps_free(t->ix); gptps_free(t);
 }
 
 int gptps_toml_int(const gptps_toml *t, const char *section, const char *key, long long *out)
@@ -883,16 +951,20 @@ void gptps_toml_dotted_at(const gptps_toml *t, size_t i, char *buf, size_t cap)
  * tasks.render.gpuq.units. -1 when no entry is that key. */
 long gptps_toml_find_dotted(const gptps_toml *t, const char *dotted)
 {
-    size_t k, dl;
+    const toml_entry *e;
     if (!t || !dotted) return -1;
-    dl = strlen(dotted);
-    for (k = 0; k < t->n; ++k) {
-        const toml_entry *e = &t->e[k];
-        size_t sl = strlen(e->section), kl = strlen(e->key);
-        if (sl == 0) { if (kl == dl && memcmp(e->key, dotted, dl) == 0) return (long)k; continue; }
-        if (sl + 1 + kl == dl && memcmp(e->section, dotted, sl) == 0 && dotted[sl] == '.' &&
-            memcmp(e->key, dotted + sl + 1, kl) == 0)
-            return (long)k;
-    }
-    return -1;
+    e = find_dotted(t, dotted);
+    return e ? (long)(e - t->e) : -1;
+}
+
+int gptps_toml_dotted_begins(const gptps_toml *t, size_t i, const char *s, size_t n)
+{
+    const toml_entry *e = &t->e[i];
+    size_t a;
+    if ((e->sl ? e->sl + 1 + e->kl : e->kl) < n) return 0;
+    if (!e->sl) return memcmp(e->key, s, n) == 0;
+    a = n < e->sl ? n : e->sl;
+    if (memcmp(e->section, s, a) != 0) return 0;
+    if (n <= e->sl) return 1;
+    return s[e->sl] == '.' && memcmp(e->key, s + e->sl + 1, n - e->sl - 1) == 0;
 }

@@ -3,16 +3,25 @@
 /*
  * gptps_await.c - blocking wait on a handle (see gptps_await.h).
  *
- * Structure: one observer, one lock, one condvar broadcast on every terminal event.
+ * Structure: one observer, one lock, and a condvar PER BLOCKED THREAD, signalled only
+ * when that thread's answer arrives.
  *
  * Two collections, and the split is the whole design:
- *   waiters - threads currently blocked in gptps_await_wait, keyed by handle. A
- *             terminal event for a waited-on handle is delivered STRAIGHT into the
- *             waiter's slot and never touches the ring.
+ *   waiters - threads currently blocked in gptps_await_wait, hashed by handle into a
+ *             fixed array of buckets. A terminal event for a waited-on handle is
+ *             delivered STRAIGHT into the waiter's slot and never touches the ring.
  *   ring    - a bounded FIFO of completions nobody was waiting for yet. This is what
  *             closes the submit/finish race: in THREADED mode an item can finish
  *             before gptps_submit hands its handle back, so the completion has to
  *             land somewhere claimable. Oldest is evicted when full.
+ *
+ * Delivery is O(1 + W/AWAIT_BUCKETS) for W blocked threads, and wakes one thread. It
+ * used to walk one list of every waiter and BROADCAST one shared condvar, so each
+ * terminal event woke all W threads to re-check and sleep again: W waiters on W
+ * items cost O(W^2) wake-ups (tests/test_await_unit.c counts them). The condvars live
+ * in the waiters, on their threads' stacks, so this still allocates nothing per wait.
+ * gptps_await_quiesce waiters are the same: each has its own condvar and target, and
+ * the observer looks at them only when the count reaches the lowest target.
  *
  * Lock order: aw->mu is a LEAF. Nothing here calls back into the engine while
  * holding it - the observer fires with the engine lock released, and we never
@@ -28,6 +37,9 @@
 #include <string.h>
 
 #define AWAIT_DEFAULT_CAP 256u
+/* Buckets for blocked waiters: a power of two. Waiters are threads, so a handful is the
+ * common case and 64 keeps even a few hundred at a few per bucket, in 64 pointers. */
+#define AWAIT_BUCKETS     64u
 
 typedef struct {
     gptps_handle h;
@@ -42,18 +54,32 @@ typedef struct waiter {
     gptps_status   status;
     void          *result;
     size_t         len;
-    struct waiter *next;
+    apx_cond       cv;        /* this thread's own: signalled for its handle only */
+    struct waiter *next, *prev;   /* its bucket's chain; unlinked in O(1) */
 } waiter;
+
+typedef struct qwaiter {
+    unsigned long   n;        /* wake when seen >= n */
+    apx_cond        cv;
+    struct qwaiter *next, *prev;
+} qwaiter;
 
 struct gptps_await {
     apx_mutex     mu;
-    apx_cond      cv;
-    waiter       *waiters;    /* intrusive list of blocked callers */
+    waiter       *wb[AWAIT_BUCKETS];   /* blocked gptps_await_wait callers, by handle */
+    qwaiter      *qw;         /* blocked gptps_await_quiesce callers */
+    unsigned long qmin;       /* no qw target is below this (may be stale low: see await_obs) */
     completion   *ring;       /* bounded retention of unclaimed completions */
     size_t        cap, head, n;
     unsigned long seen;       /* total terminal events observed */
-    unsigned      nblocked;   /* threads inside a cond wait (see await_obs) */
 };
+
+static size_t bucket_of(gptps_handle h)
+{
+    uint64_t x = (uint64_t)h;
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33;
+    return (size_t)(x & (AWAIT_BUCKETS - 1u));
+}
 
 /* Is this event the LAST one this handle will ever produce?
  *
@@ -145,7 +171,7 @@ static void await_obs(const gptps_event *ev, void *ud)
     apx_mutex_lock(&aw->mu);
     aw->seen += 1;
 
-    for (w = aw->waiters; w; w = w->next) {
+    for (w = aw->wb[bucket_of(ev->handle)]; w; w = w->next) {
         if (w->h != ev->handle || w->done) continue;
         /* Copy the result HERE. gptps_event.result is valid only for the duration
          * of this callback - handing the pointer to a waiter that wakes later would
@@ -154,22 +180,27 @@ static void await_obs(const gptps_event *ev, void *ud)
         w->len    = w->result ? ev->result_len : 0;
         w->status = ev->status;
         w->done   = 1;
+        apx_cond_signal(&w->cv);     /* the one thread this answers; it waits on mu */
         delivered = 1;
         break;                       /* exactly one terminal event per handle */
     }
     if (!delivered)
         ring_push(aw, ev->handle, ev->status, ev->result, ev->result_len);
 
-    /* Broadcast, not signal: waiters are keyed by handle, so the thread this event
-     * concerns is not necessarily the one a signal would wake - and
-     * gptps_await_quiesce waits on the same condvar for a different predicate again.
-     *
-     * Only when somebody is actually blocked, though. This observer is on the hot
-     * path - it runs once per terminal event, i.e. once per completed task - and a
-     * broadcast to an empty condvar is pure overhead paid by every item in the run.
-     * nblocked is maintained under the same lock, so the test cannot race: a thread
-     * that increments it does so before releasing the lock to wait. */
-    if (aw->nblocked) apx_cond_broadcast(&aw->cv);
+    /* Quiesce waiters only once the count reaches the lowest target. The walk wakes
+     * every one it satisfies and recomputes the lowest target of the rest. A waiter
+     * that timed out leaves qmin as it was, possibly too low, which costs one early
+     * walk that corrects it - never a missed wake, since qmin is never above a live
+     * target. */
+    if (aw->qw && aw->seen >= aw->qmin) {
+        qwaiter *q;
+        unsigned long lo = (unsigned long)-1;
+        for (q = aw->qw; q; q = q->next) {
+            if (q->n <= aw->seen) apx_cond_signal(&q->cv);
+            else if (q->n < lo)   lo = q->n;
+        }
+        aw->qmin = lo;
+    }
     apx_mutex_unlock(&aw->mu);
 }
 
@@ -184,11 +215,10 @@ gptps_await *gptps_await_install_ex(gptps *e, size_t cap)
     aw->ring = (completion *)calloc(cap, sizeof *aw->ring);
     if (!aw->ring) { free(aw); return NULL; }
     aw->cap = cap;
+    aw->qmin = (unsigned long)-1;
     apx_mutex_init(&aw->mu);
-    apx_cond_init(&aw->cv);
 
     if (gptps_register_observer(e, await_obs, aw) != GPTPS_OK) {
-        apx_cond_destroy(&aw->cv);
         apx_mutex_destroy(&aw->mu);
         free(aw->ring); free(aw);
         return NULL;
@@ -202,7 +232,7 @@ gptps_status gptps_await_wait(gptps_await *aw, gptps_handle h, unsigned timeout_
                               void **out_result, size_t *out_len,
                               gptps_status *out_status)
 {
-    waiter w, **pp;
+    waiter w, **head;
     gptps_status task_st = GPTPS_OK;
     void *res = NULL;
     size_t len = 0;
@@ -226,31 +256,34 @@ gptps_status gptps_await_wait(gptps_await *aw, gptps_handle h, unsigned timeout_
     }
     if (timeout_ms == 0) { apx_mutex_unlock(&aw->mu); return GPTPS_E_TIMEOUT; }
 
-    /* Register interest, then block. The waiter lives on THIS thread's stack: it is
-     * linked while the lock is held and unlinked before we return, so the observer
-     * can only ever see it inside that window. No allocation, so no failure path. */
+    /* Register interest, then block. The waiter, condvar included, lives on THIS
+     * thread's stack: it is linked while the lock is held and unlinked before we
+     * return, so the observer can only ever see it inside that window. No allocation,
+     * so no failure path. Pushed at its bucket's head: of two waits on one handle the
+     * later one gets the event, as when this was one list. */
     memset(&w, 0, sizeof w);
     w.h = h;
-    w.next = aw->waiters;
-    aw->waiters = &w;
+    apx_cond_init(&w.cv);
+    head = &aw->wb[bucket_of(h)];
+    w.next = *head;
+    if (w.next) w.next->prev = &w;
+    *head = &w;
 
     deadline = gptps_now_ms(NULL) + (uint64_t)timeout_ms;
-    aw->nblocked += 1;
     while (!w.done) {
         uint64_t now = gptps_now_ms(NULL);
         if (now >= deadline) break;
-        /* Re-checked in a loop because apx_cond_wait_ms may wake spuriously, and
-         * because a broadcast wakes every waiter regardless of handle. */
-        apx_cond_wait_ms(&aw->cv, &aw->mu, (unsigned)(deadline - now));
+        /* Re-checked in a loop because apx_cond_wait_ms may wake spuriously. */
+        apx_cond_wait_ms(&w.cv, &aw->mu, (unsigned)(deadline - now));
     }
-    aw->nblocked -= 1;
 
-    for (pp = &aw->waiters; *pp; pp = &(*pp)->next)
-        if (*pp == &w) { *pp = w.next; break; }
+    if (w.prev) w.prev->next = w.next; else *head = w.next;
+    if (w.next) w.next->prev = w.prev;
 
     got = w.done;
     task_st = w.status; res = w.result; len = w.len;
     apx_mutex_unlock(&aw->mu);
+    apx_cond_destroy(&w.cv);
 
     if (!got) return GPTPS_E_TIMEOUT;
     if (out_status) *out_status = task_st;
@@ -273,19 +306,31 @@ gptps_status gptps_await_quiesce(gptps_await *aw, unsigned long n, unsigned time
 {
     uint64_t deadline;
     int ok;
+    qwaiter q;
     if (!aw) return GPTPS_E_INVAL;
 
     apx_mutex_lock(&aw->mu);
+    if (aw->seen >= n) { apx_mutex_unlock(&aw->mu); return GPTPS_OK; }
+    /* On this stack, like a wait's waiter, and woken only when the count reaches n. */
+    memset(&q, 0, sizeof q);
+    q.n = n;
+    apx_cond_init(&q.cv);
+    q.next = aw->qw;
+    if (q.next) q.next->prev = &q;
+    aw->qw = &q;
+    if (n < aw->qmin) aw->qmin = n;
     deadline = gptps_now_ms(NULL) + (uint64_t)timeout_ms;
-    aw->nblocked += 1;
     while (aw->seen < n) {
         uint64_t now = gptps_now_ms(NULL);
         if (now >= deadline) break;
-        apx_cond_wait_ms(&aw->cv, &aw->mu, (unsigned)(deadline - now));
+        apx_cond_wait_ms(&q.cv, &aw->mu, (unsigned)(deadline - now));
     }
-    aw->nblocked -= 1;
+    if (q.prev) q.prev->next = q.next; else aw->qw = q.next;
+    if (q.next) q.next->prev = q.prev;
+    if (!aw->qw) aw->qmin = (unsigned long)-1;
     ok = (aw->seen >= n);
     apx_mutex_unlock(&aw->mu);
+    apx_cond_destroy(&q.cv);
     return ok ? GPTPS_OK : GPTPS_E_TIMEOUT;
 }
 
@@ -304,7 +349,6 @@ void gptps_await_close(gptps_await *aw)
      * so there is nothing to clean up. */
     for (i = 0; i < aw->n; ++i) free(aw->ring[(aw->head + i) % aw->cap].result);
     free(aw->ring);
-    apx_cond_destroy(&aw->cv);
     apx_mutex_destroy(&aw->mu);
     free(aw);
 }

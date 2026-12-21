@@ -112,18 +112,36 @@
  * now, and a shed-late constraint (addons/gptps_sched) can then refuse it. Moving the
  * wall clock between the two runs moves the due time with it.
  *
- * Body, little-endian, 40 bytes; a reader takes the first 40 of a longer one, so a
+ * A start time (GPTPS_SUBMIT_NOT_BEFORE, ABI 2.12) is journaled the same way, on the
+ * wall clock: a record recovered before its start waits for what is left of it, and
+ * one whose start passed while the host was down starts at once.
+ *
+ * A tag (GPTPS_SUBMIT_TAG, ABI 2.12) is journaled as given: it is the host's opaque
+ * value, not a time, so a recovered record carries the same one - and a host that keys
+ * its own tables on tags finds its recovered work under them.
+ *
+ * Body, little-endian, 56 bytes; a reader takes the first 40 of a longer one, so a
  * later version may append:
  *   [u32 flags][i32 priority][u32 timeout_s][u32 max_retries][u32 backoff_s]
- *   [u32 on_failure][u32 timeout_ms][u32 reserved = 0][u64 due, wall-clock ms] */
-#define DQ_OPTS_LEN   40u
-#define DQ_OPTS_KNOWN (GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_POLICY | GPTPS_SUBMIT_TIMEOUT_MS | GPTPS_SUBMIT_DEADLINE)
+ *   [u32 on_failure][u32 timeout_ms][u32 reserved = 0][u64 due, wall-clock ms]
+ *   [u64 start, wall-clock ms]  (since ABI 2.12; a 40-byte body has no start)
+ *   [u64 tag]                   (since ABI 2.12; a body shorter than 56 has none)
+ * A build from before the start or the tag was journaled reads what it knows and masks
+ * the flags it does not, so it recovers the record to start at once, untagged, rather
+ * than misread it. */
+#define DQ_OPTS_LEN   40u         /* the least a reader takes */
+#define DQ_OPTS_START 48u         /* a body this long carries the start */
+#define DQ_OPTS_OUT   56u         /* what this build writes: with the tag */
+#define DQ_OPTS_KNOWN (GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_POLICY | GPTPS_SUBMIT_TIMEOUT_MS | \
+                       GPTPS_SUBMIT_DEADLINE | GPTPS_SUBMIT_NOT_BEFORE | GPTPS_SUBMIT_TAG)
 typedef struct {
     uint32_t flags;           /* GPTPS_SUBMIT_* this record applies; 0 = no options */
     int32_t  priority;
     uint32_t timeout_s, max_retries, backoff_s, on_failure;
     uint32_t timeout_ms;
     uint64_t due_wall_ms;     /* GPTPS_SUBMIT_DEADLINE: when it is due, wall clock */
+    uint64_t start_wall_ms;   /* GPTPS_SUBMIT_NOT_BEFORE: when it may start, wall clock */
+    uint64_t tag;             /* GPTPS_SUBMIT_TAG: as given */
 } dq_opts;
 
 typedef struct {
@@ -177,6 +195,7 @@ struct gptps_dq {
     size_t          pending;   /* count of open recs: not done, not quarantined, not committing */
     dq_rec         *recs;
     size_t          n, cap;
+    size_t          ndone;     /* entries of recs that are done (see drop_done) */
     dq_slot        *slots;     /* handle -> seq of an OPEN record with a handle this run */
     size_t          nslots, live, dead, reserved;
     uint64_t        trial;     /* seq of the suspect resubmitted alone right now, or 0 */
@@ -184,6 +203,8 @@ struct gptps_dq {
     void           *resub_ud;
     apx_mutex       jmu;       /* the journal - see "journal writes and group commit" */
     FILE           *fp;        /* JMU: append handle */
+    apx_off         wpos;      /* JMU: where fp's next record lands; -1: not known (see
+                                * "where the journal ends") */
     int             broken;    /* JMU: nothing more is written - see "a broken queue" */
     int             broke_note;   /* JMU: it broke, and nobody has warned of it yet */
     apx_mutex       smu;       /* the group commit below */
@@ -249,13 +270,26 @@ static void opts_take(dq_opts *o, const gptps_submit_options *in, uint64_t now_w
     o->timeout_ms  = in->timeout_ms;
     if (o->flags & GPTPS_SUBMIT_DEADLINE)   /* saturate: a huge "due in" stays latest */
         o->due_wall_ms = (in->deadline_in_ms > UINT64_MAX - now_wall) ? UINT64_MAX : now_wall + in->deadline_in_ms;
+    /* The start lives in a gptps_submit_ext, which begins with `in`: only a struct_size
+     * that covers it says the caller's struct is one (see gptps_submit_ext). */
+    if (in->struct_size < offsetof(gptps_submit_ext, not_before_in_ms) + sizeof(uint64_t))
+        o->flags &= ~(uint32_t)GPTPS_SUBMIT_NOT_BEFORE;
+    if (o->flags & GPTPS_SUBMIT_NOT_BEFORE) {
+        uint64_t nb = ((const gptps_submit_ext *)(const void *)in)->not_before_in_ms;
+        o->start_wall_ms = (nb > UINT64_MAX - now_wall) ? UINT64_MAX : now_wall + nb;
+    }
+    if (in->struct_size < offsetof(gptps_submit_ext, tag) + sizeof(uint64_t))
+        o->flags &= ~(uint32_t)GPTPS_SUBMIT_TAG;
+    if (o->flags & GPTPS_SUBMIT_TAG) o->tag = ((const gptps_submit_ext *)(const void *)in)->tag;
 }
 
-/* Back into the engine's form, against the wall clock of THIS run. */
-static void opts_give(const dq_opts *o, gptps_submit_options *out, uint64_t now_wall)
+/* Back into the engine's form, against the wall clock of THIS run. A gptps_submit_ext,
+ * so a start comes back with the rest; pass &out->base. */
+static void opts_give(const dq_opts *o, gptps_submit_ext *ext, uint64_t now_wall)
 {
-    memset(out, 0, sizeof *out);
-    out->struct_size = sizeof *out;
+    gptps_submit_options *out = &ext->base;
+    memset(ext, 0, sizeof *ext);
+    out->struct_size = sizeof *ext;
     out->flags       = o->flags;
     out->priority    = o->priority;
     out->policy.struct_size            = sizeof out->policy;
@@ -265,6 +299,8 @@ static void opts_give(const dq_opts *o, gptps_submit_options *out, uint64_t now_
     out->policy.on_failure             = (gptps_on_failure)o->on_failure;
     out->timeout_ms  = o->timeout_ms;
     out->deadline_in_ms = (o->due_wall_ms > now_wall) ? o->due_wall_ms - now_wall : 0u;   /* late: due now */
+    ext->not_before_in_ms = (o->start_wall_ms > now_wall) ? o->start_wall_ms - now_wall : 0u; /* passed: now */
+    ext->tag = o->tag;
 }
 
 static void opts_encode(unsigned char *b, const dq_opts *o)
@@ -273,15 +309,25 @@ static void opts_encode(unsigned char *b, const dq_opts *o)
     put32(b + 8, o->timeout_s); put32(b + 12, o->max_retries); put32(b + 16, o->backoff_s);
     put32(b + 20, o->on_failure); put32(b + 24, o->timeout_ms); put32(b + 28, 0);
     put64(b + 32, o->due_wall_ms);
+    put64(b + 40, o->start_wall_ms);
+    put64(b + 48, o->tag);
 }
 
-static void opts_decode(dq_opts *o, const unsigned char *b)
+/* `n` >= DQ_OPTS_LEN: the body's length, which says whether it carries a start and a
+ * tag. */
+static void opts_decode(dq_opts *o, const unsigned char *b, size_t n)
 {
     o->flags = get32(b) & DQ_OPTS_KNOWN;   /* a later version's flags: not ours to apply */
     o->priority = (int32_t)get32(b + 4);
     o->timeout_s = get32(b + 8); o->max_retries = get32(b + 12); o->backoff_s = get32(b + 16);
     o->on_failure = get32(b + 20); o->timeout_ms = get32(b + 24);
     o->due_wall_ms = get64(b + 32);
+    o->start_wall_ms = 0;
+    if (n >= DQ_OPTS_START) o->start_wall_ms = get64(b + 40);
+    else o->flags &= ~(uint32_t)GPTPS_SUBMIT_NOT_BEFORE;   /* a flag with no start behind it */
+    o->tag = 0;
+    if (n >= DQ_OPTS_OUT) o->tag = get64(b + 48);
+    else o->flags &= ~(uint32_t)GPTPS_SUBMIT_TAG;          /* likewise, no tag behind it */
 }
 
 /* fsync the directory holding `path` so a rename of a file in it is durable. */
@@ -309,42 +355,66 @@ static int write_file_header(FILE *f)   /* 0 on success */
     return fwrite(h, 1, sizeof h, f) == sizeof h ? 0 : -1;
 }
 
-/* Append one record. Returns 0 on success. Does not flush/fsync.
+/* Append one record. Returns 0 on success. Does not flush/fsync. On success, and with
+ * `pos` holding a known offset (>= 0), *pos moves past the record (see "where the
+ * journal ends").
  *
  * The size bounds are enforced HERE, on the write side, because they are the
  * reader's bounds: replay() treats nlen > DQ_MAX_NAME or plen > DQ_MAX_PAYLOAD as
  * damage, which would cost this record AND, at the end of the file, every valid
  * record appended after it. Making the writer's contract the reader's contract by
  * construction is what keeps the "a partial tail never corrupts state" invariant
- * true; a caller-side check alone regresses the moment a new caller appears. */
+ * true; a caller-side check alone regresses the moment a new caller appears.
+ *
+ * It allocates nothing. It used to build each record in a malloc'd buffer: a copy of
+ * the whole payload (up to 256 MiB) for a 'P', and a 24-byte malloc and free for every
+ * marker - two per task, on the engine's worker threads under dq->mu, where a failed
+ * malloc also lost the marker. A record that fits DQ_REC_STACK bytes - every marker,
+ * an 'O', a 'K', most small 'P's - is built on the stack and written with one fwrite,
+ * as before; a larger one is streamed in its parts, header, name, payload, checksum,
+ * with the checksum carried across them (FNV-1a is a running hash, so it is the same
+ * value). The bytes in the file are identical either way. A crash between the parts
+ * leaves the same torn tail a crash inside one fwrite does, and replay drops it. */
+#define DQ_REC_STACK 256u
 static int write_record(FILE *f, char type, uint64_t seq,
-                        const char *name, const void *payload, size_t plen)
+                        const char *name, const void *payload, size_t plen, apx_off *pos)
 {
     size_t nl = name ? strlen(name) : 0;
     uint16_t nlen;
     size_t total;
-    unsigned char *buf;
+    unsigned char buf[DQ_REC_STACK];
+    unsigned char tail[4];
     uint32_t crc;
-    size_t w;
+    int ok;
     if (!f) return -1;
     if (nl > DQ_MAX_NAME || plen > DQ_MAX_PAYLOAD) return -1; /* replay would call it torn */
-    if (plen && !payload) return -1;   /* a failed dup_mem: would memcpy from NULL */
+    if (plen && !payload) return -1;   /* a failed dup_mem: would read from NULL */
     nlen = (uint16_t)nl;
     total = DQ_RHDR_LEN + nlen + plen + 4;
-    buf = (unsigned char *)malloc(total);
-    if (!buf) return -1;
     put32(buf, DQ_REC_MAGIC);
     buf[4] = (unsigned char)type; buf[5] = 0;
     put16(buf + 6, nlen);
     put32(buf + 8, (uint32_t)plen);
     put64(buf + 12, seq);
-    if (nlen) memcpy(buf + DQ_RHDR_LEN, name, nlen);
-    if (plen) memcpy(buf + DQ_RHDR_LEN + nlen, payload, plen);
-    crc = fnv(buf, DQ_RHDR_LEN + nlen + plen, DQ_FNV_SEED);
-    put32(buf + DQ_RHDR_LEN + nlen + plen, crc);
-    w = fwrite(buf, 1, total, f);
-    free(buf);
-    return (w == total) ? 0 : -1;
+    if (total <= sizeof buf) {
+        if (nlen) memcpy(buf + DQ_RHDR_LEN, name, nlen);
+        if (plen) memcpy(buf + DQ_RHDR_LEN + nlen, payload, plen);
+        crc = fnv(buf, DQ_RHDR_LEN + nlen + plen, DQ_FNV_SEED);
+        put32(buf + DQ_RHDR_LEN + nlen + plen, crc);
+        ok = fwrite(buf, 1, total, f) == total;
+    } else {
+        crc = fnv(buf, DQ_RHDR_LEN, DQ_FNV_SEED);
+        crc = fnv(name, nlen, crc);
+        crc = fnv(payload, plen, crc);
+        put32(tail, crc);
+        ok = fwrite(buf, 1, DQ_RHDR_LEN, f) == DQ_RHDR_LEN &&
+             (!nlen || fwrite(name, 1, nlen, f) == nlen) &&
+             (!plen || fwrite(payload, 1, plen, f) == plen) &&
+             fwrite(tail, 1, sizeof tail, f) == sizeof tail;
+    }
+    if (!ok) return -1;
+    if (pos && *pos >= 0) *pos += (apx_off)total;
+    return 0;
 }
 
 /* Roll `f` back to `start` bytes and clear stdio's sticky error flag. Returns 0 once
@@ -462,19 +532,57 @@ static void warn_if_broke(gptps_dq *dq)
     gptps_log(NULL, GPTPS_LOG_ERROR, msg);
 }
 
+/* ---- where the journal ends ----
+ *
+ * Every write needs the offset it starts at - the point a failed write is cut back to -
+ * and a durable one the offset it ends at, for the group commit. Both used to be read
+ * from the stream: an fseek to the end and an ftell before every write, and another
+ * ftell after a durable one. On a marker, which is two per task on the engine's worker
+ * threads under dq->mu, that was two or three system calls to make one write.
+ *
+ * The queue is the journal's only writer, and fp is an append stream, so the end moves
+ * only by what this file writes or cuts: wpos tracks it. It is read from the stream
+ * where the stream is (re)opened, and again only when it is not known: after a cut
+ * that failed, which leaves the file's length to the file system, or wherever the
+ * stream could not report it - in which case it stays -1, and everything the offset
+ * protects behaves as when ftell failed before (rollback_to refuses to cut blind, and
+ * the group commit treats the end as unknown). The seek to the end is still made on
+ * that path, before the read: an append stream's position is not portable until then
+ * (see reopen_append). */
+
+/* The offset the next record lands at, or -1. Caller holds jmu; fp is open. */
+static apx_off journal_end(gptps_dq *dq)
+{
+    if (dq->wpos < 0) {
+        apx_fseek(dq->fp, 0, SEEK_END);
+        dq->wpos = apx_ftell(dq->fp);
+        if (dq->wpos < 0) dq->wpos = -1;
+    }
+    return dq->wpos;
+}
+
+/* rollback_to on the journal, keeping wpos: the cut point once the file ends there,
+ * not known if the cut failed. Caller holds jmu. */
+static int journal_cut(gptps_dq *dq, apx_off start)
+{
+    int rc = rollback_to(dq->fp, start);
+    dq->wpos = (rc == 0) ? start : -1;
+    return rc;
+}
+
 /* Append a marker and flush it. A lost marker is harmless (replay just re-runs or
  * re-quarantines that record, or misses one crash), but a TORN one is damage, so this
  * rolls back too. Its cut need not be durable: whether the marker comes back or not,
- * nobody was told otherwise. Caller holds mu, not jmu. */
+ * nobody was told otherwise. Caller holds mu, not jmu. One write and no allocation:
+ * see write_record and "where the journal ends". */
 static void append_marker(gptps_dq *dq, char type, uint64_t seq)
 {
     apx_off start;
     apx_mutex_lock(&dq->jmu);
     if (dq->fp && !dq->broken) {   /* else lost: see "a broken queue" */
-        apx_fseek(dq->fp, 0, SEEK_END);   /* see write_durable */
-        start = apx_ftell(dq->fp);
-        if (write_record(dq->fp, type, seq, "", NULL, 0) != 0 || fflush(dq->fp) != 0)
-            (void)rollback_to(dq->fp, start);
+        start = journal_end(dq);
+        if (write_record(dq->fp, type, seq, "", NULL, 0, &dq->wpos) != 0 || fflush(dq->fp) != 0)
+            (void)journal_cut(dq, start);
     }
     apx_mutex_unlock(&dq->jmu);
 }
@@ -503,7 +611,7 @@ static void register_waiter(gptps_dq *dq, dq_waiter *w, char type, uint64_t seq,
  * Caller holds jmu. */
 static int cut_back(gptps_dq *dq, dq_waiter *w, apx_off start, uint64_t seq, uint64_t seq_end)
 {
-    if (rollback_to(dq->fp, start) != 0) { break_queue(dq); return -2; }
+    if (journal_cut(dq, start) != 0) { break_queue(dq); return -2; }
     register_waiter(dq, w, DQ_W_CUT, seq, seq_end, -1);
     return -1;
 }
@@ -518,22 +626,22 @@ static int write_durable(gptps_dq *dq, dq_waiter *w, char type, uint64_t seq,
                          const char *name, const void *payload, size_t plen, const dq_opts *o)
 {
     apx_off start;
-    unsigned char ob[DQ_OPTS_LEN];
+    unsigned char ob[DQ_OPTS_OUT];
     if (!dq->fp || dq->broken) return -2;   /* see "a broken queue" */
-    /* Seek to EOF before sampling the rollback point. C99 leaves an append
-     * stream's initial position implementation-defined and the Windows CRT
-     * documents it as the START of the file until the first I/O, so the first
-     * append after open/compact would otherwise roll back to offset 0 - i.e.
-     * truncate every recovered record away on a transient ENOSPC. */
-    apx_fseek(dq->fp, 0, SEEK_END);
-    start = apx_ftell(dq->fp);
+    /* The rollback point is the end of the file, which journal_end knows without
+     * asking the stream (see "where the journal ends"). Where it does ask, it seeks
+     * to EOF first: C99 leaves an append stream's initial position implementation-
+     * defined and the Windows CRT documents it as the START of the file until the
+     * first I/O, so the first append after open/compact would otherwise roll back to
+     * offset 0 - i.e. truncate every recovered record away on a transient ENOSPC. */
+    start = journal_end(dq);
     if (o && o->flags) opts_encode(ob, o);
     /* the 'O' rides in the same write and the same fsync as its 'P' (see "submit options") */
-    if (write_record(dq->fp, type, seq, name, payload, plen) != 0 ||
-        (o && o->flags && write_record(dq->fp, 'O', seq, "", ob, sizeof ob) != 0) ||
+    if (write_record(dq->fp, type, seq, name, payload, plen, &dq->wpos) != 0 ||
+        (o && o->flags && write_record(dq->fp, 'O', seq, "", ob, sizeof ob, &dq->wpos) != 0) ||
         fflush(dq->fp) != 0)
         return cut_back(dq, w, start, seq, seq);
-    register_waiter(dq, w, type, seq, seq, apx_ftell(dq->fp));
+    register_waiter(dq, w, type, seq, seq, journal_end(dq));
     return 0;
 }
 
@@ -545,17 +653,16 @@ static int write_durable_batch(gptps_dq *dq, dq_waiter *w, const gptps_dq_item *
 {
     apx_off start;
     size_t i;
-    unsigned char ob[DQ_OPTS_LEN];
+    unsigned char ob[DQ_OPTS_OUT];
     if (o && o->flags) opts_encode(ob, o);
     if (!dq->fp || dq->broken) return -2;
-    apx_fseek(dq->fp, 0, SEEK_END);   /* see write_durable */
-    start = apx_ftell(dq->fp);
+    start = journal_end(dq);          /* see write_durable */
     for (i = 0; i < n; ++i)
-        if (write_record(dq->fp, 'P', first + i, items[i].task_name, items[i].payload, items[i].len) != 0 ||
-            (o && o->flags && write_record(dq->fp, 'O', first + i, "", ob, sizeof ob) != 0))
+        if (write_record(dq->fp, 'P', first + i, items[i].task_name, items[i].payload, items[i].len, &dq->wpos) != 0 ||
+            (o && o->flags && write_record(dq->fp, 'O', first + i, "", ob, sizeof ob, &dq->wpos) != 0))
             return cut_back(dq, w, start, first, first + n - 1);
     if (fflush(dq->fp) != 0) return cut_back(dq, w, start, first, first + n - 1);
-    register_waiter(dq, w, 'P', first, first + n - 1, apx_ftell(dq->fp));
+    register_waiter(dq, w, 'P', first, first + n - 1, journal_end(dq));
     return 0;
 }
 
@@ -604,7 +711,7 @@ static void sync_until(gptps_dq *dq, const dq_waiter *w)
                  * above). jmu is held across that fsync, so no write lands between the
                  * cut and it; it is the failure path, and no other fsync is running. */
                 apx_mutex_lock(&dq->jmu);     /* jmu before smu, always */
-                if (rollback_to(dq->fp, good) != 0 || apx_fsync(dq->fp) != 0) break_queue(dq);   /* good < 0: refused */
+                if (journal_cut(dq, good) != 0 || apx_fsync(dq->fp) != 0) break_queue(dq);   /* good < 0: refused */
                 apx_mutex_lock(&dq->smu);
                 settle(dq, UINT64_MAX, DQ_W_FAILED);
                 dq->last_end = good;
@@ -689,6 +796,74 @@ static dq_rec *find_by_seq(gptps_dq *dq, uint64_t seq)
         else hi = mid;
     }
     return NULL;
+}
+
+/* ---- closed records ----
+ *
+ * A record that closes - finished, dropped, refused, retracted, drained, or never made
+ * durable - is never read again: every reader of its name and payload (do_rewrite,
+ * gptps_dq_recover, trial_next, gptps_dq_drain_quarantine) skips a done record. It
+ * used to keep both until the next compaction, so the queue's memory grew with every
+ * byte submitted since then, not with what is still pending - replay already freed
+ * them, the live path did not. mark_done frees them as the record closes. (A
+ * quarantined record is not done: its payload is the poison kept for inspection.)
+ *
+ * The header, about a hundred bytes, stayed too. drop_done squeezes the done ones out
+ * of the array in place, in one stable pass, so the array stays ascending in seq and
+ * find_by_seq is unaffected; maybe_squeeze runs it once more than half the array is
+ * done, which keeps the array at most about twice the records that are not, and costs
+ * O(1) amortized per close: a squeeze of n entries follows at least n/2 closes since
+ * the last one. Nothing holds a dq_rec pointer across a squeeze - the calls that let go
+ * of dq->mu find their record again by seq (find_by_seq), and a record they come back
+ * to is never done: a submit's is committing, which no path closes, and the one
+ * gptps_dq_cancel retracts it finds closed only by another retraction, which is what
+ * the NULL it handles there means (do_rewrite has always dropped done records the same
+ * way). The array's capacity is kept: the squeeze runs on the engine's threads, under
+ * dq->mu, and frees and allocates nothing. So between compactions the headers' array
+ * stays at its peak size - a burst of a million submits leaves room for a million
+ * headers after they have all closed - and only the names and payloads follow the
+ * open records. A compaction, which the host calls (gptps_dq_compact, an open, a
+ * quarantine drain) and which allocates already, gives the rest back (shrink_recs). */
+static void mark_done(gptps_dq *dq, dq_rec *rc)
+{
+    if (rc->done) return;
+    rc->done = 1;
+    dq->ndone += 1;
+    free(rc->name); free(rc->payload);   /* NULLed: the cleanup paths free them again */
+    rc->name = NULL; rc->payload = NULL; rc->len = 0;
+}
+
+static void drop_done(gptps_dq *dq)
+{
+    size_t i, keep = 0;
+    for (i = 0; i < dq->n; ++i) {
+        if (dq->recs[i].done) { free(dq->recs[i].name); free(dq->recs[i].payload); }
+        else if (keep++ != i) dq->recs[keep - 1] = dq->recs[i];
+    }
+    dq->n = keep;
+    dq->ndone = 0;
+}
+
+/* After a compaction has dropped the closed records: give back the array's capacity
+ * past twice the power of two that holds what is left, once the array is at least
+ * four times that - the gap keeps a queue that hovers at one size from reallocating
+ * at every compaction. A failed realloc keeps the larger array, which loses nothing.
+ * Run on the host's thread, under dq->mu, where nothing holds a dq_rec pointer. */
+static void shrink_recs(gptps_dq *dq)
+{
+    size_t want = 16;
+    dq_rec *nr;
+    while (want / 2 < dq->n) want <<= 1;
+    if (dq->cap / 4 < want) return;
+    nr = (dq_rec *)realloc(dq->recs, want * sizeof *nr);
+    if (!nr) return;
+    dq->recs = nr; dq->cap = want;
+}
+
+/* Callers run it only where they hold no dq_rec pointer they use afterwards. */
+static void maybe_squeeze(gptps_dq *dq)
+{
+    if (dq->ndone > dq->n / 2) drop_done(dq);
 }
 
 /* ---- handle index ----
@@ -914,19 +1089,18 @@ static int apply_rec(gptps_dq *dq, const dq_raw *r)
     if (!rc) return 0;                       /* about a record compacted away */
     switch (r->type) {
     case 'D':
-        rc->done = 1;
         /* Release the completed record's buffers now instead of leaving them to
          * do_rewrite: replaying a journal of a million completed records would
-         * otherwise hold every payload in RAM at once. NULLing is mandatory - the
-         * cleanup paths free these again. */
-        free(rc->name); free(rc->payload);
-        rc->name = NULL; rc->payload = NULL; rc->len = 0;
+         * otherwise hold every payload in RAM at once - and, squeezed (replay calls
+         * maybe_squeeze), every header too. A later marker for it then finds no
+         * record, and is skipped like one about a record compacted away. */
+        mark_done(dq, rc);
         break;
     case 'Q': rc->quarantined = 1; break;    /* dead-lettered: retained, not re-submitted */
     case 'S': rc->inflight = 1; break;
     case 'F': rc->inflight = 0; rc->crashes = 0; break;
     case 'K': if (r->plen == 4 && r->nlen == 0) rc->crashes = get32(r->body); break;
-    case 'O': if (r->plen >= DQ_OPTS_LEN && r->nlen == 0) opts_decode(&rc->opts, r->body); break;
+    case 'O': if (r->plen >= DQ_OPTS_LEN && r->nlen == 0) opts_decode(&rc->opts, r->body, r->plen); break;
     default: break;                          /* a later version's type: skip it */
     }
     return 0;
@@ -994,6 +1168,7 @@ static int replay(gptps_dq *dq, dq_damage *dmg)
         k = apply_rec(dq, &rr);
         free(rr.body);
         if (k != 0) { fclose(f); return -1; }
+        maybe_squeeze(dq);
     }
     fclose(f);
     return 0;
@@ -1130,7 +1305,8 @@ static void report_damage(const gptps_dq *dq, const dq_damage *d, const char *co
 static void reopen_append(gptps_dq *dq)
 {
     dq->fp = fopen(dq->path, "ab");
-    if (dq->fp) apx_fseek(dq->fp, 0, SEEK_END);   /* an append stream's position is not portable */
+    dq->wpos = -1;
+    if (dq->fp) (void)journal_end(dq);   /* seeks first: an append stream's position is not portable */
     apx_mutex_lock(&dq->smu);
     dq->fd = dq->fp ? apx_fileno(dq->fp) : -1;
     apx_mutex_unlock(&dq->smu);
@@ -1145,7 +1321,7 @@ static void reopen_append(gptps_dq *dq)
  * (dir_dirty: see below) or the journal could not be reopened, which breaks the queue. */
 static gptps_status do_rewrite(gptps_dq *dq, int *replaced)
 {
-    size_t tn = strlen(dq->path) + 5, i, keep = 0;
+    size_t tn = strlen(dq->path) + 5, i;
     char *tmp = (char *)malloc(tn);
     FILE *t;
     apx_off end;
@@ -1163,7 +1339,7 @@ static gptps_status do_rewrite(gptps_dq *dq, int *replaced)
     apx_mutex_lock(&dq->smu);         /* waiter_state below; nothing can change it now */
     for (i = 0; i < dq->n; ++i) {
         const dq_rec *rc = &dq->recs[i];
-        unsigned char kb[4], ob[DQ_OPTS_LEN];
+        unsigned char kb[4], ob[DQ_OPTS_OUT];
         if (rc->done) continue;
         /* A submit still finishing up is written only if its 'P' became durable, and a
          * record whose retraction did is gone already: the file agrees with what those
@@ -1177,11 +1353,11 @@ static gptps_status do_rewrite(gptps_dq *dq, int *replaced)
          * just after a mid-run compaction must still count. */
         put32(kb, rc->crashes);
         opts_encode(ob, &rc->opts);
-        if (write_record(t, 'P', rc->seq, rc->name, rc->payload, rc->len) != 0 ||
-            (rc->opts.flags  && write_record(t, 'O', rc->seq, "", ob, sizeof ob) != 0) ||
-            (rc->crashes     && write_record(t, 'K', rc->seq, "", kb, sizeof kb) != 0) ||
-            (rc->inflight    && write_record(t, 'S', rc->seq, "", NULL, 0) != 0) ||
-            (rc->quarantined && write_record(t, 'Q', rc->seq, "", NULL, 0) != 0)) {
+        if (write_record(t, 'P', rc->seq, rc->name, rc->payload, rc->len, NULL) != 0 ||
+            (rc->opts.flags  && write_record(t, 'O', rc->seq, "", ob, sizeof ob, NULL) != 0) ||
+            (rc->crashes     && write_record(t, 'K', rc->seq, "", kb, sizeof kb, NULL) != 0) ||
+            (rc->inflight    && write_record(t, 'S', rc->seq, "", NULL, 0, NULL) != 0) ||
+            (rc->quarantined && write_record(t, 'Q', rc->seq, "", NULL, 0, NULL) != 0)) {
             apx_mutex_unlock(&dq->smu);
             fclose(t); remove(tmp); apx_mutex_unlock(&dq->jmu); free(tmp);
             return GPTPS_E_IO;
@@ -1227,7 +1403,7 @@ static gptps_status do_rewrite(gptps_dq *dq, int *replaced)
     free(tmp);
     reopen_append(dq);
     reopened = (dq->fp != NULL);
-    end = reopened ? apx_ftell(dq->fp) : -1;
+    end = reopened ? dq->wpos : -1;
     apx_mutex_lock(&dq->smu);
     dq->synced = dq->last_end = end;   /* the whole new file was fsync'd before the rename */
     dq->dir_dirty = dirty;
@@ -1237,12 +1413,8 @@ static gptps_status do_rewrite(gptps_dq *dq, int *replaced)
     apx_mutex_unlock(&dq->jmu);
     if (!reopened) return GPTPS_E_IO;
 
-    /* compact memory: drop done records, keep pending + quarantined */
-    for (i = 0; i < dq->n; ++i) {
-        if (dq->recs[i].done) { free(dq->recs[i].name); free(dq->recs[i].payload); }
-        else dq->recs[keep++] = dq->recs[i];
-    }
-    dq->n = keep;
+    drop_done(dq);   /* compact memory: drop done records, keep pending + quarantined */
+    shrink_recs(dq);
     return dirty ? GPTPS_E_IO : GPTPS_OK;
 }
 
@@ -1257,9 +1429,9 @@ static gptps_status resubmit(gptps_dq *dq, dq_rec *rc)
     gptps_status st;
     if (map_reserve(dq, 1) != 0) return GPTPS_E_NOMEM;
     if (rc->opts.flags) {             /* journaled with options: they come back with it */
-        gptps_submit_options so;
+        gptps_submit_ext so;
         opts_give(&rc->opts, &so, dq_wall_ms());
-        st = gptps_submit_ex(dq->e, rc->name, rc->payload, rc->len, &so, &h);
+        st = gptps_submit_ex(dq->e, rc->name, rc->payload, rc->len, &so.base, &h);
     } else {
         st = gptps_submit(dq->e, rc->name, rc->payload, rc->len, &h);
     }
@@ -1293,7 +1465,7 @@ static size_t trial_next(gptps_dq *dq)
 /* Close an open record with its verdict: 'D' (gone) or 'Q' (quarantined). */
 static void close_rec(gptps_dq *dq, dq_rec *rc, char type)
 {
-    if (type == 'Q') rc->quarantined = 1; else rc->done = 1;
+    if (type == 'Q') rc->quarantined = 1; else mark_done(dq, rc);
     rc->inflight = 0;
     append_marker(dq, type, rc->seq);
     map_del(dq, rc->handle);
@@ -1352,6 +1524,9 @@ static void dq_on_event(const gptps_event *ev, void *ud)
      * gptps_dq_submit, gptps_dq_recover and trial_next deliver it on their own
      * thread while they hold dq->mu. */
     if (ev->kind == GPTPS_EV_QUEUED || ev->kind == GPTPS_EV_RETRIED) return;
+    /* ...nor for these, which journal nothing: SAMPLE, and a body's PROGRESS (ABI 2.12),
+     * which may come every 100 ms from each running body - not worth the lock. */
+    if (ev->kind == GPTPS_EV_SAMPLE || ev->kind == GPTPS_EV_PROGRESS) return;
     apx_mutex_lock(&dq->mu);
     rc = find_open(dq, ev->handle);
     if (rc) {
@@ -1374,6 +1549,15 @@ static void dq_on_event(const gptps_event *ev, void *ud)
             close_or_defer(dq, rc, 'D');
             over = on_trial;
             break;
+        case GPTPS_EV_SNOOZED:
+            /* ABI 2.12: the run was set aside (snoozed or preempted) and ended cleanly:
+             * not in flight, so a crash while it waits to run again is not charged to
+             * it, as after a FAILED. The record stays open: the item runs again. */
+            if (rc->inflight) {
+                rc->inflight = 0; rc->crashes = 0; rc->suspect = 0;
+                append_marker(dq, 'F', rc->seq);
+            }
+            break;
         case GPTPS_EV_DEAD_LETTERED:
         case GPTPS_EV_DROPPED:
             if (!has_flag(ev, GPTPS_EV_FLAG_SHUTDOWN))   /* teardown's: stays pending */
@@ -1385,6 +1569,7 @@ static void dq_on_event(const gptps_event *ev, void *ud)
         }
     }
     if (over) { dq->trial = 0; trial_next(dq); }
+    maybe_squeeze(dq);                /* rc is not used past here */
     apx_mutex_unlock(&dq->mu);
 }
 
@@ -1563,8 +1748,9 @@ gptps_status gptps_dq_submit_ex(gptps_dq *dq, const char *task_name, const void 
     rc->committing = 0;
     if (wrote != -2) unregister_waiter(dq, &w);
     if (wrote != 0 || w.state != DQ_W_DURABLE) {
-        rc->done = 1;                 /* never journaled, or cut away: not a record */
+        mark_done(dq, rc);            /* never journaled, or cut away: not a record */
         map_unreserve(dq);
+        maybe_squeeze(dq);
         apx_mutex_unlock(&dq->mu);
         warn_if_broke(dq);
         return GPTPS_E_IO;
@@ -1580,9 +1766,10 @@ gptps_status gptps_dq_submit_ex(gptps_dq *dq, const char *task_name, const void 
         if (out_handle) *out_handle = h;
     } else {
         /* engine refused it: mark done so recovery won't replay a rejected task */
-        rc->done = 1; if (dq->pending) dq->pending -= 1;
+        mark_done(dq, rc); if (dq->pending) dq->pending -= 1;
         map_unreserve(dq);
         append_marker(dq, 'D', seq);
+        maybe_squeeze(dq);
     }
     apx_mutex_unlock(&dq->mu);
     return st;
@@ -1666,7 +1853,7 @@ gptps_status gptps_dq_submit_batch_ex(gptps_dq *dq, gptps_dq_item *items, size_t
         rc->committing = 0;
         items[i].handle = 0;
         if (!durable) {                               /* not journaled: not records */
-            rc->done = 1;
+            mark_done(dq, rc);
             map_unreserve(dq);
             items[i].status = GPTPS_E_IO;
             continue;
@@ -1679,11 +1866,12 @@ gptps_status gptps_dq_submit_batch_ex(gptps_dq *dq, gptps_dq_item *items, size_t
             map_put(dq, h, rc->seq);
             items[i].handle = h;
         } else {                                      /* refused: closed, as gptps_dq_submit does */
-            rc->done = 1; if (dq->pending) dq->pending -= 1;
+            mark_done(dq, rc); if (dq->pending) dq->pending -= 1;
             map_unreserve(dq);
             append_marker(dq, 'D', rc->seq);
         }
     }
+    maybe_squeeze(dq);                                /* after the loop: it holds no rc then */
     apx_mutex_unlock(&dq->mu);
     free(nm); free(pl);
     if (!durable) warn_if_broke(dq);
@@ -1763,8 +1951,9 @@ gptps_status gptps_dq_cancel(gptps_dq *dq, gptps_handle h)
         if (durable) {
             rc->deferred = 0;         /* withdrawn: whatever the engine said no longer matters */
             if (!rc->done && !rc->quarantined) {
-                rc->done = 1; rc->inflight = 0;
+                rc->inflight = 0;
                 map_del(dq, rc->handle);
+                mark_done(dq, rc);
                 if (dq->pending) dq->pending -= 1;
                 if (rc->seq == dq->trial) { dq->trial = 0; trial_next(dq); }   /* its turn is over */
             }
@@ -1781,6 +1970,7 @@ gptps_status gptps_dq_cancel(gptps_dq *dq, gptps_handle h)
     } else {
         durable = 1;
     }
+    maybe_squeeze(dq);
     apx_mutex_unlock(&dq->mu);
     if (!durable) { warn_if_broke(dq); return GPTPS_E_IO; }
     /* Outside dq->mu: gptps_cancel delivers the terminal event on this thread for
@@ -1825,7 +2015,7 @@ size_t gptps_dq_drain_quarantine_ex(gptps_dq *dq, gptps_dq_quarantine_cb cb,
         /* payload valid only for this call; cb must NOT re-enter this dq (lock held) */
         if (cb) cb(dq->recs[i].name, dq->recs[i].payload, dq->recs[i].len, user_data);
         dq->recs[i].quarantined = 0;
-        dq->recs[i].done = 1;        /* drained => terminally gone */
+        mark_done(dq, &dq->recs[i]); /* drained => terminally gone */
         ++n;
     }
     /* Compact the drained records out of the journal.

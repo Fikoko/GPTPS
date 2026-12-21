@@ -5,7 +5,8 @@
  * evenly round-robin across independent engine shards, that keyed routing pins a
  * key to a fixed shard (affinity), that a pool handle cancels on the right shard,
  * and that dead-letters aggregate across shards, and that close is bounded by one
- * shutdown grace, not one per shard. Built on the public API only.
+ * shutdown grace, not one per shard; and a tag (GPTPS_SUBMIT_TAG, ABI 2.12) given to
+ * gptps_pool_submit_ex reaches the shard's item. Built on the public API only.
  */
 #include "gptps_pool.h"
 #include <stdio.h>
@@ -201,6 +202,45 @@ static void test_close_from_callback(void)
     gptps_set_log_sink(NULL, NULL);
 }
 
+/* 7) a tag goes through to the shard (the options are passed on unchanged): the body
+ * and the shard's events see it */
+static int      g_tag_seen;
+static uint64_t g_tag_body;
+static gptps_status task_tag(gptps_ctx *c, void *u)
+{
+    (void)u;
+    g_tag_body = gptps_ctx_tag(c);
+    __atomic_store_n(&g_tag_seen, 1, __ATOMIC_SEQ_CST);
+    return GPTPS_OK;
+}
+static int g_tag_events_ok, g_tag_events;
+static void tag_obs(const gptps_event *ev, void *ud)
+{
+    (void)ud;
+    if (ev->kind != GPTPS_EV_FINISHED) return;
+    if (ev->tag == 0xC0FFEEull) __atomic_add_fetch(&g_tag_events_ok, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&g_tag_events, 1, __ATOMIC_SEQ_CST);
+}
+static void test_tag(void)
+{
+    gptps_pool *p;
+    gptps_submit_ext x;
+    size_t i;
+    uint64_t s;
+    reset();
+    p = make_pool(task_tag, "t"); CHECK(p); if (!p) return;
+    for (i = 0; i < NSHARD; ++i) gptps_register_observer(gptps_pool_shard(p, i), tag_obs, NULL);
+    memset(&x, 0, sizeof x);
+    x.base.struct_size = sizeof x; x.base.flags = GPTPS_SUBMIT_TAG; x.tag = 0xC0FFEEull;
+    CHECK(gptps_pool_submit_keyed_ex(p, 3, "t", NULL, 0, &x.base, NULL) == GPTPS_OK);
+    s = gptps_now_ms(NULL);
+    while (__atomic_load_n(&g_tag_events, __ATOMIC_SEQ_CST) < 1 && gptps_now_ms(NULL) - s < 3000) { }
+    CHECK(__atomic_load_n(&g_tag_seen, __ATOMIC_SEQ_CST) == 1);
+    CHECK(__atomic_load_n(&g_tag_events_ok, __ATOMIC_SEQ_CST) == 1);
+    gptps_pool_close(p);
+    CHECK(g_tag_body == 0xC0FFEEull);
+}
+
 int main(void)
 {
     test_round_robin();
@@ -209,6 +249,7 @@ int main(void)
     test_dead_letter_aggregate();
     test_close_one_grace();
     test_close_from_callback();
+    test_tag();
 
     if (fails) { printf("%d pool check(s) FAILED\n", fails); return 1; }
     printf("all pool checks passed\n");

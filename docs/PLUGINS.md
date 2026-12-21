@@ -104,17 +104,65 @@ for (i = 0; i < n; ++i)
 Every field appended since is guarded the same way, against `offsetof` of the field
 plus its size: `stderr_tail` / `stderr_tail_len` on the event and the dead letter
 (2.7), the dead letter's `options` (2.6) and `measures` / `n_measures` (2.8), and
-`deadline_ms` / `now_ms` on the seam inputs (2.6). Each such block is guaranteed to
+`deadline_ms` / `now_ms` on the seam inputs (2.6), and the dead letter's
+`not_before_in_ms` (2.12), and the 2.12 `tag` on the event (with its `deadline_ms`),
+the dead letter and both seam inputs. Each such block is guaranteed to
 start past the end of the struct as it was before - never in its tail padding, where
 an older host's `struct_size` would already cover it - and `tests/test_abi.c` holds
 every one of those layouts to that on every ABI CI builds, along with the rule that
 each `GPTPS_TASK_*`, `GPTPS_SUBMIT_*`, `GPTPS_EV_FLAG_*` and `GPTPS_SCHED_*` flag is
 its own bit.
 
+A plug-in that submits or forwards work reaches the 2.12 start time
+(`GPTPS_SUBMIT_NOT_BEFORE`) through the `submit_ex` it already has: pass the `base` of a
+`gptps_submit_ext`. `gptps_submit_options` itself no longer grows - the dead letter
+embeds it by value - so a plug-in that copies a caller's options into a
+`gptps_submit_options` of its own keeps only what that struct holds; to forward a start,
+copy into a `gptps_submit_ext` and compare `struct_size` against
+`offsetof(gptps_submit_ext, not_before_in_ms) + sizeof(uint64_t)`. The 2.12 tag
+(`GPTPS_SUBMIT_TAG`) is forwarded the same way, guarded by
+`offsetof(gptps_submit_ext, tag) + sizeof(uint64_t)`; clear the flag when the caller's
+struct is too short, as the engine itself ignores it then.
+
+A task body in a plug-in reads its item's handle and tag through the host-table slots
+`ctx_handle` and `ctx_tag` (2.12). They sit past `settings_hold`, so check
+`api->struct_size >= offsetof(gptps_api_routines, ctx_tag) + sizeof api->ctx_tag` in
+`setup` and decline with `GPTPS_E_ABI` (or do without) on an older host;
+`tests/addon_tag.c` is a minimal example, and `tools/gptps_conformance`'s 2.10 rung hands
+a plug-in a table ending just before them.
+
+The 2.12 control plane follows them: `set_task_dispatch_paused`, `cancel_task_items` and
+`item_state` - hold a type's queued work, sweep a type, and ask where an item is and why
+it waits. Check `api->struct_size >= offsetof(gptps_api_routines, item_state) + sizeof
+api->item_state` before using any of the three; an older host's table ends before them.
+
+After them come the 2.12 ways for an attempt to end without being spent: `snooze` and
+`ctx_snoozes` (a body runs again later on the same handle), `complete_later` and
+`complete` (a body returns `GPTPS_PENDING` and some other thread ends the attempt), and
+`cancel_ex` (`GPTPS_CANCEL_REQUEUE`: preempt an item and queue it again). Check
+`api->struct_size >= offsetof(gptps_api_routines, cancel_ex) + sizeof api->cancel_ex`
+before using any of the five. All are for in-process bodies: in a `GPTPS_EXEC_OOP` child,
+`snooze` and `complete_later` return `GPTPS_E_INVAL`. An observer meets the new
+`GPTPS_EV_SNOOZED`, which ends a run and not the handle, so it must not count it as
+terminal. A plug-in that ends attempts with `complete` must stop doing so before the
+host's `gptps_shutdown` returns: the engine is freed then, as it is for every routine.
+
+Then comes `progress` (2.12): a body reports how far it has got, as a
+`GPTPS_EV_PROGRESS`, at most one per 100 ms an attempt (a call inside the window returns
+`GPTPS_E_BUSY`). Check `api->struct_size >= offsetof(gptps_api_routines, progress) +
+sizeof api->progress`. In-process bodies only, as for `snooze`.
+
+After it, `task_lookup` (2.12): `task_exists` and `task_flags` in one call, one engine
+lock where the two take it twice - what a router that must refuse unknown, disabled and
+service types at its own submit wants. Check `api->struct_size >=
+offsetof(gptps_api_routines, task_lookup) + sizeof api->task_lookup`, and fall back to
+the two older routines on an older host.
+
 A plug-in that measures something of its own names it under its namespace
 (`mytool.queue_depth`) and gives every value its method; MEASUREMENTS.md has the rules.
 Observers - yours included - must ignore an event kind they do not know: a later engine
-may add one, as 2.5 added `GPTPS_EV_SAMPLE`.
+may add one, as 2.5 added `GPTPS_EV_SAMPLE` and 2.12 `GPTPS_EV_SNOOZED` and
+`GPTPS_EV_PROGRESS`.
 
 Routines by the version that introduced them: v1.0 `register_task`, `emit_event`,
 `log`, `result_set`, `payload` · v1.1 `register_constraint`, `register_observer` ·
@@ -125,10 +173,13 @@ v1.4 `register_setting` · v1.8 `unregister_task`, `task_exists`, `define_global
 `now_ms`, `result_set_nocopy`, `task_setting_int`, `task_setting_str`, `submit`,
 `submit_ex`, `settings_get`, `settings_set`, `settings_watch`, `set_task_priority`,
 `strerror`, `version`, `set_scheduler_ex` · **2.8** `task_flags` (is a type a
-`GPTPS_TASK_SERVICE`, whose handle has a terminal event per run?), `event_measure`.
+`GPTPS_TASK_SERVICE`, whose handle has a terminal event per run?), `event_measure` ·
+**2.10** `settings_provisional`, `settings_hold` · **2.12** `ctx_handle`, `ctx_tag`,
+`set_task_dispatch_paused`, `cancel_task_items`, `item_state`, `snooze`, `ctx_snoozes`,
+`complete_later`, `complete`, `cancel_ex`, `progress`, `task_lookup`.
 
 Deliberately absent, with reasons in the header: engine lifecycle
-(`open`/`shutdown`/`step`), the process-wide `set_allocator`/`set_log_sink`,
+(`open`/`shutdown`/`step`/`next_wake_ms`), the process-wide `set_allocator`/`set_log_sink`,
 `load_addon`, the single-slot `set_event_cb`, and the destructive
 `dead_letter_drain`.
 

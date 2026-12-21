@@ -66,6 +66,7 @@ so a caller built against an older header never appears to have set it.
 | All `max_items` items are alive | `gptps_submit` returns `GPTPS_E_FULL`. Dead letters hold their items until they are drained or evicted, so they hold at most `limits.max_dead_letters` of them (default 1024). With no cap (`cfg.max_dead_letters = GPTPS_LIMIT_NONE`, or `0` live or in the file), none is evicted, and dead letters nobody drains can fill the pool. |
 | A payload longer than `max_payload_bytes` | `gptps_submit` returns `GPTPS_E_INVAL`. |
 | `gptps_result_set` with more than `max_result_bytes` | Returns `GPTPS_E_INVAL`, and the attempt keeps no result. `gptps_result_set_nocopy` copies nothing and works as before. |
+| `gptps_complete` (ABI 2.12) with more than `max_result_bytes` | Returns `GPTPS_E_INVAL` and changes nothing: the attempt stays pending, so the caller can complete it again within the cap. The cap holds whether the completion comes before the body returned (its result is copied into the result buffer) or after (it is lent to the `FINISHED` event), so whether a completion is accepted never depends on when it came. A pending attempt holds no result buffer: the buffer is the executing thread's, and that thread has moved on. |
 | Setup after the seal | `register_task`, `unregister_task`, a new name in `define_resource`, `define_global`, `define_task_setting`, `register_setting`, `register_observer`, `register_constraint` and `load_addon` return `GPTPS_E_BUSY`. Re-budgeting an existing resource, `set_task_resource_cost` and `set_scheduler` still work, because they allocate nothing. |
 | Forked and external-program tasks | `register_task` refuses them (`GPTPS_E_INVAL`). Starting a process allocates by nature, so bounded mode runs in-process tasks only. |
 | A dead-letter drain that re-submits | The re-submit needs a free item, and the item being drained is freed only after its callback returns. On a full pool, the first re-submit of a drain returns `GPTPS_E_FULL`. Keep headroom in `max_items`. |
@@ -78,11 +79,12 @@ resources:
 
 | Configuration | The seal allocates | Per item |
 |---|---|---|
-| MANUAL, 256 items | 86,704 bytes | 339 bytes |
-| THREADED, 4 workers, 256 items | 87,408 bytes | 341 bytes |
-| THREADED, 4 workers, 4,096 items | 1,316,208 bytes | 321 bytes |
+| MANUAL, 256 items | 119,472 bytes | 466 bytes |
+| THREADED, 4 workers, 256 items | 120,176 bytes | 469 bytes |
+| THREADED, 4 workers, 4,096 items | 1,840,496 bytes | 449 bytes |
 
-Per item that is roughly the item itself (208 bytes), its payload slot, 8 bytes per
+Per item that is roughly the item itself (336 bytes, 16 of them ABI 2.12's: the tag, and
+what snooze, external completion and preemption keep), its payload slot, 8 bytes per
 named resource, and two to four 16-byte index slots. The workers' result buffers and
 the callback records are a fixed cost on top. Open and setup allocate a few kilobytes
 before the seal. To size a static arena exactly, measure your own configuration the
@@ -109,7 +111,7 @@ would cost every producer more as payloads grow.
 - **Settings save, reload and watchers.** They read files and parse TOML. They are
   administration, not the work path, and they allocate.
 - **Add-ons.** Each add-on manages its own memory. `durable_queue`, for one, allocates
-  per record.
+  per record at submit (its observer's markers allocate nothing).
 - **The HAL's own create calls**, which run at open: the mutexes, condition
   variables and threads. After open, the HAL allocates nothing the core asks for.
 - **More than 32 host threads inside engine callbacks at once.** The extra threads'

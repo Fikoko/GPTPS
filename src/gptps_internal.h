@@ -111,6 +111,12 @@ gptps_status gptps_config_resolve(const gptps_limits *in, gptps_limits *out);
  * immediately after writing the bytes to its pipe. */
 gptps_status gptps_run_capture(const gptps_task_def *def, const void *payload, size_t plen,
                                void **out_result, size_t *out_len);
+/* ABI 2.12: the same, as the item `handle` with `tag` - what gptps_ctx_handle and
+ * gptps_ctx_tag answer in the child. gptps_run_capture is this with 0, 0, kept with its
+ * signature for an external executor (GPTPS_EXEC_SOURCE) that calls it. */
+gptps_status gptps_run_capture_item(const gptps_task_def *def, const void *payload, size_t plen,
+                                    gptps_handle handle, uint64_t tag,
+                                    void **out_result, size_t *out_len);
 
 /* Out-of-process executor (POSIX): fork, apply an OS memory cap in the child,
  * run the task there, and stream the result back. The parent hard-kills the
@@ -180,6 +186,9 @@ typedef struct {
     uint32_t out_capped;       /* OUT: 0, or the result cap (bytes) the program's stdout
                                 * ran past - the job was stopped, the attempt is E_IO */
     unsigned applied;          /* OUT: GPTPS_CAP_*; the engine sets it 0 */
+    gptps_handle handle;       /* ABI 2.12: the item - its handle and GPTPS_SUBMIT_TAG - for */
+    uint64_t     tag;          /* the OOP child's ctx (gptps_ctx_handle / gptps_ctx_tag). Not a
+                                * cap: here because both executors already take this struct */
 } gptps_exec_caps;
 
 gptps_status gptps_oop_execute(const gptps_task_def *def, const void *payload, size_t plen,
@@ -200,6 +209,13 @@ int   gptps_remove_path(const char *path);
  * the path is plain ASCII, or not valid UTF-8 and so ANSI; -1 when memory ran out.
  * Only where wchar_t is 16 bits (Windows); elsewhere it always returns 0. */
 int   gptps_path_wide(const char *path, wchar_t **out);
+
+/* FNV-1a (32-bit) over n bytes, continuing from `h`: start from GPTPS_HASH_SEED. The
+ * settings registry's key index and the parser's index of dotted keys use it; it
+ * continues, so a key held in parts (section, ".", key) hashes as the whole would,
+ * and a save hashes every dotted prefix of a key in one pass. (config_toml.c) */
+#define GPTPS_HASH_SEED 2166136261u
+uint32_t gptps_hash_bytes(uint32_t h, const char *s, size_t n);
 
 /* --- minimal TOML-subset config parser (config_toml.c) --- */
 /* U+FEFF in UTF-8: the byte order mark a config file may open with. The parser skips
@@ -255,7 +271,10 @@ void        gptps_toml_dotted_at(const gptps_toml *t, size_t i, char *buf, size_
  * the message is not cut off. GPTPS_TOML_SHOWN is the size the messages use. */
 #define GPTPS_TOML_SHOWN 160
 void        gptps_toml_key_shown(const char *section, const char *key, char *buf, size_t cap);
-long        gptps_toml_find_dotted(const gptps_toml *t, const char *dotted);   /* -1 if none */
+long        gptps_toml_find_dotted(const gptps_toml *t, const char *dotted);   /* -1 if none; expected O(L) */
+/* Whether entry i's dotted key begins with s[0..n), read in place: a test that costs
+ * no formatting of the key (cfg_apply_pending runs it on every entry, under e->m). */
+int         gptps_toml_dotted_begins(const gptps_toml *t, size_t i, const char *s, size_t n);
 /* What a value is, as the file wrote it: the loader holds it to its setting's type. */
 typedef enum { GPTPS_TOML_INT, GPTPS_TOML_FLOAT, GPTPS_TOML_BOOL, GPTPS_TOML_STRING, GPTPS_TOML_ARRAY } gptps_toml_kind;
 gptps_toml_kind gptps_toml_kind_at(const gptps_toml *t, size_t i);
@@ -325,9 +344,16 @@ gptps_status    gptps_settings_set_text(gptps_settings *r, const char *key, cons
  * refused it, or no setting has the key. *writing (may be NULL) is 1 exactly while
  * the write accessor runs, 0 before and after it (while watchers run): what
  * gptps_settings_provisional answers from, so a live set a watcher makes meanwhile
- * is never taken for the file's provisional try. */
+ * is never taken for the file's provisional try.
+ * `check` (may be NULL) is asked first, with the setting's type, under the registry's
+ * lock - it may take the engine's (settings->m -> e->m): 0 refuses the value with
+ * GPTPS_E_CONFIG and `why` (by_write 0), 1 lets it on. It saves the loader the lookup
+ * gptps_settings_type_of was before every file value, and lets it make the value's
+ * preparations only once the setting is known to be there. */
+typedef int (*gptps_settings_check_fn)(gptps_setting_type type, void *ud, char *why, size_t cap);
 gptps_status    gptps_settings_set_file(gptps_settings *r, const char *key, const char *value,
-                                        char *why, size_t whylen, int *by_write, int *writing);
+                                        char *why, size_t whylen, int *by_write, int *writing,
+                                        gptps_settings_check_fn check, void *check_ud);
 void            gptps_settings_nosave(gptps_settings *r, const char *key);  /* a statistic: never saved */
 int             gptps_settings_has(gptps_settings *r, const char *key);
 int             gptps_settings_type_of(gptps_settings *r, const char *key, gptps_setting_type *out);
@@ -359,10 +385,12 @@ size_t          gptps_settings_remove_task(gptps_settings *r, const void *owner,
 /* Settings made first and published at once, for a call that makes many and must make
  * all of them or none: a task's registration, gptps_define_resource,
  * gptps_define_task_setting. prepare() allocates everything one setting needs - its
- * entry, key, description and default - and nothing can see it yet. It renders the
+ * entry, key, description and default, in one block - and nothing can see it yet. It renders the
  * default with def->read unless `defval` gives it, so the caller holds no lock (the
  * read takes the target's own). publish_locked() links it into the registry and
- * allocates nothing, so a batch of them cannot fail part-way: it returns 1, or 0 when
+ * cannot fail - it may grow the registry's lookup indexes, and when that memory is
+ * refused it drops them for a walk of the list (settings.c) - so a batch of them cannot
+ * fail part-way: it returns 1, or 0 when
  * the key is someone else's already, which stays theirs, and `p` is then still the
  * caller's to free. The caller holds the registry's lock (gptps_settings_lock), and
  * may take the engine's under it - settings->m comes first - to publish its own state

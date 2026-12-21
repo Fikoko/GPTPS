@@ -84,13 +84,20 @@
  *   totals          the engine's counters (gptps_stats_counters): queued, started,
  *                   finished, failed, retried, dead_lettered, dropped, cancelled,
  *                   terminal, pending, in_flight, wait_samples, wait_ms_sum, wait_ms_max,
- *                   run_samples, run_ms_sum, run_ms_max, measures_dropped
+ *                   run_samples, run_ms_sum, run_ms_max, measures_dropped, then (appended
+ *                   with ABI 2.12) oldest_pending_age_ms, and wait_p50_ms, wait_p90_ms,
+ *                   wait_p99_ms, run_p50_ms, run_p90_ms, run_p99_ms - the latency
+ *                   percentiles (gptps_stats_percentile: never under the true figure,
+ *                   under 25% over it, exact below 8 ms), each group of three present
+ *                   only when that histogram has a sample (a row with no histogram table
+ *                   or nothing measured has none: a 0 would read as "instant")
  *   stats           what the stats object could not count, from the same snapshot
  *                   (gptps_stats_health_info) - enough to know how far to trust it:
  *                   enabled (true/false), resumes, gauges_since_ms, handles_untracked,
  *                   orphans_dropped, late_absorbed, tasks, tasks_cap, types_folded,
  *                   types_folded_more (true/false), measure_tables_refused, nomem,
- *                   handles_peak, handles_needed
+ *                   handles_peak, handles_needed, hist_tables_refused (appended with
+ *                   ABI 2.12)
  *   tasks_total     task rows the snapshot has
  *   tasks_missing   rows not in this line (0 unless memory ran out; counted, WARNed)
  *   tasks           an array, one object per row in the snapshot's order: name (the task

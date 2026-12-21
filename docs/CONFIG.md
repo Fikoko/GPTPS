@@ -65,6 +65,7 @@ The meanings are those the tables below give, from the same descriptions.
 | `tasks.<task>.io_max_write_bps` | no cap | - |
 | `tasks.<task>.stop_grace_ms` | killed at once | - |
 | `tasks.<task>.stderr_tail_bytes` | not captured (stderr is the host's) | - |
+| `tasks.<task>.max_queued` | no cap of its own | - |
 | `resources.<name>` | none: a submit that costs any is refused, and queued work that does is dead-lettered (GPTPS_E_BUDGET) - not a pause | - |
 | `tasks.<task>.resources.<name>` | none | - |
 | `tui.recent` | off, its memory freed | - |
@@ -72,6 +73,8 @@ The meanings are those the tables below give, from the same descriptions.
 | `tui.budget_kb` | no budget | - |
 | `statslog.rotate_bytes` | no size limit | - |
 | `statslog.keep_files` | no count limit | - |
+| `ratelimit.rate` | unlimited | - |
+| `ratelimit.burst` | 1 | - |
 
 ## Top level
 
@@ -137,6 +140,7 @@ Values for every task, applied as it registers. A value in `[tasks.<task>]` wins
 | `io_max_write_bps` | whole number, 0 or more | `0` | at once | block-device writes a process job may make, bytes/s on each device. Enforced in cgroup mode, and on Windows 10 1607 / Server 2016 and later, which hold reads and writes together as one per-volume limit - the smaller of the two caps, warned once when they differ; elsewhere warned once. 0 = no cap |
 | `stop_grace_ms` | whole number, 0 to 300000 | `0` | at once | program jobs: ms a program that has to be stopped (timeout, cancel, removal, shutdown) gets after SIGTERM (Ctrl+Break on Windows) before it is killed; 0 = killed at once |
 | `stderr_tail_bytes` | whole number, 0 to 65536 | `0` | at once | program jobs: bytes of the end of a failed attempt's stderr kept for its FAILED event and dead letter; 0 = not captured (stderr is the host's) |
+| `max_queued` | whole number, 0 or more | `0` | at once | items of this type that may wait at once (queued, backing off or held by a dispatch pause); past it gptps_submit returns GPTPS_E_FULL. 0 = no cap of its own |
 
 ## [tasks.<task>]
 
@@ -155,6 +159,7 @@ One task's values, applied when a task of that name registers. A table for a tas
 | `io_max_write_bps` | whole number, 0 or more | `0` | at once | block-device writes a process job may make, bytes/s on each device. Enforced in cgroup mode, and on Windows 10 1607 / Server 2016 and later, which hold reads and writes together as one per-volume limit - the smaller of the two caps, warned once when they differ; elsewhere warned once. 0 = no cap |
 | `stop_grace_ms` | whole number, 0 to 300000 | `0` | at once | program jobs: ms a program that has to be stopped (timeout, cancel, removal, shutdown) gets after SIGTERM (Ctrl+Break on Windows) before it is killed; 0 = killed at once |
 | `stderr_tail_bytes` | whole number, 0 to 65536 | `0` | at once | program jobs: bytes of the end of a failed attempt's stderr kept for its FAILED event and dead letter; 0 = not captured (stderr is the host's) |
+| `max_queued` | whole number, 0 or more | `0` | at once | items of this type that may wait at once (queued, backing off or held by a dispatch pause); past it gptps_submit returns GPTPS_E_FULL. 0 = no cap of its own |
 
 ## [tasks.<task>.resources]
 
@@ -177,6 +182,7 @@ Counters. They read through the settings API; `gptps_settings_save` never writes
 | Key | Type | Default | Applies | What it does |
 |---|---|---|---|---|
 | `sample_ms` | whole number, 0 to 3600000 | `0` | at once | how often a running process job reports its current memory, as a GPTPS_EV_SAMPLE event, in ms (under 10 counts as 10; applies to jobs started after a change; docs/MEASUREMENTS.md). 0 = never: no SAMPLE events |
+| `inproc_cpu` | true or false | `false` | at once | report each in-process attempt's CPU time - cpu.user_ms and cpu.sys_ms of the thread that ran its body - on its FINISHED or FAILED (costs two system calls an attempt; applies to attempts that start after a change; docs/MEASUREMENTS.md) |
 
 ## Add-ons
 
@@ -219,3 +225,18 @@ key nothing claimed.
 | `localtime` | true or false | `false` | at once | align statistics-history periods to local time instead of UTC (file names stay UTC) |
 | `dir` | a "string" | the `dir` `gptps_statslog_open` is given (required) | next start | the existing directory statistics-history files go in (fixed while the log is open) |
 | `prefix` | a "string" | `"gptps-stats"` | next start | the statistics-history file names' prefix, which retention deletes by (fixed while the log is open) |
+
+### [ratelimit]
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `rate` | a "string" | `"0"` | at once | default rate limit (gptps_ratelimit): count/period, as 10/s, 5/250ms or 1/h; 0 = unlimited |
+| `burst` | whole number, 0 to 1000000 | `1` | at once | default burst (gptps_ratelimit): starts allowed at once; 0 = 1 |
+
+### [keyed]
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `limit` | whole number, 1 to 1000000 | `1` | at once | attempts in flight per key (gptps_keyed); an item of a key at its limit waits, and a key function may give an item another limit |
+| `key` | one of `"tag"`, `"task"`, `"task+tag"` | `"tag"` | at once | what keys an item gptps_keyed limits: its tag (an item with no tag is not limited), its task type, or both; unused when the host gave a key function |
+| `recheck_ms` | whole number, 1 to 60000 | `10` | at once | how long an item gptps_keyed holds back (its key at its limit, or behind its strand's head) waits before it is asked again; a key that frees up is taken up within this |

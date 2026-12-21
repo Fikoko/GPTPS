@@ -378,6 +378,34 @@ static void check_open_private(int freestanding)
     remove(p);
 }
 
+/* thread_cpu (optional, ABI 2.12): NULL is a complete implementation. A HAL that
+ * answers names its method, never goes backwards, and sees its own thread burn CPU. */
+static void check_thread_cpu(void)
+{
+    uint64_t u0 = 0, s0 = 0, u1 = 0, s1 = 0, t0;
+    const char *how = gptps_hal_thread_cpu(&u0, &s0), *how2;
+    volatile uint64_t sink = 0;
+    uint64_t i;
+    if (!how) { skip("thread_cpu", "returned NULL: in-process attempts carry no CPU time (measure.inproc_cpu)"); return; }
+    snprintf(why, sizeof why, "the method is %s", how[0] ? "fine" : "an empty string");
+    expect(how[0] != 0, "thread_cpu: names its method");
+    snprintf(why, sizeof why, "a NULL argument returned a method");
+    expect(gptps_hal_thread_cpu(NULL, &s1) == NULL && gptps_hal_thread_cpu(&u1, NULL) == NULL,
+           "thread_cpu: NULL for a NULL argument");
+    /* burn until the thread's own time moves 20 ms, for at most 5 s of the clock */
+    t0 = gptps_hal_monotonic_ms();
+    do {
+        for (i = 0; i < 200000u; ++i) sink += i * i;
+        how2 = gptps_hal_thread_cpu(&u1, &s1);
+    } while (how2 && u1 + s1 < u0 + s0 + 20000u && gptps_hal_monotonic_ms() - t0 < 5000u);
+    snprintf(why, sizeof why, "before %llu+%llu us, after %llu+%llu us (%s)",
+             (unsigned long long)u0, (unsigned long long)s0, (unsigned long long)u1,
+             (unsigned long long)s1, how2 ? how2 : "NULL");
+    expect(how2 != NULL && u1 >= u0 && s1 >= s0 && u1 + s1 >= u0 + s0 + 20000u,
+           "thread_cpu: never goes back, and counts the CPU the thread burns");
+    (void)sink;
+}
+
 /* ===== THREADED-mode checks ===================================================== */
 
 static void *noop(void *arg) { (void)arg; return NULL; }
@@ -804,6 +832,7 @@ int main(int argc, char **argv)
     else skip("dl: open, sym, close", "run with --dl-only <module> (CTest: hal_conformance_dl)");
     check_replace(freestanding);
     check_open_private(freestanding);
+    check_thread_cpu();
 
     /* Can it run THREADED mode at all? A HAL that cannot start a thread runs the
      * engine in MANUAL mode only - legitimately, as the freestanding stub does. */

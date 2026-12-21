@@ -72,7 +72,7 @@ int main(void)
     CHECK(g_runs == 1001);
     CHECK(gptps_orch_pending(o) == 0);
     CHECK(gates_held(o) == 0);              /* was 1000, each with its 4 KiB payload */
-    CHECK(o->gcap <= 16);                   /* and the array was given back */
+    CHECK(o->wait.cap <= 32 && o->live.cap == 0);   /* and the index was given back */
 
     /* 2) an abandoned gate stays, reportable, until discarded */
     CHECK(gptps_submit(e, "work", NULL, 0, &dep) == GPTPS_OK);

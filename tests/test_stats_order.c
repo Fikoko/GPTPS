@@ -241,6 +241,23 @@ int main(void)
         { "S2",   GPTPS_EV_STARTED,  GPTPS_OK,    2, 22, B(2) },
         { "FIN2", GPTPS_EV_FINISHED, GPTPS_OK,    2, 30, B(4) },
     };
+    /* ABI 2.12: a run set aside (snoozed or preempted) ends with SNOOZED on the
+     * thread that ran it, and the item is parked only after that emit, so the next
+     * STARTED follows it. The handle goes back to pending, and its next wait counts
+     * from the SNOOZED. */
+    static const ev_spec snooze_finish[] = {
+        Q_,
+        { "S1",   GPTPS_EV_STARTED,  GPTPS_OK,     1, 10, 0 },
+        { "SZ1",  GPTPS_EV_SNOOZED,  GPTPS_SNOOZE, 1, 20, B(1) },
+        { "S1b",  GPTPS_EV_STARTED,  GPTPS_OK,     1, 30, B(2) },
+        { "FIN1", GPTPS_EV_FINISHED, GPTPS_OK,     1, 40, B(3) },
+    };
+    static const ev_spec snooze_cancel[] = {          /* ...cancelled while it waits */
+        Q_,
+        { "S1",  GPTPS_EV_STARTED, GPTPS_OK,          1, 10, 0 },
+        { "SZ1", GPTPS_EV_SNOOZED, GPTPS_SNOOZE,      1, 20, B(1) },
+        { "C1",  GPTPS_EV_FAILED,  GPTPS_E_CANCELLED, 1, 30, B(2) },
+    };
     static const scenario all[] = {
         { "retry, then finish",        retry_finish,   6, 2, 2 },
         { "retry, then dead-letter",   retry_dead,     7, 2, 2 },
@@ -257,6 +274,8 @@ int main(void)
         { "REQUEUE, cancel parked",    requeue_cancel, 10, 3, UINT64_MAX },
         { "QUEUED stamped late",       stamps_q,       3, 1, 1 },
         { "RETRIED stamped late",      stamps_r,       6, 2, 2 },
+        { "snooze, then finish",       snooze_finish,  5, 2, 2 },
+        { "snooze, cancel parked",     snooze_cancel,  4, 1, 1 },
     };
     size_t k;
     long total = 0;

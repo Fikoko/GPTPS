@@ -106,6 +106,22 @@ static gptps_status p_set_task_priority(gptps *e, const char *t, int p) { (void)
 static const char  *p_strerror(gptps_status s) { (void)s; if(!g_poisoned) g_poisoned="strerror"; return "?"; }
 static const char  *p_version(void) { if(!g_poisoned) g_poisoned="version"; return "?"; }
 static gptps_status p_set_scheduler_ex(gptps *e, gptps_sched_fn f, void *u, const char *o, unsigned fl) { (void)e;(void)f;(void)u;(void)o;(void)fl; if(!g_poisoned) g_poisoned="set_scheduler_ex"; return GPTPS_E_ABI; }
+static gptps_status p_task_flags(gptps *e, const char *n, uint64_t *o) { (void)e;(void)n;(void)o; if(!g_poisoned) g_poisoned="task_flags"; return GPTPS_E_ABI; }
+static const gptps_measure *p_event_measure(const gptps_event *ev, const char *n) { (void)ev;(void)n; if(!g_poisoned) g_poisoned="event_measure"; return NULL; }
+static int          p_settings_provisional(gptps *e, const char *k) { (void)e;(void)k; if(!g_poisoned) g_poisoned="settings_provisional"; return 0; }
+static gptps_status p_settings_hold(gptps *e, int h) { (void)e;(void)h; if(!g_poisoned) g_poisoned="settings_hold"; return GPTPS_E_ABI; }
+static gptps_handle p_ctx_handle(const gptps_ctx *c) { (void)c; if(!g_poisoned) g_poisoned="ctx_handle"; return 0; }
+static uint64_t     p_ctx_tag(const gptps_ctx *c) { (void)c; if(!g_poisoned) g_poisoned="ctx_tag"; return 0; }
+static gptps_status p_set_task_dispatch_paused(gptps *e, const char *n, int p) { (void)e;(void)n;(void)p; if(!g_poisoned) g_poisoned="set_task_dispatch_paused"; return GPTPS_E_ABI; }
+static gptps_status p_cancel_task_items(gptps *e, const char *n, unsigned f, size_t *c) { (void)e;(void)n;(void)f;(void)c; if(!g_poisoned) g_poisoned="cancel_task_items"; return GPTPS_E_ABI; }
+static gptps_status p_item_state(gptps *e, gptps_handle h, gptps_item_phase *ph, gptps_wait_reason *w) { (void)e;(void)h;(void)ph;(void)w; if(!g_poisoned) g_poisoned="item_state"; return GPTPS_E_ABI; }
+static gptps_status p_snooze(gptps_ctx *c, uint64_t ms) { (void)c;(void)ms; if(!g_poisoned) g_poisoned="snooze"; return GPTPS_E_ABI; }
+static uint32_t     p_ctx_snoozes(const gptps_ctx *c) { (void)c; if(!g_poisoned) g_poisoned="ctx_snoozes"; return 0; }
+static gptps_status p_complete_later(gptps_ctx *c, gptps_completion *t) { (void)c;(void)t; if(!g_poisoned) g_poisoned="complete_later"; return GPTPS_E_ABI; }
+static gptps_status p_complete(gptps *e, gptps_completion t, gptps_status s, const void *r, size_t n) { (void)e;(void)t;(void)s;(void)r;(void)n; if(!g_poisoned) g_poisoned="complete"; return GPTPS_E_ABI; }
+static gptps_status p_cancel_ex(gptps *e, gptps_handle h, unsigned f) { (void)e;(void)h;(void)f; if(!g_poisoned) g_poisoned="cancel_ex"; return GPTPS_E_ABI; }
+static gptps_status p_progress(gptps_ctx *c, uint64_t d, uint64_t t) { (void)c;(void)d;(void)t; if(!g_poisoned) g_poisoned="progress"; return GPTPS_E_ABI; }
+static gptps_status p_task_lookup(gptps *e, const char *n, uint64_t *f) { (void)e;(void)n;(void)f; if(!g_poisoned) g_poisoned="task_lookup"; return GPTPS_E_ABI; }
 
 /* emit_event has no public symbol (it is internal to the engine), so the harness
  * supplies a benign stand-in rather than the real thing. A plug-in that emits an
@@ -161,6 +177,22 @@ static void build_table(gptps_api_routines *t, size_t rung_size)
     SLOT(strerror_fn,             gptps_strerror,                p_strerror);
     SLOT(version,                 gptps_version,                 p_version);
     SLOT(set_scheduler_ex,        gptps_set_scheduler_ex,        p_set_scheduler_ex);
+    SLOT(task_flags,              gptps_task_flags,              p_task_flags);
+    SLOT(event_measure,           gptps_event_measure,           p_event_measure);
+    SLOT(settings_provisional,    gptps_settings_provisional,    p_settings_provisional);
+    SLOT(settings_hold,           gptps_settings_hold,           p_settings_hold);
+    SLOT(ctx_handle,              gptps_ctx_handle,              p_ctx_handle);
+    SLOT(ctx_tag,                 gptps_ctx_tag,                 p_ctx_tag);
+    SLOT(set_task_dispatch_paused, gptps_set_task_dispatch_paused, p_set_task_dispatch_paused);
+    SLOT(cancel_task_items,       gptps_cancel_task_items,       p_cancel_task_items);
+    SLOT(item_state,              gptps_item_state,              p_item_state);
+    SLOT(snooze,                  gptps_snooze,                  p_snooze);
+    SLOT(ctx_snoozes,             gptps_ctx_snoozes,             p_ctx_snoozes);
+    SLOT(complete_later,          gptps_complete_later,          p_complete_later);
+    SLOT(complete,                gptps_complete,                p_complete);
+    SLOT(cancel_ex,               gptps_cancel_ex,               p_cancel_ex);
+    SLOT(progress,                gptps_progress,                p_progress);
+    SLOT(task_lookup,             gptps_task_lookup,             p_task_lookup);
 #undef SLOT
 }
 
@@ -280,7 +312,14 @@ int main(int argc, char **argv)
             { "v1.9",  offsetof(gptps_api_routines, define_resource) },
             { "v1.10", offsetof(gptps_api_routines, set_scheduler) },
             { "v1.12", offsetof(gptps_api_routines, is_cancelled) },
-            { "2.1",   sizeof(gptps_api_routines) },
+            /* 2.1 ended at set_scheduler_ex; 2.8, 2.10 and 2.12 each appended. Until
+             * 2.12 the ladder stopped at "2.1" = the whole table, whose later slots it
+             * left NULL - so a plug-in that guarded task_flags correctly was handed a
+             * NULL to call on the top rung. */
+            { "2.1",   offsetof(gptps_api_routines, task_flags) },
+            { "2.8",   offsetof(gptps_api_routines, settings_provisional) },
+            { "2.10",  offsetof(gptps_api_routines, ctx_handle) },
+            { "2.12",  sizeof(gptps_api_routines) },
         };
         size_t n = sizeof rungs / sizeof rungs[0];
         for (i = 0; i < (int)n; ++i) {

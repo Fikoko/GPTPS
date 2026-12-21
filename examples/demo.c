@@ -37,6 +37,7 @@ static void on_event(const gptps_event *ev, void *user_data)
         case GPTPS_EV_FAILED:        k = "failed";        break;
         case GPTPS_EV_RETRIED:       k = "retried";       break;
         case GPTPS_EV_DEAD_LETTERED: k = "dead-lettered"; break;
+        case GPTPS_EV_SNOOZED:       k = "snoozed";       break;
         default:                     k = "?";             break;
     }
     printf("  [event] %-13s task=%s handle=%llu status=%s\n",

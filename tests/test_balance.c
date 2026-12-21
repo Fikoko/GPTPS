@@ -10,6 +10,9 @@
  *     cancelled-while-dispatched, unknown-at-dispatch and still-queued-at-close items
  *   - gauges: queued / shard_load rise and fall as work moves
  *   - depth: a shard is never handed more than shard_depth at once
+ *   - a tag (GPTPS_SUBMIT_TAG, ABI 2.12) reaches the shard's item and its body, and
+ *     is on every event of the item - the router's own QUEUED and cancel as well
+ *     as the shard's forwarded ones
  * Headless / portable.
  */
 #include "gptps_balance.h"
@@ -367,6 +370,59 @@ static void test_close_hands_out_nothing(void)
     CHECK(terminal_total() == 5);
 }
 
+/* 8) the tag: one shard, depth 1, held by a blocker, so tagged work waits in the router */
+#define TEV_MAX 64
+static gptps_balance_handle t_h[TEV_MAX];
+static gptps_event_kind     t_kind[TEV_MAX];
+static uint64_t             t_tag[TEV_MAX];
+static int                  t_n, t_lock;
+static uint64_t             t_body_tag;
+static void tag_ev(const gptps_event *ev, void *u)
+{
+    (void)u;
+    while (__atomic_exchange_n(&t_lock, 1, __ATOMIC_SEQ_CST)) { }
+    if (t_n < TEV_MAX) { t_h[t_n] = ev->handle; t_kind[t_n] = ev->kind; t_tag[t_n] = ev->tag; ++t_n; }
+    __atomic_store_n(&t_lock, 0, __ATOMIC_SEQ_CST);
+    on_ev(ev, u);
+}
+static gptps_status t_tagged(gptps_ctx *c, void *u) { (void)u; t_body_tag = gptps_ctx_tag(c); return GPTPS_OK; }
+static int tag_count(gptps_balance_handle h, gptps_event_kind k, uint64_t tag)
+{
+    int i, n = 0;
+    for (i = 0; i < t_n; ++i) if (t_h[i] == h && t_kind[i] == k && t_tag[i] == tag) ++n;
+    return n;
+}
+static void test_tag(void)
+{
+    gptps_pool *p = open_pool(1); gptps_balance *b; gptps_balance_handle hb, ha, hc; int go = 0;
+    gptps_submit_ext x;
+    gptps_balance_config bc; memset(&bc, 0, sizeof bc); bc.struct_size = sizeof bc; bc.shard_depth = 1;
+    reset_log(); t_n = 0; t_body_tag = 0;
+    reg(p, "block", t_block, &go); reg(p, "tagged", t_tagged, NULL);
+    b = gptps_balance_open(p, &bc);
+    CHECK(b != NULL); if (!b) { gptps_pool_close(p); return; }
+    gptps_balance_set_event_cb(b, tag_ev, NULL);
+    CHECK(gptps_balance_submit(b, "block", NULL, 0, &hb) == GPTPS_OK);
+    memset(&x, 0, sizeof x);
+    x.base.struct_size = sizeof x; x.base.flags = GPTPS_SUBMIT_TAG; x.tag = 0xBA1A;
+    CHECK(gptps_balance_submit_opts(b, "tagged", NULL, 0, &x.base, &ha) == GPTPS_OK);
+    x.tag = 0xCC;
+    CHECK(gptps_balance_submit_opts(b, "tagged", NULL, 0, &x.base, &hc) == GPTPS_OK);
+    CHECK(gptps_balance_queued(b) == 2);
+    CHECK(gptps_balance_cancel(b, hc) == GPTPS_OK);                 /* still in the router */
+    __atomic_store_n(&go, 1, __ATOMIC_SEQ_CST);
+    wait_terminals(3);
+    gptps_pool_close(p);
+    gptps_balance_close(b);
+    CHECK(tag_count(ha, GPTPS_EV_QUEUED, 0xBA1A) == 1);             /* the router's own */
+    CHECK(tag_count(ha, GPTPS_EV_STARTED, 0xBA1A) == 1);            /* the shard's, forwarded */
+    CHECK(tag_count(ha, GPTPS_EV_FINISHED, 0xBA1A) == 1);
+    CHECK(tag_count(hc, GPTPS_EV_QUEUED, 0xCC) == 1);
+    CHECK(tag_count(hc, GPTPS_EV_FAILED, 0xCC) == 1);               /* the router's cancel */
+    CHECK(tag_count(hb, GPTPS_EV_FINISHED, 0) == 1);                /* untagged stays 0 */
+    CHECK(t_body_tag == 0xBA1A);
+}
+
 int main(void)
 {
     test_distribution();
@@ -376,6 +432,7 @@ int main(void)
     test_service_check_vs_unregister();
     test_submit_and_cancel_read_nothing_freed();
     test_close_hands_out_nothing();
+    test_tag();
     if (fails) { printf("%d balance check(s) FAILED\n", fails); return 1; }
     printf("all balance checks passed\n");
     return 0;

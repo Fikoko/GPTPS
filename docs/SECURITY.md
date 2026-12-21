@@ -156,7 +156,9 @@ A child that opens its **own** engine after forking is fully supported. The POSI
 stands regardless: a forked child of a threaded process should `exec()` or `_exit()`.
 (`addons/gptps_xport` in engine mode is exactly this case: each forked worker opens a
 fresh engine of its own after the fork and never touches the parent's. Its handler mode
-runs the handler directly and opens no engine.)
+runs the handler directly and opens no engine. With respawn on, a replacement worker is
+forked not from the parent, which by then has threads, but from a single-threaded
+spawner the parent forked before any.)
 
 ## Signal dispositions
 
@@ -188,7 +190,19 @@ The engine is bounded by construction, and the bounds are the defence:
 The one default that is deliberately permissive is `max_intake_depth`: unbounded
 intake is right for a host that submits its own work and wrong for one that accepts
 work from elsewhere. If a submitter can outrun your workers, set it and handle
-`GPTPS_E_FULL`.
+`GPTPS_E_FULL`. A submit with a start time (`GPTPS_SUBMIT_NOT_BEFORE`) waits in the
+delayed queue rather than intake, so it is checked against the bound with what is
+parked there counted too: setting the bound also bounds work parked for later.
+
+Two ABI 2.12 shapes sit outside `max_concurrent_tasks`, by design. An attempt whose body
+returned `GPTPS_PENDING` gives its slot back while it waits for `gptps_complete`, since
+freeing the worker thread is the point. So the number of pending attempts is bounded by
+the memory and named-resource budgets they keep reserved, not by the slots. A type that
+pends and declares neither can have as many attempts pending as are submitted. Give it
+a named resource (`gptps_define_resource`) sized to what the downstream can take. A
+snoozed item holds nothing but its own item while it waits, as a retry in backoff does,
+and the engine does not cap how often it snoozes. The body bounds that itself with
+`gptps_ctx_snoozes`.
 
 ## Non-guarantees
 
@@ -196,8 +210,9 @@ Stated so nobody infers them:
 
 - **No authentication, no encryption, and nothing GPTPS ships opens a socket.** The
   core has no network code at all. `addons/gptps_xport` uses a `socketpair` to its own
-  forked children, and its framing is **not** authenticated; do not put it on a socket
-  you do not control.
+  forked children (with respawn on, also one to its spawner, which passes each
+  replacement's link back over it), and its framing is **not** authenticated; do not put
+  it on a socket you do not control.
 - `addons/gptps_remote` defines a cross-host **wire format** — and only that. It is a
   codec: it encodes and decodes bytes and opens nothing. It is deliberately **not**
   published as a release artifact, because shipping it is what would create a

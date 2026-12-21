@@ -17,6 +17,15 @@
  *     write it - recovers with none.
  *  5) gptps_dq_submit_batch_ex journals the batch's options for every item.
  *  6) An undersized options struct is refused before anything is written.
+ *  7) A start time (GPTPS_SUBMIT_NOT_BEFORE, ABI 2.12, from a gptps_submit_ext) is
+ *     journaled on the wall clock: a record recovered before its start waits for what
+ *     is left of it - restart after restart - and one whose start passed while the
+ *     host was down runs at once.
+ *  8) A tag (GPTPS_SUBMIT_TAG, ABI 2.12) is journaled as given: the recovered item
+ *     carries the same one, through compaction. Journals written before it - an 'O'
+ *     body of 40 bytes (no start, no tag) or 48 (a start, no tag), as the scheduler
+ *     sees them - still recover, untagged, their flag for a tag they cannot back
+ *     masked.
  */
 #if !defined(_WIN32)
 #  define _POSIX_C_SOURCE 200809L
@@ -38,6 +47,7 @@ static int fails = 0;
 static uint64_t g_dl[256], g_enq[256];
 static int32_t  g_prio[256];
 static int      g_seen[256], g_runs[256];
+static uint64_t g_tag[256];
 
 static int64_t spy(const gptps_sched_input *in, void *ud)
 {
@@ -50,6 +60,7 @@ static int64_t spy(const gptps_sched_input *in, void *ud)
     g_enq[t]  = in->enqueue_ms;
     g_dl[t]   = in->struct_size >= offsetof(gptps_sched_input, deadline_ms) + sizeof in->deadline_ms
               ? in->deadline_ms : 0;
+    g_tag[t]  = in->struct_size >= offsetof(gptps_sched_input, tag) + sizeof in->tag ? in->tag : 0;
     return in->priority;
 }
 
@@ -89,10 +100,62 @@ static gptps *open_engine(void)
     return e;
 }
 
+static gptps_submit_ext start_in(uint64_t ms)
+{
+    gptps_submit_ext x;
+    memset(&x, 0, sizeof x);
+    x.base.struct_size = sizeof x;
+    x.base.flags = GPTPS_SUBMIT_NOT_BEFORE;
+    x.not_before_in_ms = ms;
+    return x;
+}
+
+static uint64_t parked(gptps *e)
+{
+    gptps_engine_totals t;
+    memset(&t, 0, sizeof t); t.struct_size = sizeof t;
+    CHECK(gptps_engine_counts(e, &t) == GPTPS_OK);
+    return t.delayed;
+}
+
 static void reset_seen(void)
 {
     memset(g_dl, 0, sizeof g_dl); memset(g_enq, 0, sizeof g_enq);
     memset(g_prio, 0, sizeof g_prio); memset(g_seen, 0, sizeof g_seen); memset(g_runs, 0, sizeof g_runs);
+    memset(g_tag, 0, sizeof g_tag);
+}
+
+/* 8) A journal as an older build wrote it, by hand: the record format of
+ * addons/gptps_durable_queue.c ("record I/O"), as tests/test_durable.c writes it. */
+static uint32_t jfnv(const unsigned char *p, size_t n, uint32_t h) { while (n--) { h ^= *p++; h *= 16777619u; } return h; }
+static void jrec(FILE *f, char type, uint64_t seq, const char *name, const void *payload, uint32_t plen)
+{
+    unsigned char hdr[20], crc[4];
+    size_t nl = strlen(name);
+    uint32_t h;
+    int i;
+    hdr[0] = 0x31; hdr[1] = 0x52; hdr[2] = 0x51; hdr[3] = 0x44;
+    hdr[4] = (unsigned char)type; hdr[5] = 0;
+    hdr[6] = (unsigned char)nl; hdr[7] = (unsigned char)(nl >> 8);
+    for (i = 0; i < 4; ++i) hdr[8 + i]  = (unsigned char)(plen >> (8 * i));
+    for (i = 0; i < 8; ++i) hdr[12 + i] = (unsigned char)(seq >> (8 * i));
+    h = jfnv(hdr, sizeof hdr, 2166136261u);
+    h = jfnv((const unsigned char *)name, nl, h);
+    h = jfnv((const unsigned char *)payload, plen, h);
+    for (i = 0; i < 4; ++i) crc[i] = (unsigned char)(h >> (8 * i));
+    fwrite(hdr, 1, sizeof hdr, f);
+    if (nl) fwrite(name, 1, nl, f);
+    if (plen) fwrite(payload, 1, plen, f);
+    fwrite(crc, 1, sizeof crc, f);
+}
+/* An 'O' body of `len` bytes: flags and a priority, the rest 0 - and, from byte 48,
+ * a tag that must not be read when the body is shorter. */
+static void obody(unsigned char *b, size_t len, uint32_t flags, int32_t prio, uint64_t tag)
+{
+    int i;
+    memset(b, 0, len);
+    for (i = 0; i < 4; ++i) { b[i] = (unsigned char)(flags >> (8 * i)); b[4 + i] = (unsigned char)((uint32_t)prio >> (8 * i)); }
+    if (len >= 56) for (i = 0; i < 8; ++i) b[48 + i] = (unsigned char)(tag >> (8 * i));
 }
 
 static void drain(gptps *e) { size_t n; while (gptps_step(e, &n) == GPTPS_OK && n) { } }
@@ -165,7 +228,24 @@ int main(void)
         t = 'o';
         CHECK(gptps_dq_submit_ex(dq, "ok", &t, 1, &old, NULL) == GPTPS_OK);
     }
-    CHECK(gptps_dq_pending(dq) == 7);
+    {   /* 7) one starts in ten minutes, one in a millisecond - long gone by run 3 */
+        gptps_submit_ext x = start_in(600000);
+        t = 's';
+        CHECK(gptps_dq_submit_ex(dq, "ok", &t, 1, &x.base, NULL) == GPTPS_OK);
+        x = start_in(1);
+        t = 'p';
+        CHECK(gptps_dq_submit_ex(dq, "ok", &t, 1, &x.base, NULL) == GPTPS_OK);
+    }
+    {   /* 8) a tag, with a priority beside it */
+        gptps_submit_ext x;
+        memset(&x, 0, sizeof x);
+        x.base.struct_size = sizeof x;
+        x.base.flags = GPTPS_SUBMIT_TAG | GPTPS_SUBMIT_PRIORITY;
+        x.base.priority = 4; x.tag = 0x8877665544332211ull;
+        t = 'g';
+        CHECK(gptps_dq_submit_ex(dq, "ok", &t, 1, &x.base, NULL) == GPTPS_OK);
+    }
+    CHECK(gptps_dq_pending(dq) == 10);
     CHECK(gptps_shutdown(e) == GPTPS_OK);               /* unstepped: stays pending */
     gptps_dq_close(dq);
 
@@ -173,7 +253,7 @@ int main(void)
      * the compaction for run 3 to see them */
     e = open_engine();
     dq = gptps_dq_open(e, JOURNAL); CHECK(dq != NULL);
-    CHECK(gptps_dq_pending(dq) == 7);
+    CHECK(gptps_dq_pending(dq) == 10);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
     gptps_dq_close(dq);
 
@@ -181,7 +261,7 @@ int main(void)
     reset_seen();
     e = open_engine();
     dq = gptps_dq_open(e, JOURNAL); CHECK(dq != NULL);
-    CHECK(gptps_dq_recover(dq) == 7);
+    CHECK(gptps_dq_recover(dq) == 10);
     drain(e);
 
     /* 1) and 3): priority and what is left of the due time */
@@ -198,10 +278,59 @@ int main(void)
     CHECK(left_about('x', 300000) && left_about('y', 300000));
     CHECK(g_seen['o'] && g_prio['o'] == 2 && g_dl['o'] == 0);
     CHECK(g_runs['a'] == 1 && g_runs['l'] == 1 && g_runs['n'] == 1 && g_runs['x'] == 1 && g_runs['y'] == 1);
-    CHECK(gptps_dq_pending(dq) == 0);
+    /* 7) the start: the passed one ran, the other still waits, holding nothing */
+    CHECK(g_runs['p'] == 1);
+    /* 8) the tag came back as given, through run 2's compaction */
+    CHECK(g_seen['g'] && g_tag['g'] == 0x8877665544332211ull && g_prio['g'] == 4 && g_runs['g'] == 1);
+    CHECK(g_tag['a'] == 0 && g_tag['n'] == 0);
+    CHECK(g_runs['s'] == 0 && !g_seen['s']);
+    CHECK(parked(e) == 1);
+    CHECK(gptps_dq_pending(dq) == 1);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);               /* ends it GPTPS_E_SHUTDOWN: kept */
+    gptps_dq_close(dq);
+
+    /* run 4: still before its start, it waits again */
+    reset_seen();
+    e = open_engine();
+    dq = gptps_dq_open(e, JOURNAL); CHECK(dq != NULL);
+    CHECK(gptps_dq_recover(dq) == 1);
+    drain(e);
+    CHECK(g_runs['s'] == 0 && parked(e) == 1);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
     gptps_dq_close(dq);
     remove(JOURNAL);
+
+    /* 8) journals from before the tag: a 40-byte and a 48-byte 'O', each claiming a tag
+     * it has no bytes for, and a 56-byte one that has them */
+    {
+        static const unsigned char H[8] = { 0x31, 0x51, 0x44, 0x47, 0x01, 0x00, 0x00, 0x00 };
+        unsigned char ob[56], b;
+        FILE *f = fopen(JOURNAL, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fwrite(H, 1, sizeof H, f);
+            b = 'u'; jrec(f, 'P', 1, "ok", &b, 1);
+            obody(ob, 40, GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_TAG, 6, 0); jrec(f, 'O', 1, "", ob, 40);
+            b = 'v'; jrec(f, 'P', 2, "ok", &b, 1);
+            obody(ob, 48, GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_TAG, 8, 0); jrec(f, 'O', 2, "", ob, 48);
+            b = 'w'; jrec(f, 'P', 3, "ok", &b, 1);
+            obody(ob, 56, GPTPS_SUBMIT_PRIORITY | GPTPS_SUBMIT_TAG, 9, 99); jrec(f, 'O', 3, "", ob, 56);
+            fclose(f);
+        }
+        reset_seen();
+        e = open_engine();
+        dq = gptps_dq_open(e, JOURNAL); CHECK(dq != NULL);
+        if (dq) {
+            CHECK(gptps_dq_recover(dq) == 3);
+            drain(e);
+            CHECK(g_runs['u'] == 1 && g_prio['u'] == 6 && g_tag['u'] == 0);
+            CHECK(g_runs['v'] == 1 && g_prio['v'] == 8 && g_tag['v'] == 0);
+            CHECK(g_runs['w'] == 1 && g_prio['w'] == 9 && g_tag['w'] == 99);
+        }
+        CHECK(gptps_shutdown(e) == GPTPS_OK);
+        gptps_dq_close(dq);
+        remove(JOURNAL);
+    }
 
     if (fails) { printf("%d durable-options check(s) FAILED\n", fails); return 1; }
     printf("durable options: all checks passed\n");

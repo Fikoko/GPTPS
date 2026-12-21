@@ -3,7 +3,8 @@
 /*
  * success_gate.c - a success-only dependency belongs to the host:
  * gptps_orch_after releases on ANY terminal outcome, not just success. This
- * example needs only the core API.
+ * example needs only the core API. (With the orch add-on, gptps_orch_gate's
+ * GPTPS_ORCH_ALL_SUCCESS rule does the same without host code.)
  *
  * MANUAL mode keeps the host state on one thread. The prerequisite models an
  * acknowledged operation: return OK only after the acknowledgement, not merely

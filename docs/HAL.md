@@ -50,6 +50,7 @@ CI platform.
 | **Optional — dynamic loading.** Open returns `NULL` on failure, a lookup of a missing symbol returns `NULL`, close unloads, release frees the handle but keeps the mapping, and `gptps_dl_error` (1.10) describes the calling thread's last failed open or lookup in the OS's words - or writes "" and returns 0, which is a complete implementation. | Binary plug-ins (`addons = [...]` in TOML). Without it, open returns `NULL` and plug-ins are unavailable. | `dl: ...` (CTest `hal_conformance_dl`) |
 | **Optional — atomic replace.** The target is replaced in one step, also when it exists; `GPTPS_E_IO` on failure. Recommended, not checked: the replacement keeps the replaced file's permissions, as the bundled POSIX HAL does, because save edits an operator's config file. | `gptps_settings_save` writes a temporary file and replaces the real one. Without a filesystem it returns `GPTPS_E_IO`, and saving is unavailable. | `atomic_replace: ...` (four checks) |
 | **Optional — private temp file** (`gptps_hal_open_private`, ABI 2.8). Creates the file anew - removing one already there - open for writing, with access for its owner only; `NULL` on failure. A port with no file ownership may return `fopen(path, "wb")`; one without a filesystem returns `NULL`. | The settings save's temporary file: the config it becomes can name add-ons to load, so nobody else may read it as it is written or write into it before the replace. | `open_private: ...` (two checks) |
+| **Optional — the calling thread's CPU time** (`gptps_hal_thread_cpu`, ABI 2.12). Microseconds of user and of system time the calling thread has used, and a string naming the method; `NULL`, both left untouched, when the platform cannot tell the thread's time apart or cannot split it into user and system time (a total must not pose as user time), and for a `NULL` argument. Any granularity. Returning `NULL` is a complete implementation; `freestanding/hal_stub.c` does. | `measure.inproc_cpu`: an in-process attempt's `cpu.user_ms` / `cpu.sys_ms`, read around its body. Without it, those attempts carry no CPU time. | `thread_cpu: ...` (three checks, or a skip for `NULL`) |
 
 ## What a port may do
 
@@ -66,7 +67,7 @@ The contract leaves these free, and the core must cope with every one:
 [`tests/hal_chaos.c`](../tests/hal_chaos.c) is a HAL that takes every one of these
 freedoms, often (one call in four by default). It passes the conformance test, and CI's
 `hal_chaos` job builds the whole suite on it and runs it with a new seed each time. The
-exceptions are the three `*_perf` gates: they time a curve on the HAL's own clock, which
+exceptions are the `*_perf` gates: they time a curve on the HAL's own clock, which
 this HAL coarsens and perturbs on purpose. That is the other half of the contract: the
 conformance test shows a HAL keeps it, and the chaos run shows the core needs nothing
 more.
@@ -145,11 +146,11 @@ CI's two commands, for each seed in turn:
 for s in $(seq 1 500); do
   GPTPS_SIM_SEED=$s GPTPS_SIM_CPUS=4 GPTPS_STRESS_SEED=$s GPTPS_STRESS_MS=1500 \
     ctest --test-dir build-sim -j4 --no-tests=error \
-    -E '_perf$|^(hal_conformance|oop|program|program_helper|program_launch|program_stop|retry_addon|engine_fixes|exec_faults|durable_crash|hang|example_program|example_wasm|example_edge_ai|measure|caps|adapt|adapt_program|xport|xport_engine|xport_opts|xport_measure|gptps_bench_pool|gptps_bench_balance|tui|pilot_pass2|pilot_pass4)$' \
+    -E '_perf$|^(hal_conformance|oop|program|program_helper|program_launch|program_stop|retry_addon|engine_fixes|tag_proc|preempt_proc|exec_faults|durable_crash|hang|example_program|example_wasm|example_edge_ai|measure|caps|adapt|adapt_program|xport|xport_engine|xport_opts|xport_measure|xport_respawn|gptps_bench_pool|gptps_bench_balance|tui|pilot_pass2|pilot_pass4)$' \
     > sim-$s.log 2>&1 || echo "seed $s failed: see sim-$s.log"
   GPTPS_SIM_SEED=$s GPTPS_SIM_CPUS=4 GPTPS_SIM_PACE=1 \
     ctest --test-dir build-sim --no-tests=error \
-    -R '^(hal_conformance|oop|program|program_helper|program_launch|program_stop|retry_addon|engine_fixes|exec_faults|durable_crash|hang|example_program|example_wasm|example_edge_ai|measure|caps|adapt|adapt_program|tui|pilot_pass2|pilot_pass4)$' \
+    -R '^(hal_conformance|oop|program|program_helper|program_launch|program_stop|retry_addon|engine_fixes|tag_proc|preempt_proc|exec_faults|durable_crash|hang|example_program|example_wasm|example_edge_ai|measure|caps|adapt|adapt_program|tui|pilot_pass2|pilot_pass4)$' \
     > sim-paced-$s.log 2>&1 || echo "seed $s failed paced: see sim-paced-$s.log"
 done
 ```
@@ -166,10 +167,12 @@ The tests the first command leaves out, and why:
 | `measure` | Its jobs are child processes too, measured as they end and sampled while they run on the executor's clock, so it runs paced, with the tests above. |
 | `caps`, `adapt`, `adapt_program` | Their jobs are child processes (`GPTPS_EXEC_OOP`): the CPU / I/O caps are a process executor's, and adapt learns from what process jobs measure. Paced, with the tests above. |
 | `engine_fixes` | Its cancel-before-deadline and grace checks race a PROGRAM job against real deadlines (a job whose TERM handler sleeps 2.5 s, a 2 s timeout). On the virtual clock the deadline can pass before the cancel lands. Paced, with the tests above. |
+| `tag_proc` | Every run forks an OOP child per attempt (the body reads its handle and tag in the child), so none replays. Paced, with the tests above. |
+| `preempt_proc` | It preempts PROGRAM and OOP children while they run and waits for them to be stopped and started again, so every run forks and none replays. Paced, with the tests above. (`snooze`, `complete` and `preempt` are not left out: their bodies are in-process, and where they wait for another thread they read the engine clock, which the simulation sees.) |
 | `tui` | Its failure-why checks run PROGRAM jobs and read their exit code and stderr tail. Paced, with the tests above. |
 | `pilot_pass2`, `pilot_pass4` | A pilot user's night-window harnesses ([`tests/pilot/`](../tests/pilot/README.md)): their jobs are PROGRAM children (the ERP's batch executables), and pass two times a retry's wait in real ms. Paced, with the tests above. (`pilot_pass1` is not left out: its jobs are in-process and spin on `gptps_now_ms`, a clock read the simulation sees. `pilot_pass3` is built on Windows only.) |
 | `tui_unit` | Not left out: it runs on every seed. Built on this HAL (CMake defines `GPTPS_TEST_HAL_SIM`), it leaves out one check, saying so - the live loop on a pseudo-terminal, which waits in `poll()`, a real block the simulation does not see, while it holds the baton (seed 780 stopped there as a stall). The native legs run it. Its storm test's emitters read the engine clock each round: at `off` the observer returns before its lock, and a loop with no HAL or pthread call is one the simulation cannot switch away from. |
-| `xport`, `xport_engine`, `xport_opts`, `xport_measure` | Not runnable on it. A reader thread blocks in `read()` on a worker's socket while it holds the baton, and the request that reply needs is written by a thread that cannot run until it returns. |
+| `xport`, `xport_engine`, `xport_opts`, `xport_measure`, `xport_respawn` | Not runnable on it. A reader thread blocks in `read()` on a worker's socket while it holds the baton, and the request that reply needs is written by a thread that cannot run until it returns. |
 
 `stress_api` runs in the first command, shortened to one round of 1.5 s by
 `GPTPS_STRESS_MS=1500`. Its rounds last 1.5 s of the clock. Once a round runs one of
@@ -248,7 +251,21 @@ cc -std=c99 -DGPTPS_EXTERNAL_HAL -DGPTPS_EXTERNAL_EXEC -I out -I include -I src 
 CI's `freestanding` job builds both, with `freestanding/hal_stub.c` as the HAL, and
 fails if either looks for a thread library or references `pthread_*`, `dlopen` or
 `fork`. Add-ons are hosted code (some use threads, sockets or `fork`) and are not part
-of a port.
+of a port - with one exception made for ports: `addons/gptps_ring.c`, the wait-free
+intake an interrupt handler pushes into, is plain C99 and needs nothing but this HAL's
+`gptps_hal_load_acquire_u32` / `gptps_hal_store_release_u32` (compile it with
+`-DGPTPS_RING_USE_HAL`, and `-DGPTPS_RING_NO_HEAP` on a target with no heap).
+`freestanding/build.sh` builds it into the demo that way.
+
+**Stack.** `gptps_step` (and the dispatcher thread) buffers a pass's events in a local
+array of `GPTPS_PENDING_CAP` entries, 256 by default and 216 bytes each on a
+64-bit target: some 54 KiB of the stack of the thread that calls `gptps_step`. A port
+with a small stack lowers it with `-DGPTPS_PENDING_CAP=16` (about 3.5 KB; any value from
+1 up keeps every guarantee, because a full buffer only makes the pass run again). The
+cap also bounds how many completions one pass accounts and how many items one pass of
+a shutdown ends, so a lower one spreads a burst over more passes, and more lock round
+trips; no outcome and no order changes. `freestanding/build.sh` builds the demo with a
+cap of 8 to keep that path exercised.
 
 ## Running it
 

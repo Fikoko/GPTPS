@@ -98,7 +98,9 @@ gptps_balance *gptps_balance_open(gptps_pool *p, const gptps_balance_config *cfg
 /* Lifecycle events for balanced work, handles rewritten (see header). Optional. */
 gptps_status gptps_balance_set_event_cb(gptps_balance *b, gptps_event_cb cb, void *user_data);
 
-/* Queue work. GPTPS_E_NOTFOUND if the task is not registered on the pool. */
+/* Queue work. GPTPS_E_NOTFOUND if the task is not registered on the pool, or is
+ * disabled there (gptps_set_task_enabled); GPTPS_E_INVAL for a GPTPS_TASK_SERVICE.
+ * Both are judged on shard 0, with one gptps_task_lookup. */
 gptps_status gptps_balance_submit(gptps_balance *b, const char *task,
                                   const void *payload, size_t len, gptps_balance_handle *out);
 
@@ -114,15 +116,21 @@ gptps_status gptps_balance_submit_ex(gptps_balance *b, const char *task,
  * the item is dispatched to. A due time counts from THIS call: it is held as an
  * absolute time while the item waits here, and the shard gets what is left of it (0,
  * "due now", once it has passed). To have the router order by it too, open with
- * GPTPS_BALANCE_BY_DEADLINE. GPTPS_E_INVAL for an `opts` smaller than gptps_submit_ex
- * accepts. */
+ * GPTPS_BALANCE_BY_DEADLINE. A tag (GPTPS_SUBMIT_TAG, ABI 2.12: pass a
+ * gptps_submit_ext's &base) goes to the shard's item as well, and the events this
+ * module emits itself for the item - its QUEUED, a cancel while it waits here, a
+ * refusal - carry it as the shard's do. A start time (GPTPS_SUBMIT_NOT_BEFORE) is not
+ * forwarded: the item is handed over to start at once. GPTPS_E_INVAL for an `opts`
+ * smaller than gptps_submit_ex accepts. */
 gptps_status gptps_balance_submit_opts(gptps_balance *b, const char *task,
                                        const void *payload, size_t len,
                                        const gptps_submit_options *opts,
                                        gptps_balance_handle *out);
 
-/* Cancel. Still queued here => removed, one terminal FAILED/E_CANCELLED event.
- * Already dispatched => forwarded to the shard (gptps_cancel). */
+/* Cancel. Still queued here => removed, one terminal FAILED/E_CANCELLED event: taken
+ * out of the router's queue in O(log n), and its payload copy freed then, not when a
+ * dispatch would have reached it. Already dispatched => forwarded to the shard
+ * (gptps_cancel). */
 gptps_status gptps_balance_cancel(gptps_balance *b, gptps_balance_handle h);
 
 /* Items waiting in the router (not yet handed to any shard). */

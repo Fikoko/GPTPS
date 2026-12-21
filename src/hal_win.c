@@ -136,6 +136,20 @@ void gptps_thread_join(gptps_thread *t)
 
 uint64_t gptps_hal_thread_id(void) { return (uint64_t)GetCurrentThreadId(); }
 
+/* GetThreadTimes counts in 100 ns units but advances by clock ticks (about 15.6 ms),
+ * which the contract allows: a short body reads 0, a real value. */
+const char *gptps_hal_thread_cpu(uint64_t *user_us, uint64_t *sys_us)
+{
+    FILETIME c, x, k, u;
+    ULARGE_INTEGER kk, uu;
+    if (!user_us || !sys_us || !GetThreadTimes(GetCurrentThread(), &c, &x, &k, &u)) return NULL;
+    kk.LowPart = k.dwLowDateTime; kk.HighPart = k.dwHighDateTime;
+    uu.LowPart = u.dwLowDateTime; uu.HighPart = u.dwHighDateTime;
+    *user_us = (uint64_t)uu.QuadPart / 10u;
+    *sys_us  = (uint64_t)kk.QuadPart / 10u;
+    return "win.thread_times";
+}
+
 /* mingw-w64 is GCC: its builtins, on the uint32_t itself. MSVC: Interlocked full
  * barriers, more than acquire/release asks for and right on every Windows target,
  * ARM64 included (where MSVC's volatile is not acquire/release). */
