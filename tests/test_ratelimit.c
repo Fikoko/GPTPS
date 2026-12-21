@@ -245,8 +245,9 @@ static void case_threaded_tag(void)
     gptps_ratelimit_close(rl);
 }
 
-/* d items on one key, one token every `per` ms; returns how many DEFER answers it took */
-static uint64_t drain(unsigned flags, int d, uint32_t per)
+/* d items on one key, one token every `per` ms; returns how many DEFER answers it
+ * took, and how many of them booked a token (*booked) */
+static uint64_t drain(unsigned flags, int d, uint32_t per, uint64_t *booked)
 {
     gptps *e = open_engine(1, 4);
     gptps_ratelimit *rl = NULL;
@@ -254,6 +255,7 @@ static uint64_t drain(unsigned flags, int d, uint32_t per)
     gptps_ratelimit_stats s;
     gptps_handle h;
     int i, k;
+    *booked = 0;
     if (!e) { CHECK(e != NULL); return 0; }
     memset(&c, 0, sizeof c);
     c.struct_size = sizeof c; c.key = GPTPS_RATELIMIT_KEY_GLOBAL; c.flags = flags;
@@ -271,18 +273,29 @@ static uint64_t drain(unsigned flags, int d, uint32_t per)
     CHECK(s.admitted == (uint64_t)d);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
     gptps_ratelimit_close(rl);
+    *booked = s.booked;
     return s.deferred;
 }
 
+/* Booking tells each waiter when its token is due, and the engine asks a DEFERred
+ * item again no sooner than retry_after_ms after the ask that deferred it; so a
+ * booked item is never asked before its time, and each waiter is DEFERred exactly
+ * once (the one answer that booked it), however late the host runs the steps. Every
+ * DEFER beyond the bookings is a booked item brought back early and told to wait
+ * again - which the engine did when it counted a retry from the start of a slow pass
+ * rather than from the ask (40 waiters: 64 answers on a TSan run). */
 static void case_book_shape(void)
 {
     const int d = 40;
-    uint64_t herd = drain(0, d, 4);
-    uint64_t book = drain(GPTPS_RATELIMIT_BOOK, d, 4);
-    printf("ratelimit: %d waiters, DEFER answers: %llu without booking, %llu with\n",
-           d, (unsigned long long)herd, (unsigned long long)book);
+    uint64_t hb, bb;
+    uint64_t herd = drain(0, d, 4, &hb);
+    uint64_t book = drain(GPTPS_RATELIMIT_BOOK, d, 4, &bb);
+    printf("ratelimit: %d waiters, DEFER answers: %llu without booking, %llu with (%llu booked)\n",
+           d, (unsigned long long)herd, (unsigned long long)book, (unsigned long long)bb);
     CHECK(herd >= (uint64_t)(4 * d));                          /* about d*d/2: every token wakes all */
-    CHECK(book <= (uint64_t)(d + d / 4));                      /* about d: each waiter once */
+    CHECK(hb == 0);
+    CHECK(bb < (uint64_t)d);                                   /* the first starts at once */
+    CHECK(book == bb);                                         /* each waiter told once, never re-asked early */
 }
 
 int main(void)

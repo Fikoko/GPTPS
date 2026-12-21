@@ -2272,7 +2272,9 @@ typedef enum {
 #define GPTPS_SEAM_TRANSPORT GPTPS_SEAM_COMPOSITION
 
 /* Constraint hook result (constraint seam, frozen v1.9). retry_after_ms is
- * honored on DEFER so the dispatcher schedules a wake at T (no busy-spin). */
+ * honored on DEFER so the dispatcher schedules a wake at T (no busy-spin). It is
+ * counted from the call's in->now_ms (when the struct has it): the item is not
+ * consulted again before now_ms + retry_after_ms on that clock. */
 typedef enum { GPTPS_ADMIT = 0, GPTPS_DENY, GPTPS_DEFER } gptps_admit_decision;
 
 /* Per-item admission context handed to a constraint hook. `struct_size` is

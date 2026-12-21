@@ -2400,8 +2400,10 @@ static uint64_t min_nonzero(uint64_t a, uint64_t b)
 
 /* Consult every constraint hook. Any DENY rejects; otherwise DEFER (with the
  * largest requested retry delay) or ADMIT. Runs on the dispatcher thread, so
- * hooks must be non-blocking. */
-static gptps_admit_decision run_constraints(gptps *e, gptps_item *it, uint32_t *retry_after)
+ * hooks must be non-blocking. *asked_at is the now_ms the hooks were given: a
+ * retry_after_ms is counted from it, not from the pass's earlier `now`. */
+static gptps_admit_decision run_constraints(gptps *e, gptps_item *it, uint32_t *retry_after,
+                                            uint64_t *asked_at)
 {
     gptps_constraint *c;
     gptps_admit_decision result = GPTPS_ADMIT;
@@ -2417,6 +2419,7 @@ static gptps_admit_decision run_constraints(gptps *e, gptps_item *it, uint32_t *
     in.payload_len = it->payload_len;
     in.deadline_ms = it->due_ms;
     in.now_ms      = gptps_hal_monotonic_ms();
+    *asked_at      = in.now_ms;
     in.tag         = it->tag;
     for (c = e->constraints; c; c = c->next) {
         uint32_t ra = 0;
@@ -3162,6 +3165,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
             gptps_item *top = e->intake.head;            /* ordered intake: the head IS `top` */
             uint64_t *snap = NULL;                       /* named-resource reservation snapshot */
             uint32_t retry_after = 0;
+            uint64_t asked_at = now;
             gptps_admit_decision dec;
 
             /* Because intake is in admission order, the FIRST item that fits the live
@@ -3270,10 +3274,17 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
             /* whatever is decided for `best`, both walks go on from past it */
             from = gfrom = best->next;
 
-            dec = run_constraints(e, best, &retry_after); /* consulted only on the chosen item */
+            dec = run_constraints(e, best, &retry_after, &asked_at); /* consulted only on the chosen item */
             if (dec == GPTPS_DEFER) {
                 intake_unlink(e, best);
-                best->not_before_ms = now + retry_after; /* re-check after the delay */
+                /* Re-check after the delay, counted from the time the hooks were
+                 * asked at. The pass's `now` was read before its walk, and a pass
+                 * that defers many items (or runs slowly) reads the clock again for
+                 * each hook later than that: from `now`, an item came back up to the
+                 * pass's length early - a hook that named the exact time its answer
+                 * changes (a rate limiter's booked token) was asked again before it
+                 * and had to DEFER once more. */
+                best->not_before_ms = (asked_at > now ? asked_at : now) + retry_after;
                 delayed_insert(e, best);
                 best->wait = GPTPS_WAIT_DEFERRED;
                 next_wake = min_nonzero(next_wake, best->not_before_ms);

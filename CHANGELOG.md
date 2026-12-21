@@ -584,6 +584,17 @@ the release version and is documented in `include/gptps.h`.
 
 ### Fixed
 
+- **A constraint's `retry_after_ms` is counted from the ask, not from the start of the
+  pass.** A DEFERred item was parked until the pass's `now` plus the delay, but `now`
+  was read before the admission walk and each hook is given a fresh `now_ms`; in a pass
+  that deferred many items, or ran slowly (a sanitizer, a loaded host), the later ones
+  came back up to the pass's length before the time their hook named. A hook that names
+  the exact time its answer changes was then asked too early and had to DEFER again:
+  `gptps_ratelimit` with `GPTPS_RATELIMIT_BOOK` answered 64 DEFERs for 40 waiters on a
+  TSan run, where booking promises one each. The item now waits from the `now_ms` its
+  hooks saw, which `gptps.h` states. `tests/test_constraint.c` makes the slow pass
+  deterministic; `tests/test_ratelimit.c` checks that every DEFER under booking is a
+  booking.
 - **A stop that lands as a body returns `GPTPS_PENDING` is no longer lost** (ABI 2.12,
   not yet released). `execute()` read the cancel flag with the engine lock released and
   then took the lock to park the attempt in `pending`; a `gptps_cancel`,
