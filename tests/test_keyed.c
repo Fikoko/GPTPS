@@ -536,8 +536,15 @@ static void test_overflow(void)
     CHECK(st.overflow >= 2 && st.keys == 2);
     CHECK(g_warn == 1);                               /* said once */
     complete(e, h[0], GPTPS_OK);
-    STEP_UNTIL(e, LD(g_pend[h[2]]) == 1);
-    CHECK(LD(g_pend[h[2]]) == 1 && LD(g_pend[h[3]]) == 0);  /* its own limit still holds */
+    /* Key 3 got the freed key slot, and exactly one of its two items runs: its own
+     * limit of 1 still holds. Which one is not promised: both were DEFERred (overflow)
+     * and are re-asked every recheck_ms, and the first asked after the slot frees wins
+     * (macOS and s390x asked h[3] first). Submission order is a STRAND promise. */
+    STEP_UNTIL(e, pending_count(h + 2, 2) >= 1);
+    CHECK(pending_count(h + 2, 2) == 1);
+    sleep_ms(3); step(e);                                    /* a few re-asks later: still one */
+    CHECK(pending_count(h + 2, 2) == 1);
+    CHECK(gptps_keyed_running(k, 3) == 1);
     for (;;) {
         int any = 0;
         for (i = 0; i < 4; ++i) if (LD(g_pend[h[i]])) { complete(e, h[i], GPTPS_OK); any = 1; }
