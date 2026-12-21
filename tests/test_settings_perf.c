@@ -201,11 +201,19 @@ int main(void)
     /* A probe of the one registry at a single repetition first: a phase gone
      * quadratic is PARTS times slower there, and repeating it 32 times over would take
      * minutes - past the test's timeout, with no ratio printed. Past twice the bar it
-     * fails now; a stall on a shared runner does not reach that. */
-    if (!fails) {
-        measure(t, 1, 1, b);
+     * fails now - if three probes say so: one can meet a stall on a shared runner
+     * (a 250 ms write stall gave save a ratio of 24 once), three in a row do not. */
+    for (i = 0; i < 3 && !fails; ++i) {
+        int too_far = 0;
+        if (i == 0) measure(t, 1, 1, b);
+        else {
+            measure(t, 1, 1, y);
+            for (p = 0; p < PHASES; ++p) if (y[p] < b[p]) b[p] = y[p];
+        }
         for (p = 0; p < PHASES; ++p)
-            if (a[p] >= 10.0 && b[p] >= 2.0 * MAX_RATIO * a[p]) reps = 0;
+            if (a[p] >= 10.0 && b[p] >= 2.0 * MAX_RATIO * a[p]) too_far = 1;
+        if (!too_far) break;
+        if (i == 2) reps = 0;
     }
     /* Healthy: repeat until the quickest phase is timed too. */
     while (!fails && reps) {
