@@ -191,26 +191,44 @@ int main(void)
      * it early. Past 4096 types (49,152 settings), repeat instead. Then repeat until
      * the quickest phase is timed too. b is the one registry. */
     for (;;) {
-        double slow = 0.0, quick = 1e300;
-        measure(t, PARTS, reps, a);
+        double slow = 0.0;
+        measure(t, PARTS, 1, a);
         if (fails) break;
-        for (p = 0; p < PHASES; ++p) { if (a[p] > slow) slow = a[p]; if (a[p] < quick) quick = a[p]; }
+        for (p = 0; p < PHASES; ++p) if (a[p] > slow) slow = a[p];
         if (slow < 100.0 && t < 4096) t *= 2;
-        else if (quick < 40.0 && reps < 32 && slow < 2000.0) reps *= 2;
         else break;
     }
-    if (!fails) measure(t, 1, reps, b);
+    /* A probe of the one registry at a single repetition first: a phase gone
+     * quadratic is PARTS times slower there, and repeating it 32 times over would take
+     * minutes - past the test's timeout, with no ratio printed. Past twice the bar it
+     * fails now; a stall on a shared runner does not reach that. */
+    if (!fails) {
+        measure(t, 1, 1, b);
+        for (p = 0; p < PHASES; ++p)
+            if (a[p] >= 10.0 && b[p] >= 2.0 * MAX_RATIO * a[p]) reps = 0;
+    }
+    /* Healthy: repeat until the quickest phase is timed too. */
+    while (!fails && reps) {
+        double slow = 0.0, quick = 1e300;
+        for (p = 0; p < PHASES; ++p) { if (a[p] > slow) slow = a[p]; if (a[p] < quick) quick = a[p]; }
+        if (!(quick < 40.0 && reps < 32 && slow < 2000.0)) break;
+        reps *= 2;
+        measure(t, PARTS, reps, a);
+        if (fails) break;
+    }
+    if (!fails && reps > 1) measure(t, 1, reps, b);
+    if (!reps) reps = 1;                               /* a and b stand at one repetition */
     /* Best of three each, then up to four more pairs for a phase still over the bar -
      * a stall on a shared runner does not repeat, a quadratic path is slow in every
-     * run. Not past twice the bar: that is no stall. */
+     * run. Not past twice the bar, at any point: that is no stall. */
     for (i = 0; i < 6 && !fails; ++i) {
         int over = 0, too_far = 0;
+        for (p = 0; p < PHASES; ++p) {
+            double r = a[p] > 0.0 ? b[p] / a[p] : 0.0;
+            if (a[p] >= 10.0 && r >= MAX_RATIO) { if (r < 2.0 * MAX_RATIO) over = 1; else too_far = 1; }
+        }
+        if (too_far || (i >= 2 && !over)) break;
         if (i >= 2) {
-            for (p = 0; p < PHASES; ++p) {
-                double r = a[p] > 0.0 ? b[p] / a[p] : 0.0;
-                if (a[p] >= 10.0 && r >= MAX_RATIO) { if (r < 2.0 * MAX_RATIO) over = 1; else too_far = 1; }
-            }
-            if (!over || too_far) break;
             printf("  over the bar: measuring again\n");
             fflush(stdout);
         }
