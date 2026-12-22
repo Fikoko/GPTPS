@@ -53,6 +53,8 @@ static int32_t  g_prio[256];
 static int      g_seen[256], g_runs[256];
 static uint64_t g_tag[256];
 static uint64_t g_p_start;   /* case 7: the 1 ms start, on wall_ms(), at least the queue's */
+static uint64_t g_w_first;   /* wall_ms() before run 1's first submit */
+static uint64_t g_w_span;    /* from g_w_first to a wall_ms() after run 3's recovery */
 
 static int64_t spy(const gptps_sched_input *in, void *ud)
 {
@@ -195,13 +197,21 @@ static gptps_submit_options due_in(uint64_t ms, int32_t prio)
     return o;
 }
 
-/* "due in about `ms`" after a restart: what was left, give or take the test's own run */
+/* "due in about `ms`" after a restart: what was left - never more than was given, and
+ * short of it by no more than the wall-clock time from the submit to the recovery. The
+ * queue journals the due time on the wall clock and gives back what is left of it on
+ * the same clock, so the test bounds that time with its own reads of it, around both,
+ * rather than with a fixed allowance: runs 1 to 3 journal and compact, and on a slow
+ * disk or under emulation they can take seconds. */
 static int left_about(unsigned char t, uint64_t ms)
 {
     uint64_t left;
     if (!g_seen[t] || !g_dl[t] || g_dl[t] < g_enq[t]) return 0;
     left = g_dl[t] - g_enq[t];
-    return left <= ms && left + 5000u >= ms;
+    if (!(left <= ms && left + g_w_span >= ms))
+        printf("  '%c': %llu ms left of %llu, %llu ms from the submit to the recovery\n", t,
+               (unsigned long long)left, (unsigned long long)ms, (unsigned long long)g_w_span);
+    return left <= ms && left + g_w_span >= ms;
 }
 
 int main(void)
@@ -215,6 +225,7 @@ int main(void)
     /* run 1: journal, never step - all of it is still pending at shutdown */
     e = open_engine();
     dq = gptps_dq_open(e, JOURNAL); CHECK(dq != NULL);
+    g_w_first = wall_ms();
     t = 'a'; o = due_in(600000, 7);                     /* due in ten minutes, priority 7 */
     CHECK(gptps_dq_submit_ex(dq, "ok", &t, 1, &o, NULL) == GPTPS_OK);
     t = 'l'; o = due_in(0, 0);                          /* due now: late by the next run */
@@ -297,6 +308,7 @@ int main(void)
     e = open_engine();
     dq = gptps_dq_open(e, JOURNAL); CHECK(dq != NULL);
     CHECK(gptps_dq_recover(dq) == 10);
+    g_w_span = wall_ms() - g_w_first;
     drain(e);
 
     /* 1) and 3): priority and what is left of the due time */
