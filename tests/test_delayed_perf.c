@@ -46,8 +46,14 @@
 #  include <time.h>
 #endif
 
-/* A fine clock of its own, as in cancel_perf: the engine's millisecond one is too
- * coarse on Windows for a ratio. */
+/* This thread's CPU time in ms, on a fine clock. Wall time counts every preemption
+ * on a loaded runner, and the runs a ratio compares meet different ones: with 8 jobs
+ * on 2 cores here, one run of shape 1 that lost the core read 50 ms at 8,000 steps,
+ * stopped the sizing there - 1 ms of work - and its best of three still read 49 against
+ * the bigger backlog's 1 (a ratio of 0.02: a gate that could not have failed; a stall
+ * on the other side reads 50 and fails). CPU time leaves the wait out and counts what
+ * the code did. Windows has no fine thread CPU clock (GetThreadTimes moves in ~15.6 ms
+ * ticks): the performance counter there. */
 static double now_ms(void)
 {
 #if defined(_WIN32)
@@ -56,6 +62,10 @@ static double now_ms(void)
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
 #else
     struct timespec t;
+#  if defined(CLOCK_THREAD_CPUTIME_ID)
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0)
+        return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+#  endif
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
 #endif
