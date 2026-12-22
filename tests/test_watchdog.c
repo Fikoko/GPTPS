@@ -15,6 +15,12 @@
  *      gptps_watchdog_beat) for longer than its interval finishes; one that goes
  *      silent is cancelled no sooner than its interval after its last beat; a type
  *      with interval 0 may be silent as long as it likes.
+ *
+ * The intervals are long next to the gaps between beats (and, in 1 and 3, next to the
+ * time between a beat and the tick that reads it): a run's thread can be stopped by
+ * the OS for tens of ms on a loaded runner, and a watchdog is right to cancel a run
+ * whose beats stall past its interval - so a short margin fails the test, not the
+ * add-on.
  */
 #include "gptps_watchdog.h"
 #include <stdio.h>
@@ -68,16 +74,16 @@ static gptps_status pend_body(gptps_ctx *c, void *u)
 static gptps_status ok_body(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS_OK; }
 
 static gptps_watchdog *g_wd;
-static gptps_status steady_body(gptps_ctx *c, void *u)      /* beats for 400 ms */
+static gptps_status steady_body(gptps_ctx *c, void *u)      /* beats for 1000 ms */
 {
     uint64_t t0 = gptps_now_ms(c), last = 0;
     (void)u;
-    while (gptps_now_ms(c) - t0 < 400) {
+    while (gptps_now_ms(c) - t0 < 1000) {
         if (gptps_is_cancelled(c)) return GPTPS_E_CANCELLED;
         if (gptps_now_ms(c) - last >= 20) {
             last = gptps_now_ms(c);
             /* both kinds of beat: the first half by progress, the rest directly */
-            if (last - t0 < 200) gptps_progress(c, last - t0, 400);
+            if (last - t0 < 500) gptps_progress(c, last - t0, 1000);
             else CHECK(gptps_watchdog_beat(g_wd, c) == GPTPS_OK);
         }
     }
@@ -99,7 +105,7 @@ static gptps_status hang_body(gptps_ctx *c, void *u)        /* beats 150 ms, the
         if (now - t0 > 10000) return GPTPS_E_TASK;           /* never cancelled: fail */
     }
 }
-static gptps_status quiet_body(gptps_ctx *c, void *u) { (void)u; spin_ms(250); return gptps_is_cancelled(c) ? GPTPS_E_CANCELLED : GPTPS_OK; }
+static gptps_status quiet_body(gptps_ctx *c, void *u) { (void)u; spin_ms(600); return gptps_is_cancelled(c) ? GPTPS_E_CANCELLED : GPTPS_OK; }
 
 static void reg(gptps *e, const char *n, gptps_run_fn f)
 {
@@ -145,7 +151,7 @@ static gptps_watchdog_action spare_then_requeue(gptps_handle h, const char *task
                                                 uint64_t idle_ms, void *u)
 {
     (void)h; (void)u;
-    CHECK(strcmp(task, "pend") == 0 && idle_ms >= 50);
+    CHECK(strcmp(task, "pend") == 0 && idle_ms >= 200);
     g_cb_tag = tag;
     return g_calls++ == 0 ? GPTPS_WATCHDOG_SPARE : GPTPS_WATCHDOG_REQUEUE;
 }
@@ -165,19 +171,22 @@ int main(void)
     e = open_engine(GPTPS_RUN_MANUAL, 1); if (!e) return 1;
     CHECK(gptps_watchdog_install(e, NULL, &wd) == GPTPS_OK);
     CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 0 && next == UINT64_MAX);
-    CHECK(gptps_watchdog_set_task(wd, "pend", 60) == GPTPS_OK);
+    /* 200 ms: each tick below follows a beat at once, but a stall of the test's
+     * thread between the two (or between the step and the first tick) longer than the
+     * interval would rightly count as silence */
+    CHECK(gptps_watchdog_set_task(wd, "pend", 200) == GPTPS_OK);
     h = submit_tag(e, "pend", 1);
     CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1);            /* runs, returns PENDING */
     CHECK(gptps_watchdog_stats_get(wd, &st) == GPTPS_OK && st.watched == 1);
-    CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 0 && next > 0 && next <= 60);
-    for (i = 0; i < 4; ++i) {                                  /* 4 x 30 ms > 60, kept alive */
-        spin_ms(30);
+    CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 0 && next > 0 && next <= 200);
+    for (i = 0; i < 4; ++i) {                                  /* 4 x 100 ms > 200, kept alive */
+        spin_ms(100);
         CHECK(gptps_watchdog_beat_handle(wd, h) == GPTPS_OK);
         CHECK(gptps_watchdog_tick(wd, &acted, NULL) == GPTPS_OK && acted == 0);
     }
     s = slot_of(h);
     CHECK(g_end[s] == 0);
-    spin_ms(70);                                                /* silent past 60 ms */
+    spin_ms(250);                                               /* silent past 200 ms */
     CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 1);
     CHECK(g_end[s] == 1 && g_st[s] == GPTPS_E_CANCELLED);       /* closed at once, once */
     CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 0 && next == UINT64_MAX);
@@ -190,7 +199,7 @@ int main(void)
     h2 = submit_tag(e, "pend", 1);
     CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1);
     CHECK(gptps_watchdog_beat_handle(wd, h2) == GPTPS_E_NOTFOUND);
-    spin_ms(80);
+    spin_ms(250);
     CHECK(gptps_watchdog_tick(wd, &acted, NULL) == GPTPS_OK && acted == 0);
     CHECK(gptps_complete(e, g_tok[slot_of(h2)], GPTPS_OK, NULL, 0) == GPTPS_OK);
     CHECK(g_end[slot_of(h2)] == 1 && g_st[slot_of(h2)] == GPTPS_OK);
@@ -203,7 +212,7 @@ int main(void)
     /* ===== 3) on_stale: SPARE, then REQUEUE ===== */
     e = open_engine(GPTPS_RUN_MANUAL, 1); if (!e) return 1;
     memset(&c, 0, sizeof c);
-    c.default_stale_ms = 50;
+    c.default_stale_ms = 200;
     c.on_stale = spare_then_requeue;
     CHECK(gptps_watchdog_install(e, &c, &wd) == GPTPS_OK);
     CHECK(gptps_watchdog_set_task(wd, "ok", 0) == GPTPS_OK);
@@ -211,11 +220,11 @@ int main(void)
     hq = submit_tag(e, "pend", 2);
     s = slot_of(hq);
     CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1);
-    spin_ms(60);
+    spin_ms(250);
     CHECK(gptps_watchdog_tick(wd, &acted, &next) == GPTPS_OK && acted == 0);   /* spared */
-    CHECK(g_calls == 1 && g_cb_tag == 2 && next > 0 && next <= 50);
+    CHECK(g_calls == 1 && g_cb_tag == 2 && next > 0 && next <= 200);
     CHECK(gptps_watchdog_tick(wd, &acted, NULL) == GPTPS_OK && acted == 0 && g_calls == 1);
-    spin_ms(60);
+    spin_ms(250);
     CHECK(gptps_watchdog_tick(wd, &acted, NULL) == GPTPS_OK && acted == 1);   /* requeued */
     CHECK(g_preempt[s] == 1 && g_end[s] == 0);
     {
@@ -255,10 +264,12 @@ int main(void)
         reg(e, "hang", hang_body);
         reg(e, "quiet", quiet_body);
         memset(&c, 0, sizeof c);
-        /* 150: gptps_progress lets one report through per 100 ms (GPTPS_PROGRESS_MIN_MS),
-         * so steady's progress beats come 100 ms apart - an interval of 100 would be a
-         * coin toss for it */
-        c.default_stale_ms = 150; c.period_ms = 10;
+        /* 400: gptps_progress lets one report through per 100 ms (GPTPS_PROGRESS_MIN_MS),
+         * so steady's progress beats come 100-120 ms apart. With 150 the margin was
+         * 30-50 ms, and a loaded runner (one CPU shared by the three bodies, the
+         * watchdog's thread and this one's wait; hal_chaos's 16 ms clock) stalled
+         * steady that long: it was cancelled while it still beat. */
+        c.default_stale_ms = 400; c.period_ms = 10;
         CHECK(gptps_watchdog_install(e, &c, &wd) == GPTPS_OK);
         g_wd = wd;
         CHECK(gptps_watchdog_set_task(wd, "quiet", 0) == GPTPS_OK);
@@ -281,10 +292,15 @@ int main(void)
         CHECK(g_end[slot_of(hs)] == 1 && g_st[slot_of(hs)] == GPTPS_OK);
         CHECK(g_end[slot_of(hl)] == 1 && g_st[slot_of(hl)] == GPTPS_OK);
         CHECK(g_end[slot_of(hh)] == 1 && g_st[slot_of(hh)] == GPTPS_E_CANCELLED);
-        /* not cancelled while it still beat */
-        if (g_hang_cancel_seen < g_hang_last_beat + 150)
+        /* Not cancelled while it still beat. g_hang_last_beat is read before the
+         * gptps_progress call that delivers the beat, so a hang thread stalled inside
+         * that call while the watchdog scans counts as silent from the beat before: with
+         * 150 that happened on a loaded runner (the last call took 60-150 ms to return,
+         * and the cancel came from the beat at t0). Beats stop at 150 ms, so with 400 it
+         * takes a stall of 250 ms inside one call. */
+        if (g_hang_cancel_seen < g_hang_last_beat + 400)
             printf("hang: last beat %llu, cancel seen %llu\n", (unsigned long long)g_hang_last_beat, (unsigned long long)g_hang_cancel_seen);
-        CHECK(g_hang_cancel_seen >= g_hang_last_beat + 150);
+        CHECK(g_hang_cancel_seen >= g_hang_last_beat + 400);
         gptps_watchdog_stop(wd);
         gptps_watchdog_stop(wd);                                  /* idempotent */
         CHECK(gptps_watchdog_stats_get(wd, &st) == GPTPS_OK && st.cancelled == 1 && st.watched == 0);
