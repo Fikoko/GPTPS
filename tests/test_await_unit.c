@@ -12,8 +12,12 @@
  *
  * The add-on is compiled into this file with its condvar wait counted. Once every
  * thread is blocked, each further wait is a thread that woke, found its answer was not
- * there, and slept again: a needless wake-up. Expected 0; the bound, W, allows for
- * spurious wake-ups (POSIX permits them) and still fails the broadcast design ~15x.
+ * there, and slept again: a needless wake-up. Expected 0; the bound, W, still fails the
+ * broadcast design ~15x. Spurious wake-ups (POSIX permits them, at any rate, and the
+ * simulation HAL takes that freedom often: one scheduling point in 16 on some seeds)
+ * are not the add-on's doing, so they are told apart and left out: the add-on's
+ * signals and broadcasts are counted too, per condvar, and a wait that returns early
+ * with none sent to its condvar since it began woke spuriously.
  *
  *  1) W waits on W handles, answered one at a time: each gets its own result, with at
  *     most W needless wake-ups in all.
@@ -29,18 +33,55 @@
 #endif
 #include "addon_compat.h"          /* first: the real apx_cond_wait_ms, then count it */
 static int counted_wait(apx_cond *c, apx_mutex *m, unsigned ms);
-#define apx_cond_wait_ms counted_wait
+static void counted_signal(apx_cond *c);
+static APX_UNUSED void counted_broadcast(apx_cond *c);   /* the add-on has none now; one would count */
+#define apx_cond_wait_ms   counted_wait
+#define apx_cond_signal    counted_signal
+#define apx_cond_broadcast counted_broadcast
 #include "../addons/gptps_await.c"
 #undef apx_cond_wait_ms
+#undef apx_cond_signal
+#undef apx_cond_broadcast
 #include <pthread.h>
 #include <stdio.h>
 
-static int g_waits;              /* under the add-on's own mutex: no atomics needed */
+/* All of this is touched under the add-on's own mutex (it signals and waits holding
+ * it): no atomics needed. */
+static int g_waits;              /* waits begun */
+static int g_spurious;           /* waits that returned early with no wake sent to them */
+/* The condvars being waited on now, with a count of the wakes sent to each. */
+#define NCV 128
+static struct { apx_cond *c; int in; unsigned long sent; } g_cv[NCV];
+static int cv_slot(apx_cond *c)
+{
+    int i, free_at = -1;
+    for (i = 0; i < NCV; ++i) {
+        if (g_cv[i].in && g_cv[i].c == c) return i;
+        if (!g_cv[i].in && free_at < 0) free_at = i;
+    }
+    if (free_at >= 0) { g_cv[free_at].c = c; g_cv[free_at].sent = 0; }
+    return free_at;
+}
+static void cv_sent(apx_cond *c)
+{
+    int i;
+    for (i = 0; i < NCV; ++i) if (g_cv[i].in && g_cv[i].c == c) g_cv[i].sent += 1;
+}
 static int counted_wait(apx_cond *c, apx_mutex *m, unsigned ms)
 {
+    int k = cv_slot(c), rc;
+    unsigned long sent0 = k >= 0 ? g_cv[k].sent : 0;
     g_waits += 1;
-    return apx_cond_wait_ms(c, m, ms);
+    if (k >= 0) g_cv[k].in += 1;
+    rc = apx_cond_wait_ms(c, m, ms);
+    if (k >= 0) {
+        if (rc == 1 && g_cv[k].sent == sent0) g_spurious += 1;
+        g_cv[k].in -= 1;
+    }
+    return rc;
 }
+static void counted_signal(apx_cond *c)    { cv_sent(c); apx_cond_signal(c); }
+static APX_UNUSED void counted_broadcast(apx_cond *c) { cv_sent(c); apx_cond_broadcast(c); }
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
@@ -73,7 +114,9 @@ static int nwaiting(void)
     apx_mutex_unlock(&g_aw->mu);
     return n;
 }
-static int waits_now(void) { int n; apx_mutex_lock(&g_aw->mu); n = g_waits; apx_mutex_unlock(&g_aw->mu); return n; }
+/* waits begun, less those that followed a spurious wake-up */
+static int waits_now(void) { int n; apx_mutex_lock(&g_aw->mu); n = g_waits - g_spurious; apx_mutex_unlock(&g_aw->mu); return n; }
+static int spurious_now(void) { int n; apx_mutex_lock(&g_aw->mu); n = g_spurious; apx_mutex_unlock(&g_aw->mu); return n; }
 static void until_waiting(int n)
 { uint64_t t = gptps_now_ms(NULL); while (nwaiting() < n && gptps_now_ms(NULL) - t < 20000) { } }
 
@@ -92,7 +135,7 @@ int main(void)
     gptps_config cfg;
     pthread_t th[W];
     job jobs[W];
-    int i, base;
+    int i, base, sp0;
 
     memset(&cfg, 0, sizeof cfg);
     cfg.struct_size = sizeof cfg; cfg.limits.struct_size = sizeof cfg.limits;
@@ -109,7 +152,7 @@ int main(void)
     }
     until_waiting(W);
     CHECK(nwaiting() == W);
-    base = waits_now();
+    base = waits_now(); sp0 = spurious_now();
     for (i = 0; i < W; ++i) {
         finish(jobs[i].h, 7u * (uint32_t)i);
         pthread_join(th[i], NULL);
@@ -117,8 +160,8 @@ int main(void)
         CHECK(jobs[i].len == sizeof(uint32_t) && jobs[i].res && *(uint32_t *)jobs[i].res == 7u * (uint32_t)i);
         free(jobs[i].res);
     }
-    printf("%d waits, one event each: %d needless wake-ups (broadcast: ~%d)\n",
-           W, waits_now() - base, W * (W - 1) / 2);
+    printf("%d waits, one event each: %d needless wake-ups (broadcast: ~%d), %d spurious\n",
+           W, waits_now() - base, W * (W - 1) / 2, spurious_now() - sp0);
     CHECK(waits_now() - base <= W);
     CHECK(g_aw->n == 0);                             /* every one delivered, none to the ring */
 
@@ -132,14 +175,15 @@ int main(void)
         }
         until_waiting(W);
         CHECK(nwaiting() == W);
-        base = waits_now();
+        base = waits_now(); sp0 = spurious_now();
         for (i = 0; i < W; ++i) {
             finish((gptps_handle)(5000 + i), 0);     /* nobody waits on these: ring */
             pthread_join(th[i], NULL);
             CHECK(jobs[i].rc == GPTPS_OK);
             CHECK(gptps_await_count(g_aw) == s0 + (unsigned long)i + 1u);
         }
-        printf("%d quiesce calls, one event each: %d needless wake-ups\n", W, waits_now() - base);
+        printf("%d quiesce calls, one event each: %d needless wake-ups, %d spurious\n", W,
+               waits_now() - base, spurious_now() - sp0);
         CHECK(waits_now() - base <= W);
         CHECK(g_aw->qw == NULL && g_aw->qmin == (unsigned long)-1);
     }
