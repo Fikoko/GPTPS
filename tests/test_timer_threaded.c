@@ -4,16 +4,18 @@
  * test_timer_threaded.c - addons/gptps_timer driven by its own thread, on a THREADED
  * engine and the real clock.
  *
- *  1) an interval schedule (50 ms) run for ~600 ms of releases: every occurrence starts
- *     no EARLIER than its release t0 + (k-1)*50 - it was submitted up to lead_ms ahead
- *     with a start time, and the engine held it - each occurrence runs once, and no
- *     more ran than the grid has releases up to the remove, counted on the timer's own
- *     clock (not assumed from the sleep, which a loaded or macOS host overshoots);
- *  2) QUEUE_ONE with a body that takes 120 ms against a 50 ms period: never two runs at
- *     once, and no backlog - about one run per 120 ms, not one per release;
- *  3) schedules added and removed while the thread runs: after a remove returns, at
- *     most the occurrence already released starts (the parked one is cancelled);
- *  4) stop joins the thread before gptps_shutdown, and every handle reaches exactly one
+ *  1) an interval schedule (50 ms) run for at least ~600 ms of releases and 5 runs:
+ *     every occurrence starts no EARLIER than its release t0 + (k-1)*50 - it was
+ *     submitted up to lead_ms ahead with a start time, and the engine held it - each
+ *     occurrence runs once, and none released after the remove ever runs (the parked
+ *     one is cancelled): no more ran than the grid has releases up to the remove,
+ *     counted on the timer's own clock (not assumed from the sleep, which a loaded or
+ *     macOS host overshoots);
+ *  2) QUEUE_ONE with a body that takes 120 ms against a 50 ms period, added while the
+ *     thread runs: never two runs at once, and no backlog - releases that come while
+ *     one runs and one is held are skipped, and the runs are no more than the elapsed
+ *     time fits;
+ *  3) stop joins the thread before gptps_shutdown, and every handle reaches exactly one
  *     terminal event.
  * Timing bounds are loose on purpose: a loaded runner delays starts, which is allowed;
  * an early start never is.
@@ -44,6 +46,10 @@ static void sleep_ms(unsigned ms)
     while (nanosleep(&ts, &ts) != 0) { }
 #endif
 }
+
+/* Waits are bounded by the clock, never by a count of sleeps, and generously: what is
+ * waited for is a number of runs, which a loaded runner or s390x under qemu delays. */
+#define WAIT_MAX_MS 30000u
 
 #define RMAX 1024
 static uint64_t g_start[RMAX];
@@ -109,7 +115,7 @@ static void case_interval(void)
     gptps_timer_job j;
     gptps_timer_id id;
     gptps_timer_info in;
-    uint64_t t0, t_rm, due;
+    uint64_t t0, t_rm, due, tw;
     int i, k, n;
     CHECK(e != NULL);
     if (!e) return;
@@ -124,29 +130,35 @@ static void case_interval(void)
     CHECK(gptps_timer_start(tm) == GPTPS_E_BUSY);
     CHECK(gptps_timer_tick(tm, NULL) == GPTPS_E_BUSY);     /* the thread drives it */
     sleep_ms(700);
+    /* A series, not one or two runs: 700 ms is 13 releases, but a loaded host may start
+     * them late, so wait - by the clock - until five have started. */
+    tw = gptps_now_ms(NULL);
+    while (__atomic_load_n(&g_n, __ATOMIC_SEQ_CST) < 5 && gptps_now_ms(NULL) - tw < WAIT_MAX_MS)
+        sleep_ms(10);
+    CHECK(__atomic_load_n(&g_n, __ATOMIC_SEQ_CST) >= 5);
     CHECK(gptps_timer_remove(tm, id) == GPTPS_OK);
     /* Read after remove returned, on the timer's clock: no occurrence whose release is
      * later than this may run (remove cancels the one parked for its release). */
     t_rm = gptps_now_ms(NULL);
-    n = __atomic_load_n(&g_n, __ATOMIC_SEQ_CST);
     sleep_ms(150);
-    /* An occurrence already released when remove ran is due work and runs on (it may
-     * not have started yet); the one parked for its release was cancelled. So at most
-     * one more start, never the 3 more 150 ms of releases would bring. */
-    CHECK(__atomic_load_n(&g_n, __ATOMIC_SEQ_CST) <= n + 1);
+    CHECK(gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL) == GPTPS_OK);
+    gptps_shutdown(e);
+    /* Every run, counted once the shutdown has joined the workers. An occurrence already
+     * released when remove ran is due work and runs on, however late - and a starved
+     * dispatcher can hold several such, so "at most one more start after the remove"
+     * (as this said) is not promised. What is: none released after it runs - the
+     * per-run check below - so no more ran than the releases the grid had reached by
+     * the remove: t0, t0+50, ..., <= t_rm. The sleeps ask for 700 ms (13 releases), but
+     * a sleep may run long - macOS routinely overshoots by tens of ms under load - and
+     * every release it passes is due work. So the bound is what the timer's clock
+     * covered, not 13. */
     n = __atomic_load_n(&g_n, __ATOMIC_SEQ_CST);
-    /* The releases the grid had reached by the remove: t0, t0+50, ..., <= t_rm. The sleep
-     * asks for 700 ms (100 ms to t0, then ~600 ms: 13 releases), but a sleep may run
-     * long - macOS routinely overshoots by tens of ms under load - and every release it
-     * passes is due work. So the bound is what the timer's clock covered, not 13. */
     due = t_rm < t0 ? 0 : (t_rm - t0) / 50 + 1;
     printf("interval: %d runs, %llu releases due by the remove (%llu ms after t0)\n", n,
            (unsigned long long)due, (unsigned long long)(t_rm - t0));
     /* At most one run per release (a starved timer may coalesce several into one, so
      * fewer is allowed), and still a series, not one or two runs. */
     CHECK(n >= 5 && (uint64_t)n <= due);
-    CHECK(gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL) == GPTPS_OK);
-    gptps_shutdown(e);
     /* The runs' own records, read once the shutdown has joined the workers that wrote
      * them: before that, a body can still be writing its slot (TSan saw that race). */
     for (i = 0; i < n && i < RMAX; ++i) {
@@ -178,6 +190,7 @@ static void case_queue_one(void)
     gptps_timer_job j;
     gptps_timer_id id, extra;
     gptps_timer_info in;
+    uint64_t t_begin, t_end, tw;
     int n;
     CHECK(e != NULL);
     if (!e) return;
@@ -186,18 +199,36 @@ static void case_queue_one(void)
     CHECK(tm != NULL);
     CHECK(gptps_timer_start(tm) == GPTPS_OK);
     job_init(&j, GPTPS_TIMER_OVERLAP_QUEUE_ONE);
+    t_begin = gptps_now_ms(NULL);
     CHECK(gptps_timer_add_interval(tm, &j, 50, 0, &id) == GPTPS_OK);   /* added while running */
     CHECK(gptps_timer_add_cron(tm, &j, "0 0 1 1 *", 0, &extra) == GPTPS_OK);
     sleep_ms(800);
+    /* 800 ms is ~6 runs and ~9 skipped releases; a loaded host may get through fewer,
+     * so wait - by the clock - until three runs and three skips have happened. */
+    memset(&in, 0, sizeof in); in.struct_size = sizeof in;
+    tw = gptps_now_ms(NULL);
+    for (;;) {
+        CHECK(gptps_timer_get_info(tm, id, &in) == GPTPS_OK);
+        if ((__atomic_load_n(&g_n, __ATOMIC_SEQ_CST) >= 3 && in.skipped_overlap >= 3) ||
+            gptps_now_ms(NULL) - tw >= WAIT_MAX_MS) break;
+        sleep_ms(10);
+    }
     CHECK(gptps_timer_remove(tm, extra) == GPTPS_OK);
     CHECK(gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL) == GPTPS_OK);
     memset(&in, 0, sizeof in); in.struct_size = sizeof in;
     CHECK(gptps_timer_get_info(tm, id, &in) == GPTPS_OK);
     n = __atomic_load_n(&g_n, __ATOMIC_SEQ_CST);
-    printf("queue_one: %d runs, %llu skipped, max %d at once\n", n,
-           (unsigned long long)in.skipped_overlap, g_max_running);
-    CHECK(g_max_running == 1);
-    CHECK(n >= 3 && n <= 8);
+    t_end = gptps_now_ms(NULL);
+    printf("queue_one: %d runs in %llu ms, %llu skipped, max %d at once\n", n,
+           (unsigned long long)(t_end - t_begin), (unsigned long long)in.skipped_overlap,
+           __atomic_load_n(&g_max_running, __ATOMIC_SEQ_CST));
+    CHECK(__atomic_load_n(&g_max_running, __ATOMIC_SEQ_CST) == 1);
+    /* No backlog: the runs never overlap and each sleeps at least 120 ms, so no more
+     * started than the time from the add to now fits - counted at 100 ms a run, for a
+     * clock coarser than the sleep - however long the host took (the 800 ms sleep may
+     * run long, and every release it passes is a chance to run). Was "<= 8", which a
+     * sleep that overshoots by a few hundred ms (macOS under load) rightly exceeds. */
+    CHECK(n >= 3 && (uint64_t)n <= (t_end - t_begin) / 100u + 2u);
     CHECK(in.skipped_overlap >= 3);
     gptps_shutdown(e);
     CHECK(g_queued == g_terminal);
