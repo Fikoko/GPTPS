@@ -56,6 +56,15 @@ static void sink(gptps_log_level lvl, const char *msg, void *u)
 }
 static int logged(const char *s)
 {   int r; pthread_mutex_lock(&g_log_mu); r = strstr(g_log, s) != NULL; pthread_mutex_unlock(&g_log_mu); return r; }
+static int logged_times(const char *s)
+{
+    int n = 0;
+    const char *p;
+    pthread_mutex_lock(&g_log_mu);
+    for (p = strstr(g_log, s); p; p = strstr(p + 1, s)) ++n;
+    pthread_mutex_unlock(&g_log_mu);
+    return n;
+}
 static void log_clear(void)
 {   pthread_mutex_lock(&g_log_mu); g_log[0] = 0; pthread_mutex_unlock(&g_log_mu); }
 
@@ -184,7 +193,11 @@ static gptps_status init_ex(gptps *e, void *u)
     (void)e; (void)u;
     if (getppid() == g_parent) return GPTPS_OK;
     if (g_init_mode == 1) return GPTPS_E_INVAL;
-    if (g_init_mode == 2) for (;;) nap(1000);
+    if (g_init_mode == 2) {                    /* say it got here (case 8 waits for it), then hang */
+        int fd = open(g_mark, O_WRONLY | O_APPEND | O_CREAT, 0600);
+        if (fd >= 0) { if (write(fd, "i", 1) != 1) { } close(fd); }
+        for (;;) nap(1000);
+    }
     return GPTPS_OK;
 }
 
@@ -261,12 +274,25 @@ int main(void)
     /* 3. The cap, and the backoff before each replacement. */
     {
         gptps_xport *xp = open_handler(1, 2, 150, 150);
+        uint64_t t0, t_up = 0;
         log_clear();
         CHECK(xp); if (!xp) return 1;
+        t0 = gptps_now_ms(NULL);                     /* before the death: its backoff starts later */
         CHECK(submit_plain(xp, "die") == GPTPS_E_IO);
         CHECK(gptps_xport_live(xp) == 0);            /* retired before the E_IO was reported */
-        nap(40);
-        CHECK(gptps_xport_live(xp) == 0);            /* still inside its 150 ms backoff */
+        /* Not up before its 150 ms backoff. The add-on waits it out on this same clock
+         * (gptps_now_ms), from a reading taken after t0, so whenever the slot is first
+         * seen live the clock reads t0 + 150 or more. A check that it is still down
+         * after a nap of 40 ms failed whenever the nap ran past the backoff (a loaded
+         * runner, macOS). */
+        while (gptps_now_ms(NULL) - t0 < 10000u) {
+            int up = gptps_xport_live(xp) == 1;
+            uint64_t now = gptps_now_ms(NULL);       /* read after: the replacement came up before it */
+            if (up) { t_up = now; break; }
+            nap(5);
+        }
+        if (t_up && t_up - t0 < 150u) printf("  replacement up %lu ms after the death\n", (unsigned long)(t_up - t0));
+        CHECK(t_up != 0 && t_up - t0 >= 150u);
         CHECK(wait_for(xp, 1, 1, 5000));
         CHECK(submit_plain(xp, "die") == GPTPS_E_IO);
         CHECK(wait_for(xp, 1, 2, 5000));
@@ -331,7 +357,13 @@ int main(void)
         xp = open_engine(2, 10, &ec, td);
         CHECK(xp); if (!xp) return 1;
         submit_plain(xp, "die");
-        nap(500);
+        {   /* until both attempts (respawn_max 2) were refused and discarded, rather than
+             * for a fixed 500 ms: each is a fork, an engine open and a refused setup,
+             * which a loaded or sanitized runner can take longer than that over */
+            uint64_t t0 = gptps_now_ms(NULL);
+            while (logged_times("the replacement is discarded") < 2 && gptps_now_ms(NULL) - t0 < 20000u) nap(5);
+        }
+        CHECK(logged_times("the replacement is discarded") == 2);
         CHECK(gptps_xport_live(xp) == 0 && gptps_xport_respawns(xp) == 0);
         CHECK(logged("child_init_ex returned"));
         CHECK(logged("the replacement is discarded"));
@@ -345,11 +377,18 @@ int main(void)
         gptps_xport *xp;
         uint64_t t0;
         log_clear();
+        unlink(g_mark);
         g_init_mode = 2;
         xp = open_engine(2, 10, &ec, td);
         CHECK(xp); if (!xp) return 1;
         submit_plain(xp, "die");
-        nap(300);                                    /* the replacement is in child_init_ex */
+        {   /* until the replacement is in child_init_ex (it appends to g_mark there),
+             * rather than for a fixed 300 ms, which could end before it was even forked:
+             * close would then have nothing stuck to kill */
+            uint64_t t1 = gptps_now_ms(NULL);
+            while (mark_size() < 1 && gptps_now_ms(NULL) - t1 < 20000u) nap(5);
+        }
+        CHECK(mark_size() == 1);
         CHECK(gptps_xport_live(xp) == 0);
         t0 = gptps_now_ms(NULL);
         gptps_xport_close(xp);
@@ -357,6 +396,7 @@ int main(void)
         CHECK(logged("a respawned worker"));
         CHECK(logged("killed by signal"));
         g_init_mode = 0;
+        unlink(g_mark);
     }
 
     /* 9. Many blocking submitters on few links, and a deep async window: each reply
