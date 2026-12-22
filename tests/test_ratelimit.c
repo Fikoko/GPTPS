@@ -167,16 +167,24 @@ static void case_manual_task(void)
 }
 
 /* consulted AFTER the rate limiter (registered before it): denies tag 7, and defers
- * each other item's first admission by 20 ms */
+ * each other item's first admission by 20 ms. It notes when it deferred and when it
+ * was asked again: the engine promises no ask before in->now_ms + 20, and nothing more
+ * - two steps can be 20 ms apart on a stalled runner (hal_chaos's clock moves 16 ms at
+ * a time), so whether the item has run after the next step or two is not promised. */
 static gptps_handle g_seen[16];
-static int g_nseen;
+static uint64_t g_seen_at[16];
+static int g_nseen, g_reasked, g_early;
 static gptps_admit_decision picky(const gptps_constraint_input *in, uint32_t *after, void *ud)
 {
     int i;
     (void)ud;
     if (in->tag == 7) return GPTPS_DENY;
-    for (i = 0; i < g_nseen; ++i) if (g_seen[i] == in->handle) return GPTPS_ADMIT;
-    if (g_nseen < 16) g_seen[g_nseen++] = in->handle;
+    for (i = 0; i < g_nseen; ++i) if (g_seen[i] == in->handle) {
+        ++g_reasked;
+        if (in->now_ms < g_seen_at[i] + 20) ++g_early;
+        return GPTPS_ADMIT;
+    }
+    if (g_nseen < 16) { g_seen_at[g_nseen] = in->now_ms; g_seen[g_nseen++] = in->handle; }
     *after = 20;
     return GPTPS_DEFER;
 }
@@ -190,10 +198,10 @@ static void case_other_constraint(void)
     gptps_handle hx, ha, hb;
     gptps_item_phase ph;
     gptps_wait_reason why;
-    int k;
+    uint64_t t0;
     CHECK(e != NULL);
     if (!e) return;
-    g_nseen = 0;
+    g_nseen = g_reasked = g_early = 0;
     CHECK(gptps_register_constraint(e, picky, NULL) == GPTPS_OK);
     memset(&c, 0, sizeof c);
     c.struct_size = sizeof c; c.key = GPTPS_RATELIMIT_KEY_GLOBAL;
@@ -205,9 +213,11 @@ static void case_other_constraint(void)
     CHECK(get(&g_dead) == 1);                                  /* denied after taking a token */
     CHECK(gptps_submit(e, "t", NULL, 0, &ha) == GPTPS_OK);
     step_n(e, 2);
-    CHECK(get(&g_ran) == 0);                                   /* the other constraint held it */
-    for (k = 0; k < 400 && get(&g_ran) < 1; ++k) { sleep_ms(5); gptps_step(e, NULL); }
+    CHECK(g_nseen == 1);                                       /* the other constraint held it */
+    t0 = gptps_now_ms(NULL);
+    while (get(&g_ran) < 1 && gptps_now_ms(NULL) - t0 < 10000) { sleep_ms(5); gptps_step(e, NULL); }
     CHECK(get(&g_ran) == 1);                                   /* back on its own token */
+    CHECK(g_reasked == 1 && g_early == 0);                     /* and not before its 20 ms */
     CHECK(gptps_submit(e, "t", NULL, 0, &hb) == GPTPS_OK);
     step_n(e, 2);
     CHECK(gptps_item_state(e, hb, &ph, &why) == GPTPS_OK && why == GPTPS_WAIT_DEFERRED);
@@ -224,17 +234,32 @@ static void case_threaded_tag(void)
     gptps_ratelimit *rl = NULL;
     gptps_ratelimit_config c;
     gptps_ratelimit_stats s;
-    gptps_handle h;
-    uint64_t tags[5] = { 1, 2, 3, 1, 1 };
-    int i, k;
+    gptps_handle h[5];
+    gptps_item_phase ph;
+    gptps_wait_reason why;
+    uint64_t tags[5] = { 1, 2, 3, 1, 1 }, t0;
+    int i, waiting = 0;
     CHECK(e != NULL);
     if (!e) return;
     memset(&c, 0, sizeof c);
     c.struct_size = sizeof c; c.key = GPTPS_RATELIMIT_KEY_TAG;
     c.count = 1; c.period_ms = 3600000;
     CHECK(gptps_ratelimit_install(e, &c, &rl) == GPTPS_OK && rl);
-    for (i = 0; i < 5; ++i) CHECK(submit_tag(e, "t", tags[i], &h) == GPTPS_OK);
-    for (k = 0; k < 1000 && get(&g_terminal) < 3; ++k) sleep_ms(2);
+    for (i = 0; i < 5; ++i) CHECK(submit_tag(e, "t", tags[i], &h[i]) == GPTPS_OK);
+    /* Until the three have ended AND the dispatcher has asked the two others: the three
+     * can end before the fourth is even submitted, and nothing promises the pass that
+     * asks the last two comes within the 30 ms below (a loaded runner stalls the
+     * dispatcher that long) - s.deferred would read 0 or 1. Elapsed time bounds it. */
+    t0 = gptps_now_ms(NULL);
+    while (gptps_now_ms(NULL) - t0 < 10000) {
+        waiting = 0;
+        for (i = 3; i < 5; ++i)
+            waiting += gptps_item_state(e, h[i], &ph, &why) == GPTPS_OK &&
+                       ph == GPTPS_ITEM_DELAYED && why == GPTPS_WAIT_DEFERRED;
+        if (waiting == 2 && get(&g_terminal) >= 3) break;
+        sleep_ms(2);
+    }
+    CHECK(waiting == 2);
     sleep_ms(30);                                              /* time for a wrong fourth start */
     CHECK(get(&g_ran) == 3 && get(&g_terminal) == 3);
     memset(&s, 0, sizeof s); s.struct_size = sizeof s;
