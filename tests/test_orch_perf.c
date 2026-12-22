@@ -30,10 +30,19 @@
  *
  * The add-on is compiled into this file so the events can be handed straight to its
  * observer: what is timed is the orchestrator, not the engine running items. Portable.
+ *
+ * Timed in this thread's CPU time (now_ms), not the engine's millisecond clock: that
+ * is wall time, which a loaded runner's preemptions land in on one side or the other,
+ * and on Windows it moves in ~15.6 ms ticks - a sixth of the 100 ms a run is sized
+ * to, on each side of the ratio, and the sizing itself read off one such run.
  */
-#include "../addons/gptps_orch.c"
-#include "gptps_hal.h"   /* the engine's own monotonic clock */
+#include "../addons/gptps_orch.c"   /* defines _POSIX_C_SOURCE for clock_gettime */
 #include <stdio.h>
+#if defined(_WIN32)
+#  include <windows.h>
+#else
+#  include <time.h>
+#endif
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
@@ -42,6 +51,29 @@ static int fails = 0;
  * a walk over the gates held ~PARTS. The bar sits between, with room either side. */
 #define PARTS 16
 #define MAX_RATIO 3.0
+
+/* This thread's CPU time in ms, on a fine clock. Wall time counts every preemption
+ * on a loaded runner, and the two runs a ratio compares meet different ones (with 8
+ * jobs on 2 cores, test_retry_perf's 3 ms runs read 40-49 ms on one side, and
+ * test_delayed_perf's on the other). CPU time leaves the wait out and counts what the
+ * code did. Windows has no fine thread CPU clock (GetThreadTimes moves in ~15.6 ms
+ * ticks): the performance counter there. */
+static double now_ms(void)
+{
+#if defined(_WIN32)
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+#else
+    struct timespec t;
+#  if defined(CLOCK_THREAD_CPUTIME_ID)
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0)
+        return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+#  endif
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+#endif
+}
 
 /* Handles no submit in this test reaches: the dependencies, and the unrelated events. */
 #define DEP_BASE   ((gptps_handle)1 << 40)
@@ -84,8 +116,7 @@ static double run(int n, int parts)
 {
     gptps *e[PARTS]; gptps_orch *o[PARTS];
     gptps_orch_spec s;
-    uint64_t t0;
-    double dt;
+    double t0, dt;
     size_t held = 0;
     int i, p;
 
@@ -93,7 +124,7 @@ static double run(int n, int parts)
         if (!(o[p] = open_one(&e[p]))) { ++fails; parts = p; break; }
     if (fails) { for (p = 0; p < parts; ++p) { gptps_shutdown(e[p]); gptps_orch_close(o[p]); } return 0.0; }
 
-    t0 = gptps_hal_monotonic_ms();
+    t0 = now_ms();
     memset(&s, 0, sizeof s);
     s.struct_size = sizeof s; s.task = "n"; s.ndeps = 1;
     for (i = 0; i < n && !fails; ++i) {
@@ -107,7 +138,7 @@ static double run(int n, int parts)
     for (p = 0; p < parts; ++p) held += gptps_orch_pending(o[p]);
     CHECK(held == (size_t)n);
     for (i = 0; i < n; ++i) deliver(o[i % parts], DEP_BASE + (gptps_handle)i);     /* each releases one */
-    dt = (double)(gptps_hal_monotonic_ms() - t0);
+    dt = now_ms() - t0;
     for (p = 0; p < parts; ++p) {
         CHECK(gptps_orch_pending(o[p]) == 0);
         gptps_shutdown(e[p]);
