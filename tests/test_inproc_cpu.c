@@ -7,10 +7,12 @@
  *  1) the setting: default "false", a non-boolean refused;
  *  2) off: a body that burns CPU finishes with no cpu.user_ms / cpu.sys_ms;
  *  3) on, MANUAL: the FINISHED event carries both, TOTAL in ms, with the HAL's method,
- *     and user + sys covers the CPU the body itself saw burn (within a tick);
+ *     and user + sys covers the CPU the body itself saw burn (within a tick at each
+ *     end: the HAL's counters may move in ticks - GetThreadTimes in 15.6 ms ones - and
+ *     the step the burn saw them take is measured, not assumed);
  *     a HAL that answers NULL leaves both absent (measured or absent);
- *  4) an idle body is charged next to nothing: the engine's own work around run()
- *     is not the body's;
+ *  4) an idle body is charged next to nothing (a few ms, or one counter step if a
+ *     tick landed in it): the engine's own work around run() is not the body's;
  *  5) a failure: the FAILED event and the retained dead letter carry it;
  *  6) THREADED: the worker thread's own time is what is measured.
  */
@@ -26,6 +28,7 @@ static int fails = 0;
 static gptps_mutex *g_m;
 static const char  *g_hal;             /* the HAL's method, NULL if it cannot measure */
 static uint64_t     g_burnt_ms;        /* what the last burning body saw itself use */
+static uint64_t     g_grain_us;        /* the largest step the burns saw the counters take */
 static int          g_have_user, g_have_sys, g_meta_ok, g_terminals;
 static uint64_t     g_user, g_sys;
 static int          g_dl_seen, g_dl_has_cpu;
@@ -61,14 +64,21 @@ static volatile uint64_t g_burn_sink;
 
 static gptps_status task_burn(gptps_ctx *c, void *u)
 {
-    uint64_t u0 = 0, s0 = 0, u1 = 0, s1 = 0, t0 = gptps_now_ms(c), i, rounds;
+    uint64_t u0 = 0, s0 = 0, u1 = 0, s1 = 0, t0 = gptps_now_ms(c), i, rounds, prev;
     const char *how = gptps_hal_thread_cpu(&u0, &s0);
     (void)u;
+    prev = u0 + s0;
     /* bounded by rounds, not the clock: on the simulated HAL the clock is virtual */
     for (rounds = 0; rounds < 100000u; ++rounds) {
         for (i = 0; i < 100000u; ++i) g_burn_sink += i ^ (i << 3);
         if (how) {
             if (!gptps_hal_thread_cpu(&u1, &s1)) break;
+            /* How coarsely the counters move: the engine's readings around run() may
+             * each fall a step away from the body's own, so the step bounds the gap.
+             * (Where they are fine-grained this is one burn round's CPU, a fraction of
+             * a millisecond: it only ever loosens a bound by what was observed.) */
+            if (u1 + s1 > prev && u1 + s1 - prev > g_grain_us) g_grain_us = u1 + s1 - prev;
+            prev = u1 + s1;
             if ((u1 - u0) + (s1 - s0) >= 60000u) break;
         } else if (gptps_now_ms(c) - t0 >= 60u) break;
     }
@@ -142,13 +152,21 @@ static void run_manual(gptps *e, const char *task)
 }
 
 /* the expectation for a body that saw itself burn g_burnt_ms: the engine's figure is
- * the same two readings truncated to ms, with the engine's own few calls on top */
+ * the same two readings truncated to ms, with the engine's own few calls on top - and,
+ * where the counters move in steps (a tick), up to one step at each end: the engine
+ * reads just before the body's first reading and just after its last, and a tick that
+ * lands between them is charged whole. */
 static void expect_burn(void)
 {
+    uint64_t grain_ms = g_grain_us / 1000u + 1u;
     if (!g_hal) { CHECK(!g_have_user && !g_have_sys); return; }
     CHECK(g_have_user && g_have_sys && g_meta_ok);
     CHECK(g_user + g_sys + 2u >= g_burnt_ms);
-    CHECK(g_user + g_sys <= g_burnt_ms + 20u);
+    if (g_user + g_sys > g_burnt_ms + 20u + 2u * grain_ms)
+        printf("burn: engine %llu ms, body %llu ms, counter step %llu us\n",
+               (unsigned long long)(g_user + g_sys), (unsigned long long)g_burnt_ms,
+               (unsigned long long)g_grain_us);
+    CHECK(g_user + g_sys <= g_burnt_ms + 20u + 2u * grain_ms);
     CHECK(g_burnt_ms >= 60u);
 }
 
@@ -173,7 +191,8 @@ static void test_manual(void)
 
     /* 4 */
     run_manual(e, "idle");
-    if (g_hal) CHECK(g_have_user && g_have_sys && g_user + g_sys <= 5u);
+    /* next to nothing: a few ms, or one counter step if a tick landed in the run */
+    if (g_hal) CHECK(g_have_user && g_have_sys && g_user + g_sys <= 5u + g_grain_us / 1000u + 1u);
     else CHECK(!g_have_user && !g_have_sys);
 
     /* 5 */

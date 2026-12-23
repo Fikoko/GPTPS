@@ -13,12 +13,32 @@
  * downstream recovers. Every admission of every other type would re-read the whole
  * held backlog.
  *
- * Two shapes, MANUAL mode so every pass is one we asked for:
- *  1) admission past a held backlog: p items of a priority-100 type, then the type
- *     paused, then m items of a priority-0 type stepped through one by one, at p and
- *     8p. Flat is 1.0; the walk would read ~8.
- *  2) the resume itself: n held items put back into an intake of n others, at n and
- *     2n. O(n log n) reads ~2.1; an ordered insert that walks would read ~4.
+ * Two shapes, MANUAL mode so every pass is one we asked for. Each runs the same work
+ * twice: all of it in one engine, and dealt round-robin over PARTS engines, 1/PARTS
+ * of it in each.
+ *  1) admission past a held backlog: P items of a priority-100 type, then the type
+ *     paused, then M items of a priority-0 type stepped through one by one (in the
+ *     split run, the engines' steps in turn). Flat reads ~1.0 (the same M admissions,
+ *     split); the walk, O(held) an admission, reads ~PARTS.
+ *  2) the resume itself: n held items put back into an intake of n others. O(n log n)
+ *     reads ~1.2 (log n against log n/PARTS); an ordered insert that walks, O(n) an
+ *     item, reads ~PARTS.
+ *
+ * Why the same work split two ways and not p against 8p, or n against 2n: what n items
+ * cost depends on where they live as well as on the code. An item is some 450 bytes
+ * (tests/test_delayed_perf.c), so the 2n a resume was timed at reached 512,000 items,
+ * some 230 MB, and on its way crossed every cache size there is. On a CI runner with
+ * a 32 MB last-level cache, the doubling that steps out of it cost 3.1-3.5x with the
+ * instructions run exactly doubled (tests/test_delayed_perf.c, tests/test_orch_perf.c)
+ * - over the resume bar of 3.0 from a correct engine - and 8p held items pushed the
+ * cold ones' handles and queue apart (1.3 here, where the cache is large). Split PARTS
+ * ways the same items are in memory, made and touched in the same interleaved order,
+ * so a cache costs both runs alike and the ratio is left with what the code does
+ * with the size of the engine it works in.
+ *
+ * Timed in this thread's CPU time (now_ms). With 8 jobs on 2 cores the old gate, on
+ * the wall clock and a resume sized to 10 ms, failed 9 runs in 20 from a correct
+ * engine (resume ratios up to 21).
  */
 #if !defined(_WIN32)
 #  define _POSIX_C_SOURCE 200809L
@@ -33,6 +53,12 @@
 #  include <time.h>
 #endif
 
+/* This thread's CPU time in ms, on a fine clock. Wall time counts every preemption
+ * on a loaded runner, and the two runs a ratio compares meet different ones (with 8
+ * jobs on 2 cores, test_retry_perf's 3 ms runs read 40-49 ms on one side, and
+ * test_delayed_perf's on the other). CPU time leaves the wait out and counts what the
+ * code did. Windows has no fine thread CPU clock (GetThreadTimes moves in ~15.6 ms
+ * ticks): the performance counter there. */
 static double now_ms(void)
 {
 #if defined(_WIN32)
@@ -41,6 +67,10 @@ static double now_ms(void)
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
 #else
     struct timespec t;
+#  if defined(CLOCK_THREAD_CPUTIME_ID)
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0)
+        return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+#  endif
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
 #endif
@@ -49,8 +79,11 @@ static double now_ms(void)
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
-#define MAX_PASS_RATIO   2.5   /* shape 1: flat ~1.0, a walk ~8 */
-#define MAX_RESUME_RATIO 3.0   /* shape 2: n log n ~2.1, a walk ~4 */
+/* One engine against PARTS: flat (shape 1) reads ~1.0 and n log n (shape 2) ~1.2, a
+ * walk ~PARTS. The bars sit between, with room either side. */
+#define PARTS            16
+#define MAX_PASS_RATIO   3.0
+#define MAX_RESUME_RATIO 3.0
 
 static gptps_status nop(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS_OK; }
 
@@ -74,70 +107,101 @@ static gptps *open_manual(void)
     return e;
 }
 
-static int fill(gptps *e, const char *name, int n)
+/* `parts` engines, or 0 (none left open) */
+static int open_n(gptps **e, int parts)
 {
-    int i;
-    for (i = 0; i < n; ++i) if (gptps_submit(e, name, NULL, 0, NULL) != GPTPS_OK) return 0;
+    int p;
+    for (p = 0; p < parts; ++p)
+        if (!(e[p] = open_manual())) {
+            while (p-- > 0) gptps_shutdown(e[p]);
+            ++fails;
+            return 0;
+        }
     return 1;
 }
 
-/* ms to run m cold items, one step each, beside p held hot ones */
-static double passes(int p, int m)
+static void close_n(gptps **e, int parts)
 {
-    gptps *e = open_manual();
+    int p;
+    for (p = 0; p < parts; ++p) gptps_shutdown(e[p]);
+}
+
+/* n items of `name`, dealt round-robin over the engines */
+static int fill(gptps **e, int parts, const char *name, int n)
+{
+    int i;
+    for (i = 0; i < n; ++i) if (gptps_submit(e[i % parts], name, NULL, 0, NULL) != GPTPS_OK) return 0;
+    return 1;
+}
+
+/* ms to run m cold items, one step each, beside p held hot ones - all dealt over
+ * `parts` engines, stepped in turn */
+static double passes(int parts, int p, int m)
+{
+    gptps *e[PARTS];
     double t0, t;
     size_t ran = 0;
-    int i;
-    if (!e) { ++fails; return 0.0; }
-    if (!fill(e, "hot", p) || gptps_set_task_dispatch_paused(e, "hot", 1) != GPTPS_OK ||
-        !fill(e, "cold", m)) { ++fails; gptps_shutdown(e); return 0.0; }
+    int i, ok = 1;
+    if (!open_n(e, parts)) return 0.0;
+    if (!fill(e, parts, "hot", p)) ok = 0;
+    for (i = 0; ok && i < parts; ++i)
+        if (gptps_set_task_dispatch_paused(e[i], "hot", 1) != GPTPS_OK) ok = 0;
+    if (!ok || !fill(e, parts, "cold", m)) { ++fails; close_n(e, parts); return 0.0; }
     t0 = now_ms();
     for (i = 0; i < m; ++i)
-        if (gptps_step(e, &ran) != GPTPS_OK || ran != 1) { ++fails; break; }
+        if (gptps_step(e[i % parts], &ran) != GPTPS_OK || ran != 1) { ++fails; break; }
     t = now_ms() - t0;
-    gptps_shutdown(e);
+    close_n(e, parts);
     return t;
 }
 
-/* ms to resume n held items into an intake holding n others */
-static double resuming(int n)
+/* ms to resume n held items into an intake holding n others, all dealt over `parts`
+ * engines, `reps` times over */
+static double resuming(int parts, int n, int reps)
 {
-    gptps *e = open_manual();
-    double t0, t;
-    if (!e) { ++fails; return 0.0; }
-    /* one score and interleaved, so the held items go back between the others */
-    if (gptps_set_task_priority(e, "hot", 0) != GPTPS_OK) { ++fails; gptps_shutdown(e); return 0.0; }
-    {   int i;
-        for (i = 0; i < n; ++i)
-            if (gptps_submit(e, "hot", NULL, 0, NULL) != GPTPS_OK ||
-                gptps_submit(e, "cold", NULL, 0, NULL) != GPTPS_OK) { ++fails; gptps_shutdown(e); return 0.0; }
+    gptps *e[PARTS];
+    double t = 0.0, t0;
+    int i, r;
+    for (r = 0; r < reps && !fails; ++r) {
+        if (!open_n(e, parts)) return 0.0;
+        /* one score and interleaved, so the held items go back between the others */
+        for (i = 0; i < parts; ++i)
+            if (gptps_set_task_priority(e[i], "hot", 0) != GPTPS_OK) ++fails;
+        for (i = 0; i < n && !fails; ++i)
+            if (gptps_submit(e[i % parts], "hot", NULL, 0, NULL) != GPTPS_OK ||
+                gptps_submit(e[i % parts], "cold", NULL, 0, NULL) != GPTPS_OK) ++fails;
+        for (i = 0; i < parts && !fails; ++i)
+            if (gptps_set_task_dispatch_paused(e[i], "hot", 1) != GPTPS_OK) ++fails;
+        if (!fails) {
+            t0 = now_ms();
+            for (i = 0; i < parts; ++i)
+                if (gptps_set_task_dispatch_paused(e[i], "hot", 0) != GPTPS_OK) ++fails;
+            t += now_ms() - t0;
+        }
+        close_n(e, parts);
     }
-    if (gptps_set_task_dispatch_paused(e, "hot", 1) != GPTPS_OK) { ++fails; gptps_shutdown(e); return 0.0; }
-    t0 = now_ms();
-    if (gptps_set_task_dispatch_paused(e, "hot", 0) != GPTPS_OK) ++fails;
-    t = now_ms() - t0;
-    gptps_shutdown(e);
     return t;
 }
 
-typedef double (*measure_fn)(int a, int b);
-static double m_passes(int p, int m)  { return passes(p, m); }
-static double m_resume(int n, int u)  { (void)u; return resuming(n); }
+typedef double (*measure_fn)(int parts, int a, int b);
 
-/* best of three at each size, then confirm before failing: a stall does not repeat */
-static double ratio_of(measure_fn f, int small, int big, int arg, double bar, double *pa, double *pb)
+/* PARTS engines (a) against one (b): best of three each, then confirm before failing -
+ * a stall does not repeat, a walk is slow in every run. Not past twice the bar: that
+ * is no stall. */
+static double ratio_of(measure_fn f, int x, int y, double bar, double *pa, double *pb)
 {
-    double a = f(small, arg), b = fails ? 0.0 : f(big, arg), r;
+    double a = f(PARTS, x, y), b = fails ? 0.0 : f(1, x, y), r;
     int i;
     for (i = 0; i < 2 && !fails; ++i) {
-        double a2 = f(small, arg), b2 = fails ? 0.0 : f(big, arg);
+        double a2 = f(PARTS, x, y), b2 = fails ? 0.0 : f(1, x, y);
         if (a2 < a) a = a2;
         if (!fails && b2 < b) b = b2;
     }
     r = (a > 0.0) ? b / a : 0.0;
-    for (i = 0; i < 6 && r >= bar && !fails; ++i) {
-        double a2 = f(small, arg), b2 = fails ? 0.0 : f(big, arg);
+    for (i = 0; i < 6 && r >= bar && r < 2.0 * bar && !fails; ++i) {
+        double a2 = f(PARTS, x, y), b2 = fails ? 0.0 : f(1, x, y);
         printf("  over the bar (%.2f): measuring again - %.0fms / %.0fms\n", r, a2, b2);
+        fflush(stdout);
         if (a2 < a) a = a2;
         if (!fails && b2 < b) b = b2;
         r = (a > 0.0) ? b / a : 0.0;
@@ -148,35 +212,37 @@ static double ratio_of(measure_fn f, int small, int big, int arg, double bar, do
 
 int main(void)
 {
-    int p = 2000, m = 2000, n = 4000;
+    int p = 16000, m = 2000, n = 500 * PARTS, reps = 1;
     double a, b, ratio;
 
-    /* shape 1: enough cold items that the small backlog's run takes 30ms */
+    /* shape 1: enough cold items that the split run takes 50ms */
     for (;;) {
-        a = passes(p, m);
+        a = passes(PARTS, p, m);
         if (fails) { printf("test_pause_perf: FAILED (engine error)\n"); return 1; }
-        if (a >= 30.0 || m >= 1 << 20) break;
+        if (a >= 50.0 || m >= 1 << 20) break;
         m *= 2;
     }
-    ratio = ratio_of(m_passes, p, 8 * p, m, MAX_PASS_RATIO, &a, &b);
+    ratio = ratio_of(passes, p, m, MAX_PASS_RATIO, &a, &b);
     if (fails) { printf("test_pause_perf: FAILED (engine error)\n"); return 1; }
-    printf("%d admissions beside %d held: %.0fms | beside %d held: %.0fms | ratio %.2f (flat ~1.0, a walk ~8)\n",
-           m, p, a, 8 * p, b, ratio);
+    printf("%d admissions beside %d held, in %d engines: %.0fms | in one: %.0fms | ratio %.2f (flat ~1.0, a walk ~%d)\n",
+           m, p, PARTS, a, b, ratio, PARTS);
     CHECK(ratio < MAX_PASS_RATIO);
     if (ratio >= MAX_PASS_RATIO)
         printf("       admission looks linear in the held backlog - see \"the dispatch pause\" in src/engine.c\n");
 
-    /* shape 2: grow n until the smaller resume takes 10ms */
+    /* shape 2: grow n until the split resume takes 20ms - past 256,000 (512,000 items),
+     * repeat instead. From a small n up, so that a resume gone quadratic stops the
+     * growth early: started at 64,000, one engine's walk took 54 s a run. */
     for (;;) {
-        a = resuming(n);
+        a = resuming(PARTS, n, reps);
         if (fails) { printf("test_pause_perf: FAILED (engine error)\n"); return 1; }
-        if (a >= 10.0 || n >= 256000) break;
-        n *= 2;
+        if (a >= 20.0 || reps >= 16) break;
+        if (n < 256000) n *= 2; else reps *= 2;
     }
-    ratio = ratio_of(m_resume, n, 2 * n, 0, MAX_RESUME_RATIO, &a, &b);
+    ratio = ratio_of(resuming, n, reps, MAX_RESUME_RATIO, &a, &b);
     if (fails) { printf("test_pause_perf: FAILED (engine error)\n"); return 1; }
-    printf("resume %d: %.1fms | resume %d: %.1fms | ratio %.2f (n log n ~2.1, a walk ~4.0)\n",
-           n, a, 2 * n, b, ratio);
+    printf("resume %d x%d in %d engines: %.1fms | in one: %.1fms | ratio %.2f (n log n ~1.2, a walk ~%d)\n",
+           n, reps, PARTS, a, b, ratio, PARTS);
     CHECK(ratio < MAX_RESUME_RATIO);
     if (ratio >= MAX_RESUME_RATIO)
         printf("       a resume looks super-linear - see \"the dispatch pause\" in src/engine.c\n");

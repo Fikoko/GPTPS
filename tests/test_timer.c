@@ -24,7 +24,9 @@
  *     timer's own QUEUED callback returns at once and cancels what was being submitted;
  *  6) ahead of time: with the real clock and the default lead an occurrence is DELAYED
  *     (NOT_BEFORE) right after the tick; remove cancels it, with one terminal event;
- *     stop with GPTPS_TIMER_STOP_CANCEL cancels another; ticks and adds then refuse;
+ *     with a longer lead (releases 30 s out, so no stall of the test makes them due) a
+ *     step leaves them parked, remove cancels one, and stop with
+ *     GPTPS_TIMER_STOP_CANCEL cancels the other; ticks and adds then refuse;
  *  7) the table: max_schedules, E_FULL, ids not reused at once, payload bounds;
  *  8) 300 schedules of different periods for 1000 ms: each fired exactly as its own
  *     grid says (the heap orders them right);
@@ -69,7 +71,7 @@ static int          g_nh;
 static int          g_cancelled;
 
 static gptps_timer_id g_pend_id;          /* only this schedule's run pends (0 = any) */
-static uint64_t       g_last_due;         /* the last QUEUED's deadline_ms - ts_ms */
+static uint64_t       g_last_due;         /* the last QUEUED's deadline_ms (0: none) */
 static gptps_timer   *g_remove_tm;        /* remove this schedule from the next QUEUED */
 static gptps_timer_id g_remove_id;
 static gptps_status   g_remove_rc;
@@ -101,7 +103,7 @@ static void on_event(const gptps_event *ev, void *u)
     (void)u;
     if (ev->kind == GPTPS_EV_QUEUED) {
         (void)hslot(ev->handle);
-        g_last_due = ev->deadline_ms ? ev->deadline_ms - ev->ts_ms : 0;
+        g_last_due = ev->deadline_ms;
         /* a remove from inside the timer's own submit: must not wait, must take effect */
         if (g_remove_tm) {
             g_remove_rc = gptps_timer_remove(g_remove_tm, g_remove_id);
@@ -567,44 +569,88 @@ static void case_overlap(gptps_timer_overlap ov)
     gptps_timer_close(tm);
 }
 
-/* ---- 6: ahead of time, on the real clock ---- */
+/* ---- 6: ahead of time, on the real clock ----
+ * Two engines, one after the other. The first timer keeps the default lead: its far
+ * schedule says where that lead puts the next wake, and its near one (release 500 ms
+ * out) is submitted ahead at the tick - checked without a step, which is the only thing
+ * that could admit it. What a step and a remove do to a parked occurrence is checked
+ * on the second, whose releases are 30 s out (lead 60 s): against the 500 ms one both
+ * raced the real clock - a host that stalls the test for half a second (a loaded
+ * runner, s390x under qemu; gptps_step alone has taken over 500 ms on one) rightly ran
+ * it, or left it to run past the remove, as an occurrence already released is due
+ * work. (Not two timers on one engine: their schedule ids would coincide.) */
 static void case_ahead(void)
 {
     gptps *e = open_manual();
     gptps_timer *tm;
+    gptps_timer_config c;
     gptps_timer_job j;
-    gptps_timer_id a, b, far_id;
-    gptps_timer_info ia, ib;
+    gptps_timer_id a, b, b2, far_id;
+    gptps_timer_info ia, ib, ib2;
     gptps_item_phase ph;
     gptps_wait_reason why;
-    uint64_t nx;
+    uint64_t nx, t_add;
     CHECK(e != NULL);
     if (!e) return;
     tm = gptps_timer_create(e, NULL);          /* real clocks, lead 1000 */
     CHECK(tm != NULL);
+    if (!tm) { gptps_shutdown(e); return; }
     job_init(&j, GPTPS_TIMER_OVERLAP_ALLOW, GPTPS_TIMER_MISFIRE_COALESCE);
+    t_add = gptps_now_ms(NULL);                /* a's release is no earlier than t_add + 500 */
     CHECK(gptps_timer_add_interval(tm, &j, 3600000, 500, &a) == GPTPS_OK);
-    CHECK(gptps_timer_add_interval(tm, &j, 3600000, 600, &b) == GPTPS_OK);
     CHECK(gptps_timer_add_interval(tm, &j, 3600000, 60000, &far_id) == GPTPS_OK);
     CHECK(gptps_timer_tick(tm, &nx) == GPTPS_OK);
     CHECK(nx > 50000 && nx <= 59000);          /* the far one, a lead before its release */
+    ia = info_of(tm, a);
+    CHECK(ia.fired == 1 && info_of(tm, far_id).fired == 0);
+    /* submitted ahead: waiting in the engine for its release (no step has run, so
+     * however long this took, nothing can have admitted it) */
+    CHECK(gptps_item_state(e, ia.last_handle, &ph, &why) == GPTPS_OK);
+    CHECK(ph == GPTPS_ITEM_DELAYED && why == GPTPS_WAIT_NOT_BEFORE);
+    CHECK(ia.outstanding == 1);
+    /* remove cancels the occurrence still waiting for its release (one terminal
+     * event) - if the clock says it still is: one already released is due work */
+    CHECK(gptps_timer_remove(tm, a) == GPTPS_OK);
+    if (gptps_now_ms(NULL) < t_add + 500) {
+        CHECK(gptps_item_state(e, ia.last_handle, &ph, &why) == GPTPS_E_NOTFOUND);
+        CHECK(g_cancelled == 1);
+    }
+    CHECK(gptps_timer_remove(tm, a) == GPTPS_E_NOTFOUND);
+    CHECK(gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL) == GPTPS_OK);
+    gptps_shutdown(e);
+    CHECK(g_runs == 0);                        /* nothing stepped it */
+    CHECK(all_terminal_once());
+    gptps_timer_close(tm);
+
+    /* a longer lead: parked through a step; stop with CANCEL cancels it */
+    e = open_manual();
+    CHECK(e != NULL);
+    if (!e) return;
+    memset(&c, 0, sizeof c); c.struct_size = sizeof c;
+    c.lead_ms = 60000;                         /* real clocks, a lead past b's release */
+    tm = gptps_timer_create(e, &c);
+    CHECK(tm != NULL);
+    if (!tm) { gptps_shutdown(e); return; }
+    CHECK(gptps_timer_add_interval(tm, &j, 3600000, 30000, &b) == GPTPS_OK);
+    CHECK(gptps_timer_add_interval(tm, &j, 3600000, 31000, &b2) == GPTPS_OK);
+    CHECK(gptps_timer_tick(tm, &nx) == GPTPS_OK);
+    CHECK(nx > 3560000 && nx <= 3570000);      /* b's next release, a lead before it */
+    ib = info_of(tm, b); ib2 = info_of(tm, b2);
+    CHECK(ib.fired == 1 && ib.outstanding == 1 && ib2.fired == 1 && ib2.outstanding == 1);
     {
         size_t n;
         CHECK(gptps_step(e, &n) == GPTPS_OK && n == 0);   /* parked: nothing runs */
     }
-    ia = info_of(tm, a); ib = info_of(tm, b);
-    CHECK(ia.fired == 1 && ib.fired == 1 && info_of(tm, far_id).fired == 0);
-    CHECK(gptps_item_state(e, ia.last_handle, &ph, &why) == GPTPS_OK);
+    CHECK(gptps_item_state(e, ib.last_handle, &ph, &why) == GPTPS_OK);
     CHECK(ph == GPTPS_ITEM_DELAYED && why == GPTPS_WAIT_NOT_BEFORE);
-    CHECK(ia.outstanding == 1);
     /* remove cancels the occurrence waiting for its release: one terminal event */
-    CHECK(gptps_timer_remove(tm, a) == GPTPS_OK);
-    CHECK(gptps_item_state(e, ia.last_handle, &ph, &why) == GPTPS_E_NOTFOUND);
+    CHECK(gptps_timer_remove(tm, b) == GPTPS_OK);
+    CHECK(gptps_item_state(e, ib.last_handle, &ph, &why) == GPTPS_E_NOTFOUND);
     CHECK(g_cancelled == 1);
-    CHECK(gptps_timer_remove(tm, a) == GPTPS_E_NOTFOUND);
+    CHECK(gptps_timer_remove(tm, b) == GPTPS_E_NOTFOUND);
     /* stop with CANCEL cancels the other; then the timer refuses */
     CHECK(gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL) == GPTPS_OK);
-    CHECK(gptps_item_state(e, ib.last_handle, &ph, &why) == GPTPS_E_NOTFOUND);
+    CHECK(gptps_item_state(e, ib2.last_handle, &ph, &why) == GPTPS_E_NOTFOUND);
     CHECK(g_cancelled == 2 && g_runs == 0);
     CHECK(gptps_timer_tick(tm, &nx) == GPTPS_E_SHUTDOWN);
     CHECK(gptps_timer_add_interval(tm, &j, 10, 0, &a) == GPTPS_E_SHUTDOWN);
@@ -636,7 +682,7 @@ static void case_lead(void)
     gptps_submit_options o;
     gptps_item_phase ph;
     gptps_wait_reason why;
-    uint64_t t0, nx;
+    uint64_t t0, nx, tb, ta;
     CHECK(e != NULL);
     if (!e) return;
     g_mono = 50000000;
@@ -666,13 +712,18 @@ static void case_lead(void)
     /* 95000: within the 5000 lead of release 2 (100000). ALLOW submits it ahead,
      * parked for 5000 ms; the schedule whose run is still pending does not. */
     g_mono = t0 + 95000;
+    tb = gptps_now_ms(NULL);
     CHECK(gptps_timer_tick(tm, &nx) == GPTPS_OK);
+    ta = gptps_now_ms(NULL);
     ia = info_of(tm, al); is = info_of(tm, sk);
     CHECK(ia.fired == 2);
     CHECK(is.fired == 1 && is.outstanding == 1);
     CHECK(gptps_item_state(e, ia.last_handle, &ph, &why) == GPTPS_OK);
     CHECK(ph == GPTPS_ITEM_DELAYED && why == GPTPS_WAIT_NOT_BEFORE);
-    CHECK(g_last_due >= 11990 && g_last_due <= 12010);   /* 5000 to its release + 7000 */
+    /* 5000 to its release + 7000, from the engine's clock at the submit - which the
+     * tick made between tb and ta. (Not against the QUEUED's ts_ms: that is a second
+     * reading, a 16 ms clock step or a stall later on a coarse or loaded host.) */
+    CHECK(g_last_due >= tb + 12000 && g_last_due <= ta + 12000);
     /* one ahead at a time: nothing more for this schedule until its release passes */
     g_mono = t0 + 96000;
     CHECK(gptps_timer_tick(tm, &nx) == GPTPS_OK);

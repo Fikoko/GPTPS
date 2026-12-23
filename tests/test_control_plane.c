@@ -350,7 +350,10 @@ static void case_reasons_threaded(void)
 
     __atomic_store_n(&g_gate, 1, __ATOMIC_SEQ_CST);
     CHECK(wait_terms(x, s3));
-    CHECK(phase_of(e, y, &why) == GPTPS_ITEM_GONE && why == GPTPS_WAIT_NONE);
+    /* Wait for GONE, not read it once: a worker emits FINISHED before the dispatcher
+     * takes the item out of the index, and until then it is RUNNING ("run and awaiting
+     * the engine's verdict"). GONE follows the terminal event; it need not precede it. */
+    CHECK(wait_state(e, y, GPTPS_ITEM_GONE, GPTPS_WAIT_NONE));
     {   gptps_item_phase ph = GPTPS_ITEM_QUEUED;
         CHECK(gptps_item_state(e, y, &ph, NULL) == GPTPS_E_NOTFOUND && ph == GPTPS_ITEM_GONE);
     }

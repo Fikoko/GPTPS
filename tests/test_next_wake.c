@@ -18,6 +18,10 @@
  *     ends the attempt with GPTPS_E_TIMEOUT;
  *  6) a cancel and a dispatch resume poke the engine (0);
  *  7) NULL arguments are GPTPS_E_INVAL, and a THREADED engine answers too.
+ * A wait "not over yet" (a wake > 0, a step that runs nothing) is checked only where
+ * the clock, read around the calls, says the wait cannot have ended: a host may stall
+ * this thread past a 120-200 ms wait anywhere (a loaded runner, s390x under qemu), and
+ * then the engine rightly says the time has come.
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #  define _POSIX_C_SOURCE 200809L
@@ -149,9 +153,12 @@ static void test_start_time(void)
     t0 = gptps_now_ms(NULL);
     CHECK(gptps_submit_ex(e, "quick", NULL, 0, &x.base, NULL) == GPTPS_OK);
     CHECK(wake(e) == 0);
-    CHECK(gptps_step(e, &ran) == GPTPS_OK && ran == 0);
+    CHECK(gptps_step(e, &ran) == GPTPS_OK);
     w = wake(e);
-    CHECK(w > 0 && w <= 200);
+    if (gptps_now_ms(NULL) < t0 + 200)                     /* the start cannot have come */
+        CHECK(ran == 0 && g_runs == 0 && w > 0 && w <= 200);
+    else                                                   /* it may have run in that step */
+        CHECK(w == GPTPS_WAKE_NONE ? (ran == 1 && g_runs == 1) : (ran == 0 && w <= 200));
     /* the tickless loop: sleep for exactly what the engine says, step, repeat */
     while (g_runs == 0 && steps < 50) {
         w = wake(e);
@@ -171,15 +178,17 @@ static void test_snooze(void)
 {
     gptps *e = open_manual();
     size_t ran = 0;
-    uint64_t w;
+    uint64_t w, t0;
     CHECK(e != NULL);
     if (!e) return;
     reg(e, "snz", task_snooze, 0);
     g_runs = 0; g_snooze_once = 1;
     CHECK(gptps_submit(e, "snz", NULL, 0, NULL) == GPTPS_OK);
+    t0 = gptps_now_ms(NULL);                               /* before the body returned */
     CHECK(gptps_step(e, &ran) == GPTPS_OK && ran == 1);
     w = wake(e);
-    CHECK(w > 0 && w <= 150);
+    CHECK(w <= 150);
+    if (gptps_now_ms(NULL) < t0 + 150) CHECK(w > 0);       /* the snooze cannot have ended */
     /* The hint is in the engine's clock, which a HAL may coarsen (hal_chaos steps it
      * 16 ms at a time), so one sleep of it can end just short: sleep again on what
      * is left, as a tickless host does. It is never early, and never far off. */
@@ -229,7 +238,7 @@ static void test_pending_deadline(void)
     gptps *e = open_manual();
     gptps_submit_options o;
     size_t ran = 0;
-    uint64_t w;
+    uint64_t w, t0;
     int steps = 0;
     CHECK(e != NULL);
     if (!e) return;
@@ -238,9 +247,13 @@ static void test_pending_deadline(void)
     memset(&o, 0, sizeof o);
     o.struct_size = sizeof o; o.flags = GPTPS_SUBMIT_TIMEOUT_MS; o.timeout_ms = 120;
     CHECK(gptps_submit_ex(e, "hold", NULL, 0, &o, NULL) == GPTPS_OK);
+    t0 = gptps_now_ms(NULL);                               /* before the attempt started */
     CHECK(gptps_step(e, &ran) == GPTPS_OK && ran == 1);
     w = wake(e);
-    CHECK(w > 0 && w <= 120);
+    if (gptps_now_ms(NULL) < t0 + 120)                     /* the deadline cannot have come */
+        CHECK(g_timeouts == 0 && w > 0 && w <= 120);
+    else                                                   /* that step may have ended it */
+        CHECK(w == GPTPS_WAKE_NONE ? g_timeouts == 1 : (g_timeouts == 0 && w <= 120));
     while (g_timeouts == 0 && steps < 50) {
         w = wake(e);
         if (w == GPTPS_WAKE_NONE) break;

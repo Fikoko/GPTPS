@@ -313,17 +313,23 @@ static void events(void)
      * (50) still could fit one day, so the memo is taken again - and when "big" comes
      * back it can never fit: the memo must not hide it from the walk. */
     if ((e = blocked("strand arrival")) != NULL) {
-        uint64_t t0;
+        uint64_t t_sub, t_due;
         gptps_submit_ext xo;
         memset(&xo, 0, sizeof xo);
         xo.base.struct_size = sizeof xo; xo.base.flags = GPTPS_SUBMIT_NOT_BEFORE;
-        xo.not_before_in_ms = 40;
-        t0 = gptps_now_ms(NULL);
+        xo.not_before_in_ms = 100;
+        t_sub = gptps_now_ms(NULL);                   /* before: "big" is due no earlier than t_sub + 100 */
         CHECK(gptps_submit_ex(e, "big", NULL, 0, &xo.base, NULL) == GPTPS_OK);
+        t_due = gptps_now_ms(NULL) + 100;             /* after: and no later than t_due */
         CHECK(gptps_settings_set(e, "limits.max_memory_bytes", "70") == GPTPS_OK);
         CHECK(mstep(e, "cut") == 0);
-        CHECK(g_dead_budget == 0 && memo_blocked(e));
-        while (gptps_now_ms(NULL) < t0 + 60) sleep_ms(5);
+        /* "big" is still parked only if the step ran before it was due. A thread held
+         * off the CPU past that (a loaded runner) has the step take it in already and
+         * dead-letter it - the walk saw it, which is the point, and mstep's memo_verify
+         * held the memo to the walk either way. So this is checked when the clock,
+         * read after the step, shows it ran in time, and not otherwise. */
+        if (gptps_now_ms(NULL) < t_sub + 100) CHECK(g_dead_budget == 0 && memo_blocked(e));
+        while (gptps_now_ms(NULL) < t_due) sleep_ms(5);
         (void)mstep(e, "strand arrival");
         CHECK(g_dead_budget == 1);
         finish(e);

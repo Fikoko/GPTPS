@@ -3,7 +3,7 @@
 /*
  * test_saturation_perf.c - admission stays LINEAR when memory, not slots, is what
  * binds. A complexity gate like test_admission_perf.c: it asserts on the SHAPE of
- * the curve (n against 2n), never on a rate.
+ * the curve, never on a rate.
  *
  * test_admission_perf.c drains a queue whose head always fits, the case admission
  * was built to make O(1). These are the shapes it does not reach, where the first
@@ -19,7 +19,21 @@
  *     fit, in one step: the walk restarted from the head after each DEFER, O(n) each,
  *     and now resumes where it stood.
  *
- * MANUAL mode keeps it deterministic and thread-free. Linear reads ~2; quadratic ~4.
+ * Each shape runs the same n twice: all of it in one engine, and dealt round-robin
+ * over PARTS engines, n/PARTS in each (the engines stepped in turn). Linear reads
+ * ~1.0 (the same work, split); quadratic, O(intake) a pass, ~PARTS. MANUAL mode keeps
+ * it deterministic and thread-free.
+ *
+ * Why the same n split two ways and not n against 2n: what n items cost depends on
+ * where they live as well as on the code. An item is some 450 bytes
+ * (tests/test_delayed_perf.c), so the 2n of shape 1 reached 160,000 items here (up
+ * to 640,000 allowed) and crossed a last-level cache on the way: a correct engine read
+ * 1.8-2.9 under load against a bar of 3.0, with quadratic at only 4. Split PARTS ways
+ * the same items are in memory, made and touched in the same interleaved order, so a
+ * cache costs both runs alike and the ratio is left with what a pass costs against
+ * the intake it walks. Timed in this thread's CPU time (now_ms): on the wall clock a
+ * run that lost the core stopped the sizing of shape 2 at 3 ms of work, and its ratio
+ * read 30 from a correct engine.
  */
 #if !defined(_WIN32)
 #  define _POSIX_C_SOURCE 200809L
@@ -34,8 +48,12 @@
 #  include <time.h>
 #endif
 
-/* A fine clock of its own, as in delayed_perf: the engine's millisecond one is too
- * coarse on Windows for a ratio. */
+/* This thread's CPU time in ms, on a fine clock. Wall time counts every preemption
+ * on a loaded runner, and the two runs a ratio compares meet different ones (with 8
+ * jobs on 2 cores, test_retry_perf's 3 ms runs read 40-49 ms on one side, and
+ * test_delayed_perf's on the other). CPU time leaves the wait out and counts what the
+ * code did. Windows has no fine thread CPU clock (GetThreadTimes moves in ~15.6 ms
+ * ticks): the performance counter there. */
 static double now_ms(void)
 {
 #if defined(_WIN32)
@@ -44,6 +62,10 @@ static double now_ms(void)
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
 #else
     struct timespec t;
+#  if defined(CLOCK_THREAD_CPUTIME_ID)
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0)
+        return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+#  endif
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
 #endif
@@ -52,12 +74,15 @@ static double now_ms(void)
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
-/* Linear is 2.0, quadratic 4.0; the bar sits between, as in admission_perf. */
+/* One engine against PARTS: linear reads ~1.0, quadratic ~PARTS. The bar sits
+ * between, with room either side. */
+#define PARTS 16
 #define MAX_RATIO 3.0
 
 #define BUDGET 100u
 
-static gptps_completion g_tok;
+/* the holders' tokens, one an engine, in the order the holders ran */
+static gptps_completion g_tok[PARTS];
 static int              g_have_tok;
 
 static gptps_status noop(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS_OK; }
@@ -66,8 +91,8 @@ static gptps_status noop(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS
 static gptps_status hold(gptps_ctx *c, void *u)
 {
     (void)u;
-    if (gptps_complete_later(c, &g_tok) != GPTPS_OK) return GPTPS_E_TASK;
-    g_have_tok = 1;
+    if (g_have_tok >= PARTS || gptps_complete_later(c, &g_tok[g_have_tok]) != GPTPS_OK) return GPTPS_E_TASK;
+    ++g_have_tok;
     return GPTPS_PENDING;
 }
 
@@ -104,100 +129,137 @@ static gptps *open_manual(void)
     return e;
 }
 
-/* Shape 1: ms for n arrivals behind a holder of the whole budget, one step each,
- * and then their drain. */
-static double saturated(int n)
+/* `parts` engines, each with a holder that has run and holds `hmem` of BUDGET, "w"
+ * items that need `wmem`, and - for shape 2 - "d" items of 10 that defer_d DEFERs;
+ * or 0 (none left open) */
+static int open_held(gptps **e, int parts, uint64_t hmem, uint64_t wmem, int with_d)
 {
-    gptps *e = open_manual();
-    double t0, t;
-    size_t ran = 0, total = 0;
-    int i;
-    if (!e) { ++fails; return 0.0; }
-    if (!reg(e, "h", hold, BUDGET) || !reg(e, "w", noop, BUDGET)) { ++fails; gptps_shutdown(e); return 0.0; }
+    size_t ran = 0;
+    int p, ok = 1;
+    for (p = 0; p < parts; ++p) e[p] = NULL;
     g_have_tok = 0;
-    if (gptps_submit(e, "h", NULL, 0, NULL) != GPTPS_OK || gptps_step(e, &ran) != GPTPS_OK || !g_have_tok) {
-        ++fails; gptps_shutdown(e); return 0.0;
+    for (p = 0; p < parts && ok; ++p) {
+        if (!(e[p] = open_manual())) { ok = 0; break; }
+        if (!reg(e[p], "h", hold, hmem) || !reg(e[p], "w", noop, wmem) ||
+            (with_d && (!reg(e[p], "d", noop, 10) || gptps_register_constraint(e[p], defer_d, NULL) != GPTPS_OK)) ||
+            gptps_submit(e[p], "h", NULL, 0, NULL) != GPTPS_OK || gptps_step(e[p], &ran) != GPTPS_OK ||
+            g_have_tok != p + 1) ok = 0;
     }
+    if (!ok) {
+        ++fails;
+        for (p = 0; p < parts; ++p) if (e[p]) gptps_shutdown(e[p]);
+    }
+    return ok;
+}
+
+static void close_held(gptps **e, int parts)
+{
+    int p;
+    for (p = 0; p < parts; ++p) gptps_shutdown(e[p]);
+}
+
+/* Shape 1: ms for n arrivals behind a holder of the whole budget, one step each,
+ * and then their drain - dealt round-robin over `parts` engines. */
+static double saturated(int n, int parts)
+{
+    gptps *e[PARTS];
+    double t0, t;
+    size_t ran = 0, total = 0, round;
+    int i, p;
+    if (!open_held(e, parts, BUDGET, BUDGET, 0)) return 0.0;
     t0 = now_ms();
     for (i = 0; i < n; ++i) {
-        if (gptps_submit(e, "w", NULL, 0, NULL) != GPTPS_OK) { ++fails; break; }
-        if (gptps_step(e, &ran) != GPTPS_OK || ran != 0) { ++fails; break; }   /* nothing fits */
+        if (gptps_submit(e[i % parts], "w", NULL, 0, NULL) != GPTPS_OK) { ++fails; break; }
+        if (gptps_step(e[i % parts], &ran) != GPTPS_OK || ran != 0) { ++fails; break; }   /* nothing fits */
     }
-    if (gptps_complete(e, g_tok, GPTPS_OK, NULL, 0) != GPTPS_OK) ++fails;
-    while (!fails && gptps_step(e, &ran) == GPTPS_OK && ran) total += ran;
+    for (p = 0; p < parts && !fails; ++p)
+        if (gptps_complete(e[p], g_tok[p], GPTPS_OK, NULL, 0) != GPTPS_OK) ++fails;
+    do {                                   /* the engines in turn, one step each */
+        round = 0;
+        for (p = 0; p < parts && !fails; ++p) {
+            if (gptps_step(e[p], &ran) != GPTPS_OK) { ++fails; break; }
+            round += ran;
+        }
+        total += round;
+    } while (round && !fails);
     t = now_ms() - t0;
     if (!fails && total != (size_t)n) { printf("FAIL: drained %lu of %d\n", (unsigned long)total, n); ++fails; }
-    gptps_shutdown(e);
+    close_held(e, parts);
     return t;
 }
 
-/* Shape 2: ms for one step in which n fitting items are DEFERred, queued behind n
- * that do not fit (the holder has 60 of 100; each "b" needs 60, each "d" 10). */
-static double deferred(int n)
+/* Shape 2: ms for one step of each of `parts` engines, in which their share of n
+ * fitting items is DEFERred, queued behind their share of n that do not fit (the
+ * holder has 60 of 100; each "w" needs 60, each "d" 10). */
+static double deferred(int n, int parts)
 {
-    gptps *e = open_manual();
+    gptps *e[PARTS];
     double t0, t;
     size_t ran = 0;
     gptps_submit_options hi;
-    int i;
+    gptps_engine_totals tot;
+    uint64_t delayed = 0;
+    int i, p;
     memset(&hi, 0, sizeof hi); hi.struct_size = sizeof hi;
-    hi.flags = GPTPS_SUBMIT_PRIORITY; hi.priority = 10;   /* "b" ranks ahead of every "d" */
-    if (!e) { ++fails; return 0.0; }
-    if (!reg(e, "h", hold, 60) || !reg(e, "b", noop, 60) || !reg(e, "d", noop, 10) ||
-        gptps_register_constraint(e, defer_d, NULL) != GPTPS_OK) { ++fails; gptps_shutdown(e); return 0.0; }
-    g_have_tok = 0;
-    if (gptps_submit(e, "h", NULL, 0, NULL) != GPTPS_OK || gptps_step(e, &ran) != GPTPS_OK || !g_have_tok) {
-        ++fails; gptps_shutdown(e); return 0.0;
-    }
+    hi.flags = GPTPS_SUBMIT_PRIORITY; hi.priority = 10;   /* "w" ranks ahead of every "d" */
+    if (!open_held(e, parts, 60, 60, 1)) return 0.0;
     for (i = 0; i < n && !fails; ++i)
-        if (gptps_submit_ex(e, "b", NULL, 0, &hi, NULL) != GPTPS_OK || gptps_submit(e, "d", NULL, 0, NULL) != GPTPS_OK) ++fails;
+        if (gptps_submit_ex(e[i % parts], "w", NULL, 0, &hi, NULL) != GPTPS_OK ||
+            gptps_submit(e[i % parts], "d", NULL, 0, NULL) != GPTPS_OK) ++fails;
     t0 = now_ms();
-    if (!fails && (gptps_step(e, &ran) != GPTPS_OK || ran != 0)) ++fails;
+    for (p = 0; p < parts && !fails; ++p)
+        if (gptps_step(e[p], &ran) != GPTPS_OK || ran != 0) ++fails;
     t = now_ms() - t0;
-    {   gptps_engine_totals tot;
+    for (p = 0; p < parts && !fails; ++p) {
         memset(&tot, 0, sizeof tot); tot.struct_size = sizeof tot;
-        CHECK(gptps_engine_counts(e, &tot) == GPTPS_OK && tot.delayed == (uint64_t)n);   /* every "d" deferred */
+        CHECK(gptps_engine_counts(e[p], &tot) == GPTPS_OK);
+        delayed += tot.delayed;
     }
-    if (gptps_complete(e, g_tok, GPTPS_OK, NULL, 0) != GPTPS_OK) ++fails;
-    gptps_shutdown(e);
+    if (!fails) CHECK(delayed == (uint64_t)n);                /* every "d" deferred */
+    for (p = 0; p < parts && !fails; ++p)
+        if (gptps_complete(e[p], g_tok[p], GPTPS_OK, NULL, 0) != GPTPS_OK) ++fails;
+    close_held(e, parts);
     return t;
 }
 
-/* n against 2n, best of three, sized up until the small run is long enough to time;
- * confirmed before failing, as in admission_perf. */
-static void gate_shape(const char *what, double (*run)(int), int n, int n_max)
+/* PARTS engines (a) against one (b), sized up until the split run is long enough to
+ * time, best of three each; then, over the bar, confirmed before failing: a stall
+ * does not repeat, a walk is slow in every run. Not past twice the bar: that is no
+ * stall. */
+static void gate_shape(const char *what, double (*run)(int, int), int n, int n_max)
 {
     double a, b, ratio;
     int i;
     for (;;) {
-        a = run(n);
+        a = run(n, PARTS);
         if (fails) return;
-        if (a >= 60.0 || n >= n_max) break;
+        if (a >= 50.0 || n >= n_max) break;
         n *= 2;
     }
-    b = run(2 * n);
+    b = run(n, 1);
     for (i = 0; i < 2 && !fails; ++i) {
-        double a2 = run(n), b2 = fails ? 0.0 : run(2 * n);
+        double a2 = run(n, PARTS), b2 = fails ? 0.0 : run(n, 1);
         if (a2 < a) a = a2;
-        if (b2 < b) b = b2;
+        if (!fails && b2 < b) b = b2;
     }
     ratio = (a > 0.0) ? b / a : 0.0;
     for (i = 0; i < 6 && ratio >= MAX_RATIO && ratio < 2.0 * MAX_RATIO && !fails; ++i) {
-        double a2 = run(n), b2 = fails ? 0.0 : run(2 * n);
+        double a2 = run(n, PARTS), b2 = fails ? 0.0 : run(n, 1);
         printf("  %s over the bar (%.2f): measuring again - %.1fms / %.1fms\n", what, ratio, a2, b2);
         fflush(stdout);
         if (a2 < a) a = a2;
-        if (b2 < b) b = b2;
+        if (!fails && b2 < b) b = b2;
         ratio = (a > 0.0) ? b / a : 0.0;
     }
     if (fails) return;
-    printf("%s: n=%d %.1fms | 2n %.1fms | ratio %.2f (linear ~2.0, quadratic ~4.0)\n", what, n, a, b, ratio);
-    CHECK(ratio < MAX_RATIO);
+    printf("%s: n=%d in %d engines %.1fms | in one %.1fms | ratio %.2f (linear ~1.0, quadratic ~%d)\n",
+           what, n, PARTS, a, b, ratio, PARTS);
+    CHECK(a > 0.0 && ratio < MAX_RATIO);
     if (ratio >= MAX_RATIO)
         printf("       super-linear - see \"the admission memo\" in src/engine.c\n");
 }
 
-static void gate(const char *what, double (*run)(int), int n, int n_max)
+static void gate(const char *what, double (*run)(int, int), int n, int n_max)
 {
     int before = fails;
     fails = 0;              /* each shape on its own: the runs stop at the first failure */
@@ -207,8 +269,8 @@ static void gate(const char *what, double (*run)(int), int n, int n_max)
 
 int main(void)
 {
-    gate("saturated by memory", saturated, 5000, 320000);
-    gate("DEFER run behind items that do not fit", deferred, 5000, 320000);
+    gate("saturated by memory", saturated, 128 * PARTS, 640000);
+    gate("DEFER run behind items that do not fit", deferred, 128 * PARTS, 640000);
     printf("test_saturation_perf: %s\n", fails ? "FAILED" : "OK");
     return fails ? 1 : 0;
 }

@@ -10,6 +10,10 @@
  *     than its start;
  *  2) items that fall due in the same pass are promoted EARLIEST DUE FIRST, not in the
  *     order they were parked: submitted due 300 / 100 / 200 ms, they run 100, 200, 300;
+ *     (an item's due time is known only to lie between the clock read just before its
+ *     submit and just after it, plus its wait: run orders are checked against those
+ *     bounds, so a host that stalls the test between two submits - which moves their
+ *     due times apart - is judged by the due times it actually produced);
  *  3) equal due times keep FIFO order: a constraint DEFERs a batch in one pass, so all
  *     of it is parked with one due time, and it comes back in submission order;
  *  4) cancel: a parked item is removed with one FAILED / GPTPS_E_CANCELLED and holds
@@ -97,9 +101,15 @@ static void on_event(const gptps_event *ev, void *ud)
     }
 }
 
+/* Each start-later item's due time lies in [lo, hi]: the engine reads its clock inside
+ * the submit, between the test's readings around it (the same clock), and adds the
+ * wait. Indexed by the item's tag. */
+static uint64_t g_due_lo[ORD_MAX], g_due_hi[ORD_MAX];
+
 static void reset(void)
 {
     memset(g_order, 0, sizeof g_order); memset(g_ran_at, 0, sizeof g_ran_at);
+    memset(g_due_lo, 0, sizeof g_due_lo); memset(g_due_hi, 0, sizeof g_due_hi);
     g_n = 0; g_queued = g_terminal = g_cancelled = g_shutdown_dl = g_snoozed = 0;
 }
 
@@ -128,12 +138,60 @@ static gptps_status submit_at(gptps *e, int tag, uint64_t in_ms, gptps_handle *h
 {
     gptps_submit_ext x;
     unsigned char pay[1];
+    gptps_status st;
+    uint64_t lo = gptps_now_ms(NULL);
     pay[0] = (unsigned char)tag;
     memset(&x, 0, sizeof x);
     x.base.struct_size = sizeof x;
     x.base.flags = GPTPS_SUBMIT_NOT_BEFORE;
     x.not_before_in_ms = in_ms;
-    return gptps_submit_ex(e, "job", pay, 1, &x.base, h);
+    st = gptps_submit_ex(e, "job", pay, 1, &x.base, h);
+    if (tag >= 0 && tag < ORD_MAX) {
+        g_due_lo[tag] = lo + in_ms;
+        g_due_hi[tag] = gptps_now_ms(NULL) + in_ms;
+    }
+    return st;
+}
+
+/* Wait until the engine's clock reads `when` or later: a sleep is measured on another
+ * clock, which a HAL may coarsen (hal_chaos: 16 ms steps). */
+static void wait_clock(uint64_t when)
+{
+    while (gptps_now_ms(NULL) < when) sleep_ms(5);
+}
+
+/* The latest any of the first n tags' items can be due. */
+static uint64_t latest_due(int n)
+{
+    uint64_t m = 0;
+    int i;
+    for (i = 0; i < n && i < ORD_MAX; ++i) if (g_due_hi[i] > m) m = g_due_hi[i];
+    return m;
+}
+
+/* The run order g_order[0..g_n) is earliest due first: no item ran after one that was
+ * surely due later than it. (Ties keep submission order, which the callers' tags do
+ * not need: equal due times are never "surely" ordered.) And none ran before its due
+ * time, and none twice. */
+static void check_due_order(void)
+{
+    int i, j;
+    for (i = 0; i < g_n && i < ORD_MAX; ++i) {
+        int x = g_order[i];
+        if (x < 0 || x >= ORD_MAX) { CHECK(x >= 0 && x < ORD_MAX); continue; }
+        CHECK(g_ran_at[i] >= g_due_lo[x]);         /* never before its start */
+        for (j = i + 1; j < g_n && j < ORD_MAX; ++j) {
+            int y = g_order[j];
+            if (y < 0 || y >= ORD_MAX) continue;
+            CHECK(y != x);                         /* none ran twice */
+            if (g_due_hi[y] < g_due_lo[x]) {       /* y was due first, for sure */
+                printf("FAIL item %d ran before %d, due in [%llu,%llu] vs [%llu,%llu]\n", x, y,
+                       (unsigned long long)g_due_lo[x], (unsigned long long)g_due_hi[x],
+                       (unsigned long long)g_due_lo[y], (unsigned long long)g_due_hi[y]);
+                ++fails;
+            }
+        }
+    }
 }
 
 static void totals(gptps *e, uint64_t *queued, uint64_t *delayed)
@@ -164,9 +222,14 @@ static void case_waits_for_start(void)
     CHECK(g_queued == 1);                          /* QUEUED at submit, as any item */
     totals(e, &q, &dl);
     CHECK(q == 1 && dl == 1);
-    for (k = 0; k < 20; ++k) { CHECK(gptps_step(e, &ran) == GPTPS_OK); CHECK(ran == 0); }
-    CHECK(g_n == 0);
-    while (gptps_now_ms(NULL) < t0 + 170) sleep_ms(10);
+    /* Nothing runs before the start, however often stepped - checked for each step the
+     * clock says came before it: a host may stall this thread past 150 ms anywhere
+     * here, and then the item is rightly due. */
+    for (k = 0; k < 20; ++k) {
+        CHECK(gptps_step(e, &ran) == GPTPS_OK);
+        if (gptps_now_ms(NULL) < t0 + 150) CHECK(ran == 0 && g_n == 0);
+    }
+    wait_clock(g_due_hi[7]);                       /* surely due now */
     step_all(e, 10);
     CHECK(g_n == 1 && g_order[0] == 7);
     CHECK(g_ran_at[0] >= t0 + 150);                /* never before its start */
@@ -183,10 +246,10 @@ static void case_due_order(void)
     CHECK(submit_at(e, 3, 300, NULL) == GPTPS_OK);
     CHECK(submit_at(e, 1, 100, NULL) == GPTPS_OK);
     CHECK(submit_at(e, 2, 200, NULL) == GPTPS_OK);
-    sleep_ms(400);                                 /* all three fall due before the next pass */
+    wait_clock(latest_due(4));                     /* all three fall due before the next pass */
     step_all(e, 20);
     CHECK(g_n == 3);
-    CHECK(g_order[0] == 1 && g_order[1] == 2 && g_order[2] == 3);
+    check_due_order();                             /* 1, 2, 3 - unless the submits were stalled 100 ms apart */
     gptps_shutdown(e);
 }
 
@@ -205,6 +268,7 @@ static void case_equal_due_fifo(void)
     gptps *e = open_engine(1, 0);
     size_t ran = 0;
     int i;
+    uint64_t t0;
     CHECK(e != NULL); if (!e) return;
     memset(g_offered, 0, sizeof g_offered);
     CHECK(gptps_register_constraint(e, defer_once, NULL) == GPTPS_OK);
@@ -213,9 +277,12 @@ static void case_equal_due_fifo(void)
         pay[0] = (unsigned char)(10 + i);
         CHECK(gptps_submit(e, "job", pay, 1, NULL) == GPTPS_OK);
     }
+    t0 = gptps_now_ms(NULL);
     CHECK(gptps_step(e, &ran) == GPTPS_OK);
-    CHECK(ran == 0 && g_n == 0);                   /* all six deferred, together */
-    sleep_ms(100);
+    /* all six deferred, together - and none back yet, unless the step itself outlasted
+     * the 60 ms deferral (its closing pass promotes and admits what is due) */
+    if (gptps_now_ms(NULL) < t0 + 60u) CHECK(ran == 0 && g_n == 0);
+    wait_clock(gptps_now_ms(NULL) + 60u);          /* past the deferral, on the engine's clock */
     step_all(e, 20);
     CHECK(g_n == 6);
     for (i = 0; i < 6 && i < g_n; ++i) CHECK(g_order[i] == 10 + i);
@@ -227,7 +294,7 @@ static void case_cancel(void)
     gptps *e = open_engine(1, 0);
     gptps_handle h = 0, hs[30];
     uint64_t q, dl;
-    int i, last, kept;
+    int i, kept;
     CHECK(e != NULL); if (!e) return;
 
     CHECK(submit_at(e, 1, 3600000u, &h) == GPTPS_OK);
@@ -244,13 +311,18 @@ static void case_cancel(void)
     CHECK(g_cancelled == 10);
     totals(e, &q, &dl);
     CHECK(dl == 20);
-    sleep_ms(250);
+    wait_clock(latest_due(30));
     step_all(e, 100);
     CHECK(g_n == 20);
-    for (i = 0, last = -1, kept = 0; i < g_n && i < ORD_MAX; ++i) {
+    /* Earliest due first. That is the tag order only while no two submits are more
+     * than the 4 ms stagger apart on the engine's clock - not a given: a host that
+     * stalls this thread between two submits, or a clock that steps 16 ms between
+     * them (hal_chaos; Windows), gives the later submit, staggered earlier, the later
+     * due time. So the order is checked against the due times the submits got. */
+    check_due_order();
+    for (i = 0, kept = 0; i < g_n && i < ORD_MAX; ++i) {
         CHECK(g_order[i] % 3 != 0);                /* no cancelled item ran */
-        CHECK(g_order[i] > last);                  /* earliest due first */
-        last = g_order[i]; ++kept;
+        ++kept;
     }
     CHECK(kept == 20 && g_terminal == 30);
     gptps_shutdown(e);

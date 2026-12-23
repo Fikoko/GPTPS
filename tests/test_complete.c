@@ -305,16 +305,23 @@ static void test_timeout(void)
     gptps_handle a = 0;
     gptps_submit_options o;
     size_t n;
-    uint64_t t0;
+    uint64_t t0, ts;
     reset();
     e = open_eng(GPTPS_RUN_MANUAL, 2, 1u << 30, 0);
     CHECK(e != NULL); if (!e) return;
     reg(e, "p", pend_body, 0, 0);
     memset(&o, 0, sizeof o); o.struct_size = sizeof o;
-    o.flags = GPTPS_SUBMIT_TIMEOUT_MS; o.timeout_ms = 40;
+    o.flags = GPTPS_SUBMIT_TIMEOUT_MS; o.timeout_ms = 200;
+    ts = gptps_now_ms(NULL);            /* no later than the attempt's start */
     CHECK(gptps_submit_ex(e, "p", NULL, 0, &o, &a) == GPTPS_OK);
     CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1 && LD(g_tok_ready[a]) == 1);
-    CHECK(gptps_step(e, &n) == GPTPS_OK && LD(g_term[a]) == 0);       /* not yet */
+    CHECK(gptps_step(e, &n) == GPTPS_OK);
+    /* "Not yet" where the clock says the deadline cannot have passed: the attempt
+     * started no earlier than ts, and that step read the clock no later than now. A
+     * host that stalled this thread past the timeout (a loaded runner; and on a 16 ms
+     * clock the 40 ms this used to be is two or three ticks) rightly sees it timed out
+     * already. 200 ms, so that on such a clock the check still applies. */
+    if (gptps_now_ms(NULL) - ts < o.timeout_ms) CHECK(LD(g_term[a]) == 0);   /* not yet */
     t0 = gptps_now_ms(NULL);
     while (LD(g_term[a]) == 0 && !waited_out(t0, 10000)) { sleep_ms(10); (void)gptps_step(e, &n); }
     CHECK(LD(g_term[a]) == 1 && LD(g_failed[a]) == 1 && LD(g_status[a]) == GPTPS_E_TIMEOUT);

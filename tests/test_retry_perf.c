@@ -14,15 +14,48 @@
  *
  * It includes the add-on's source to drive the observer and constraint directly: no
  * engine, no threads, nothing else in the timed loop.
+ *
+ * Timed in this thread's CPU time (now_ms). It used the engine's millisecond clock,
+ * wall time, and sized the work by one run of the small table: on a loaded runner a
+ * run that lost the core reached the 60 ms mark at 40,000 calls, 3 ms of work, and
+ * the gate then compared 3 ms against a 4096-table run that met a preemption in each
+ * of its five tries - ratios of 13-16 from a hash, a fifth of runs failed (8 jobs on
+ * 2 cores here). On Windows the same clock moves in ~15.6 ms ticks.
  */
-#include "../addons/gptps_retry.c"
-#include "gptps_hal.h"   /* the engine's own monotonic clock: portable, no feature macros */
+#include "../addons/gptps_retry.c"   /* defines _POSIX_C_SOURCE for clock_gettime */
 #include <stdio.h>
+#if defined(_WIN32)
+#  include <windows.h>
+#else
+#  include <time.h>
+#endif
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
 #define MAX_RATIO 4.0
+
+/* This thread's CPU time in ms, on a fine clock. Wall time counts every preemption
+ * on a loaded runner, and the two runs a ratio compares meet different ones (see
+ * above). CPU time leaves the wait out and counts what the code did. Windows has no
+ * fine thread CPU clock (GetThreadTimes moves in ~15.6 ms ticks): the performance
+ * counter there. */
+static double now_ms(void)
+{
+#if defined(_WIN32)
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+#else
+    struct timespec t;
+#  if defined(CLOCK_THREAD_CPUTIME_ID)
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0)
+        return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+#  endif
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+#endif
+}
 
 static void failed(gptps_retry *r, gptps_handle h)
 {
@@ -38,10 +71,10 @@ static double run(size_t n, long calls)
 {
     gptps_retry *r = (gptps_retry *)calloc(1, sizeof *r);
     gptps_constraint_input in;
-    uint64_t t0, lcg = 99;
+    uint64_t lcg = 99;
     uint32_t after;
     long i;
-    double ms;
+    double ms, t0;
     if (!r) return -1.0;
     apx_mutex_init(&r->mu);
     if (gptps_retry_on_status(r, NULL, GPTPS_E_IO, 1000000) != GPTPS_OK) { ++fails; return -1.0; }
@@ -49,7 +82,7 @@ static double run(size_t n, long calls)
     for (i = 0; i < (long)n; ++i) failed(r, (gptps_handle)(i + 1) * 1000u);
     memset(&in, 0, sizeof in);
     in.struct_size = sizeof in; in.task_name = "t"; in.now_ms = 1;
-    t0 = gptps_hal_monotonic_ms();
+    t0 = now_ms();
     for (i = 0; i < calls; ++i) {
         gptps_handle h;
         lcg = lcg * 6364136223846793005ull + 1442695040888963407ull;
@@ -57,7 +90,7 @@ static double run(size_t n, long calls)
         if (i & 1) failed(r, h);                       /* a replacement */
         else { in.handle = h; (void)retry_fn(&in, &after, r); }   /* held: DEFER, kept */
     }
-    ms = (double)(gptps_hal_monotonic_ms() - t0);
+    ms = now_ms() - t0;
     CHECK(r->npend == n);
     gptps_retry_close(r);
     return ms;
@@ -84,9 +117,13 @@ int main(void)
     /* a loaded runner can stall one side: measure again while the ratio is over the
      * bar but nowhere near what a linear table shows */
     for (i = 0; i < 4 && ratio >= MAX_RATIO && ratio < 3.0 * MAX_RATIO; ++i) {
+        double a2, b2;
         printf("  over the bar (%.2f): measuring again\n", ratio);
-        a = best(256, calls);
-        b = best(4096, calls);
+        fflush(stdout);
+        a2 = best(256, calls);
+        b2 = best(4096, calls);
+        if (a2 < a) a = a2;                    /* a stall only adds: keep the best */
+        if (b2 < b) b = b2;
         ratio = a > 0.0 ? b / a : 0.0;
     }
     printf("verdicts 256: %.0fms | verdicts 4096: %.0fms | %ld calls each | ratio %.2f "

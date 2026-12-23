@@ -33,12 +33,20 @@
  *  - parsing a config file of E keys (each key was checked against all before it).
  * MANUAL mode: no threads, so nothing but the work measured runs.
  */
+#if !defined(_WIN32)
+#  define _POSIX_C_SOURCE 200809L
+#endif
 #include "gptps.h"
 #include "gptps_hal.h"
 #include "gptps_internal.h"   /* gptps_toml_parse_text: the parser alone, with no engine */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#  include <windows.h>
+#else
+#  include <time.h>
+#endif
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
@@ -50,6 +58,30 @@ static int fails = 0;
 #define PHASES 6
 
 static double save_clock_ms(int *cpu);
+
+/* This thread's CPU time in ms, on a fine clock. Wall time counts every preemption
+ * on a loaded runner, and the two runs a ratio compares meet different ones; the
+ * engine's millisecond clock this used is wall time, and on Windows moves in ~15.6 ms
+ * ticks - one tick is more than the 10 ms a phase is checked from. CPU time leaves the
+ * wait out and counts what the code did. Windows has no fine thread CPU clock
+ * (GetThreadTimes moves in the same ticks): the performance counter there, and save
+ * (see save_clock_ms) the HAL's thread CPU time. */
+static double now_ms(void)
+{
+#if defined(_WIN32)
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+#else
+    struct timespec t;
+#  if defined(CLOCK_THREAD_CPUTIME_ID)
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0)
+        return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+#  endif
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+#endif
+}
 
 static const char *const PHASE[PHASES] = { "register", "lookup", "list", "save", "unregister", "parse" };
 
@@ -73,8 +105,7 @@ static void run(int t, int parts, double *ms)
     gptps_setting_info info;
     char key[64], buf[64], prefix[32], path[600], *text[PARTS];
     size_t i, n, total, len[PARTS], cap;
-    uint64_t t0;
-    double s0;
+    double t0, s0;
     int k, j, p, cpu = -1;
     gptps_toml *toml[PARTS];
 
@@ -93,27 +124,27 @@ static void run(int t, int parts, double *ms)
 
     /* what registering t task types does to the registry: each adds its K keys, each
      * checked for a duplicate */
-    t0 = gptps_hal_monotonic_ms();
+    t0 = now_ms();
     for (k = 0; k < t && !fails; ++k)
         for (j = 0; j < K; ++j) {
             snprintf(key, sizeof key, "tasks.t%d.k%d", k, j);
             d.key = key;
             if (gptps_settings_add_owned(r[k % parts], &d, owner + k) != GPTPS_OK) { ++fails; break; }
         }
-    ms[0] = (double)(gptps_hal_monotonic_ms() - t0);
+    ms[0] = now_ms() - t0;
 
     /* every key read once, and one of each type's set live (it is saved below) */
-    t0 = gptps_hal_monotonic_ms();
+    t0 = now_ms();
     for (k = 0; k < t && !fails; ++k)
         for (j = 0; j < K; ++j) {
             snprintf(key, sizeof key, "tasks.t%d.k%d", k, j);
             if (gptps_settings_get_by(r[k % parts], key, buf, sizeof buf) != GPTPS_OK) { ++fails; break; }
             if (j == 0 && gptps_settings_set_by(r[k % parts], key, "3") != GPTPS_OK) { ++fails; break; }
         }
-    ms[1] = (double)(gptps_hal_monotonic_ms() - t0);
+    ms[1] = now_ms() - t0;
 
     /* every index of every registry, the registries in turn at each index */
-    t0 = gptps_hal_monotonic_ms();
+    t0 = now_ms();
     n = gptps_settings_size(r[0]);
     for (p = 0, total = 0; p < PARTS; ++p) total += gptps_settings_size(r[p]);
     CHECK(total == (size_t)t * K);
@@ -122,7 +153,7 @@ static void run(int t, int parts, double *ms)
             memset(&info, 0, sizeof info); info.struct_size = sizeof info;
             if (gptps_settings_info_at(r[p], i, &info) != GPTPS_OK) { ++fails; break; }
         }
-    ms[2] = (double)(gptps_hal_monotonic_ms() - t0);
+    ms[2] = now_ms() - t0;
 
     /* a new file a registry: its tables, each an addition the file does not have */
     for (p = 0; p < PARTS; ++p) { snprintf(path, sizeof path, "%s.%d", g_path, p); remove(path); }
@@ -135,12 +166,12 @@ static void run(int t, int parts, double *ms)
     for (p = 0; p < PARTS; ++p) { snprintf(path, sizeof path, "%s.%d", g_path, p); remove(path); }
 
     /* each type unregistered in turn: its own K settings go */
-    t0 = gptps_hal_monotonic_ms();
+    t0 = now_ms();
     for (k = 0; k < t && !fails; ++k) {
         snprintf(prefix, sizeof prefix, "tasks.t%d.", k);
         if (gptps_settings_remove_task(r[k % parts], owner + k, prefix, NULL, 0) != K) { ++fails; break; }
     }
-    ms[4] = (double)(gptps_hal_monotonic_ms() - t0);
+    ms[4] = now_ms() - t0;
     for (p = 0; p < PARTS; ++p) {
         CHECK(gptps_settings_size(r[p]) == 0);
         gptps_settings_destroy(r[p]);
@@ -160,9 +191,9 @@ static void run(int t, int parts, double *ms)
                                    "max_retries = 2\n\"q.x\" = \"y\"\n", k, k, k);
     }
     if (!fails) {
-        t0 = gptps_hal_monotonic_ms();
+        t0 = now_ms();
         for (p = 0; p < PARTS; ++p) toml[p] = gptps_toml_parse_text("perf.toml", text[p], NULL, 0, NULL);
-        ms[5] = (double)(gptps_hal_monotonic_ms() - t0);
+        ms[5] = now_ms() - t0;
         for (p = 0, total = 0; p < PARTS; ++p) { CHECK(toml[p] != NULL); if (toml[p]) total += gptps_toml_count(toml[p]); }
         CHECK(total == (size_t)t * 4);
         if (toml[0]) {
@@ -173,19 +204,25 @@ static void run(int t, int parts, double *ms)
     for (p = 0; p < PARTS; ++p) { gptps_toml_free(toml[p]); free(text[p]); }
 }
 
-/* What save costs, in this thread's CPU time where the HAL can tell. A save syncs the
- * new file and its directory to disk (gptps_hal_atomic_replace), and how long a disk
- * takes to say "done" is the runner's storage, not the code: on CI runners the one
- * big file's sync waited ten times as long as the sixteen small ones' (1991 against
- * 194 ms), with the CPU work equal. CPU time counts every byte formatted and written,
- * and leaves the wait out. *cpu: -1 unknown yet, then 1 or 0 for the run - both reads
- * of a phase on the same clock. */
+/* What save costs, in this thread's CPU time. A save syncs the new file and its
+ * directory to disk (gptps_hal_atomic_replace), and how long a disk takes to say
+ * "done" is the runner's storage, not the code: on CI runners the one big file's sync
+ * waited ten times as long as the sixteen small ones' (1991 against 194 ms), with the
+ * CPU work equal. CPU time counts every byte formatted and written, and leaves the
+ * wait out. now_ms is that clock where the system has a fine one; elsewhere
+ * (Windows) the HAL's, coarse, where it can tell, and the monotonic clock otherwise. *cpu: -1 unknown yet,
+ * then 1 or 0 for the run - both reads of a phase on the same clock. */
 static double save_clock_ms(int *cpu)
 {
+#if !defined(_WIN32) && defined(CLOCK_THREAD_CPUTIME_ID)
+    *cpu = 1;
+    return now_ms();
+#else
     uint64_t u = 0, sy = 0;
     if (*cpu != 0 && gptps_hal_thread_cpu(&u, &sy)) { *cpu = 1; return (double)(u + sy) / 1000.0; }
     *cpu = 0;
     return (double)gptps_hal_monotonic_ms();
+#endif
 }
 
 /* run() `reps` times, each phase's milliseconds summed */
