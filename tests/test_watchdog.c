@@ -184,7 +184,7 @@ int main(void)
     gptps *e;
     gptps_watchdog *wd;
     gptps_watchdog_config c;
-    gptps_watchdog_stats st;
+    gptps_watchdog_stats st = { 0 };
     gptps_handle h, h2, hq;
     size_t acted, n;
     uint64_t next;
