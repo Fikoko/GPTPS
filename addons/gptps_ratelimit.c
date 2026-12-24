@@ -18,11 +18,27 @@
  * and 2^43 ms is some 278 years).
  *
  * A token is HELD for its item (a charge, by handle) from the admission that took it
- * to the item's STARTED, because an admit here is not the item's start: a constraint
- * consulted after this one may still defer or deny it, a fail-closed allocation may
- * leave it queued, a cancel or a preempt may take it back before it runs. A charge
- * that sees its item come back to admission is reused; one whose item ends first is
- * refunded (see do_refund for when that is exact).
+ * to the item's STARTED, because an admit here is not the item's start: another
+ * constraint may still defer or deny it, a fail-closed allocation may leave it queued,
+ * a cancel or a preempt may take it back before it runs. One whose item ends first is
+ * refunded (see give_back for when that is exact).
+ *   A held token does not keep. It pays for a start at the time it was taken: its
+ * bucket has refilled since, so starting later on it, beside the starts the refill
+ * pays for, is over the limit (a second constraint that deferred for a minute let a
+ * minute's tokens start together). An item asked again before it started therefore
+ * gives its token back and needs one for NOW. Every such ask moves the next token
+ * further off, so an item another constraint keeps holding back would starve the
+ * others of its key: once it has done that for one interval while another waits, it
+ * steps aside - asked again without a token - for an eighth of the time it has been
+ * held back, at least one interval. The tokens it can keep from others thus grow
+ * with the logarithm of the wait, not with the number of asks.
+ *
+ * A bucket has up to three lines. `act` is the GCRA line of the admissions, `run` that
+ * of the starts as they happened (STARTED can come well after the admission in MANUAL
+ * mode, behind another body), which act never falls behind. `tat` is the end of the
+ * line of bookings (GPTPS_RATELIMIT_BOOK), equal to act without any. A booking says
+ * when to come back; act alone says whether an item may start then - booked items all
+ * asked late, when a busy engine frees a slot, would otherwise all start at once.
  *
  * Every table is allocated at install: the rules, the buckets (with a hash index),
  * the charges (open addressing, deletion by backward shift so it never fills with
@@ -55,10 +71,13 @@ typedef struct {
 } rl_rule;
 
 typedef struct {
-    uint64_t tat;         /* in units of 1/unit ms since r->t0 */
-    uint64_t bk;          /* tat right after the latest charge no earlier token may be
+    uint64_t tat;         /* end of the line, bookings included, in units of 1/unit ms since r->t0 */
+    uint64_t seq, bk;     /* tokens taken on tat so far, and the latest no earlier one may be
                            * given back over: a booking, or an admission the burst cap
-                           * clipped (see do_refund). 0 = none */
+                           * clipped (see give_back). 0 = none */
+    uint64_t act, aseq, ak;   /* the same three for admissions alone: act <= tat */
+    uint64_t run;         /* the same line replayed on the STARTED events: run <= act */
+    uint64_t want;        /* the latest time (ms since t0) an item was told to come for a token */
     uint64_t key;
     uint32_t hash;
     uint32_t unit;        /* the count `tat` is kept in; resynced when the rule changes */
@@ -68,11 +87,19 @@ typedef struct {
     int      used;
 } rl_bucket;
 
+enum { CH_ASIDE = 0,      /* holds no token: stepped aside, or its bucket was recycled */
+       CH_BOOKED,         /* a token in the line, for `due` */
+       CH_TAKEN };        /* admitted, and not started yet */
+
 typedef struct {
     gptps_handle h;       /* 0 = empty (no handle is 0) */
-    uint64_t     end;     /* the bucket's tat right after this token was taken */
-    uint64_t     due;     /* booked: when (ms since t0) it may start; 0 = admitted */
+    uint64_t     seq;     /* the bucket's seq as this token was taken */
+    uint64_t     aseq;    /* ... and its aseq as it was admitted; 0 = not admitted on act */
+    uint64_t     due;     /* booked: when (ms since t0) it may start; taken: when it was admitted */
+    uint64_t     since;   /* when (ms since t0) it was first admitted: how long it is held back */
     uint32_t     slot, gen, unit;
+    uint32_t     paid, apaid; /* what it moved tat and act by: the rule's period then */
+    int          state;
 } rl_charge;
 
 struct gptps_ratelimit {
@@ -95,7 +122,7 @@ struct gptps_ratelimit {
     uint64_t               full_until;                 /* no bucket goes idle before this (a lower bound) */
     rl_charge             *ch;
     uint32_t               chmask, nch, maxch;
-    uint64_t               admitted, deferred, booked, refunded, forfeited, overflowed, untracked;
+    uint64_t               admitted, deferred, booked, refunded, forfeited, overflowed, untracked, late;
 };
 
 /* ---- small pieces ------------------------------------------------------- */
@@ -191,20 +218,32 @@ static void bidx_put(gptps_ratelimit *r, uint32_t slot)
 
 /* Bring a bucket to its rule's unit. A changed count changes the unit; what the
  * bucket had used up is kept, rounded UP to the new unit - the side that never
- * admits early. The latest booking mark moves with it. */
+ * admits early. The other lines move with it. */
+static uint64_t to_unit(uint64_t v, uint32_t from, uint32_t to)
+{
+    return v / from * to + ceil_div(v % from * to, from);
+}
+
 static void bucket_sync(rl_bucket *x, const rl_rule *rule)
 {
-    uint64_t q, rem;
     if (!rule->count || x->unit == rule->count) return;
     if (x->unit) {
-        q = x->tat / x->unit; rem = x->tat % x->unit;
-        x->tat = q * rule->count + ceil_div(rem * rule->count, x->unit);
-        q = x->bk / x->unit; rem = x->bk % x->unit;
-        x->bk = q * rule->count + ceil_div(rem * rule->count, x->unit);
+        x->tat = to_unit(x->tat, x->unit, rule->count);
+        x->act = to_unit(x->act, x->unit, rule->count);
+        x->run = to_unit(x->run, x->unit, rule->count);
     } else {
-        x->tat = 0; x->bk = 0;
+        x->tat = x->act = x->run = 0;
+        x->seq = x->bk = x->aseq = x->ak = 0;
     }
     x->unit = rule->count;
+}
+
+/* No line is behind the one it must cover. Raising one marks it, as the burst cap
+ * does: no token taken earlier may be given back over it. */
+static void bucket_level(rl_bucket *x)
+{
+    if (x->act < x->run) { x->act = x->run; x->ak = ++x->aseq; }
+    if (x->tat < x->act) { x->tat = x->act; x->bk = ++x->seq; }
 }
 
 /* When the bucket is full again (ms since t0): from then on it holds nothing a fresh
@@ -258,7 +297,7 @@ static int32_t bucket_new(gptps_ratelimit *r, uint32_t hash, uint64_t key, const
     i = r->free_head;
     x = &r->b[i];
     r->free_head = x->next_free;
-    x->used = 1; x->tat = 0; x->bk = 0; x->unit = 0;
+    x->used = 1; x->unit = 0; x->want = 0;      /* unit 0: bucket_sync zeroes the lines */
     x->key = key; x->hash = hash; x->rule = rule;
     if (name) memcpy(r->names[i], name, strlen(name) + 1);
     bidx_put(r, i);
@@ -278,20 +317,30 @@ static int32_t charge_find(const gptps_ratelimit *r, gptps_handle h)
     return -1;
 }
 
-static int charge_add(gptps_ratelimit *r, gptps_handle h, uint32_t slot, uint64_t due)
+/* NULL when max_charges are kept already. */
+static rl_charge *charge_add(gptps_ratelimit *r, gptps_handle h)
 {
     uint32_t pos;
-    if (r->nch >= r->maxch) return 0;
+    if (r->nch >= r->maxch) return NULL;
     pos = hash_u64(h) & r->chmask;
     while (r->ch[pos].h) pos = (pos + 1) & r->chmask;
+    memset(&r->ch[pos], 0, sizeof r->ch[pos]);   /* CH_ASIDE: no token yet */
     r->ch[pos].h = h;
-    r->ch[pos].slot = slot;
-    r->ch[pos].gen = r->b[slot].gen;
-    r->ch[pos].unit = r->b[slot].unit;
-    r->ch[pos].end = r->b[slot].tat;
-    r->ch[pos].due = due;
     r->nch += 1;
-    return 1;
+    return &r->ch[pos];
+}
+
+/* The token just taken at the end of the bucket's line is c's. */
+static void charge_hold(gptps_ratelimit *r, rl_charge *c, uint32_t slot, int state, uint64_t due)
+{
+    c->slot = slot;
+    c->gen = r->b[slot].gen;
+    c->unit = r->b[slot].unit;
+    c->seq = r->b[slot].seq;
+    c->aseq = 0;
+    c->paid = c->apaid = rule_of(r, r->b[slot].rule)->period;
+    c->due = due;
+    c->state = state;
 }
 
 /* Linear probing's deletion by backward shift: every entry after the hole that would
@@ -321,38 +370,65 @@ static void charge_del(gptps_ratelimit *r, uint32_t i)
  * and started at 1000, A cancelled at 1500 - and C started at 1500, two starts in
  * 500 ms. Such an admission marks the bucket (bk), as a BOOKING does, whose start time
  * was computed from a tat this token had already advanced. So a token taken before the
- * key's latest mark (bk > end) is forfeited - kept, never over-admitted; at most the
+ * key's latest mark (bk > seq) is forfeited - kept, never over-admitted; at most the
  * part of one interval the cap did not already return is lost - and so is one whose
- * bucket's unit has changed since (its `end` is in the old unit and cannot be
- * compared). A bucket recycled since was full, which a refund cannot add to. */
-static void do_refund(gptps_ratelimit *r, const rl_charge *c)
+ * bucket's unit has changed since. The order is by count, not by tat: giving one token
+ * back moves the line under the later ones, and a tat noted before that looked later
+ * than a mark set after it. A bucket recycled since was full, which a refund cannot
+ * add to. Returns 1 when it went back whole, 0 when it was forfeited. */
+static int give_back(gptps_ratelimit *r, const rl_charge *c)
 {
     rl_bucket *x = &r->b[c->slot];
     const rl_rule *rule;
-    if (!x->used || x->gen != c->gen) { r->refunded += 1; return; }
+    int whole = 1;
+    if (!x->used || x->gen != c->gen) return 1;
     rule = rule_of(r, x->rule);
-    if (!rule->count) { r->refunded += 1; return; }   /* unlimited now: nothing to give back to */
-    if (x->bk && (x->unit != c->unit || x->bk > c->end)) { r->forfeited += 1; return; }
-    bucket_sync(x, rule);
-    x->tat = x->tat > rule->period ? x->tat - rule->period : 0;
-    /* An earlier booking may still stand below the new tat; marking the new tat as
-     * the latest keeps every token taken before it from being given back over it. */
-    if (x->bk) x->bk = x->tat;
-    r->refunded += 1;
+    if (!rule->count) return 1;                       /* unlimited now: nothing to give back to */
+    /* Each line by its own mark: under a later booking the line of bookings keeps the
+     * token, but the admissions, which no booking was computed from, get it back. */
+    if (c->aseq && x->unit == c->unit && x->ak <= c->aseq) {
+        x->act = x->act > c->apaid ? x->act - c->apaid : 0;
+        if (x->ak == c->aseq) x->ak -= 1;
+    }
+    if (x->unit != c->unit || x->bk > c->seq) {
+        whole = 0;
+    } else {
+        x->tat = x->tat > c->paid ? x->tat - c->paid : 0;
+        /* The mark was its own: an earlier one may still stand below, so it stays just
+         * before this token, and nothing older than the one before goes back over it. */
+        if (x->bk == c->seq) x->bk -= 1;
+    }
+    bucket_level(x);
     note_idle(r, x);
+    return whole;
 }
 
 /* ---- the seams ---------------------------------------------------------- */
+
+/* Count an admission at `nowu` on the admissions' line. Returns its aseq. */
+static uint64_t admit_at(rl_bucket *x, const rl_rule *rule, uint64_t nowu)
+{
+    int clipped = x->act < nowu + rule->period;
+    uint64_t seq;
+    x->act = (x->act > nowu ? x->act : nowu) + rule->period;
+    x->aseq += 1;
+    seq = x->aseq;
+    if (clipped) x->ak = seq;
+    bucket_level(x);
+    return seq;
+}
 
 static gptps_admit_decision rl_fn(const gptps_constraint_input *in, uint32_t *retry_after_ms, void *ud)
 {
     gptps_ratelimit *r = (gptps_ratelimit *)ud;
     const char *name = NULL;
-    uint64_t key = 0, now, rel, nowu, tau, wait;
+    uint64_t key = 0, now, rel, nowu, tau, wait, aseq;
     uint32_t hash;
     int32_t slot, ci, ridx;
+    int held_back = 0;
     const rl_rule *rule;
     rl_bucket *x;
+    rl_charge *c = NULL;
     gptps_admit_decision d;
 
     now = in->struct_size >= offsetof(gptps_constraint_input, now_ms) + sizeof in->now_ms
@@ -379,25 +455,33 @@ static gptps_admit_decision rl_fn(const gptps_constraint_input *in, uint32_t *re
     apx_mutex_lock(&r->mu);
     rel = now > r->t0 ? now - r->t0 : 0;
 
-    /* It already holds a token: admitted before and not started since (another
-     * constraint deferred it, ...), or booked. Its token is not taken twice. */
+    /* It was here before and has not started since: booked, or admitted and then held
+     * back by another constraint (or by a preempt). */
     if (r->nch && (ci = charge_find(r, in->handle)) >= 0) {
-        rl_charge *c = &r->ch[ci];
-        if (c->due > rel) {                  /* booked, and back early */
+        c = &r->ch[ci];
+        if (c->state == CH_BOOKED && c->due > rel) {       /* back early */
             *retry_after_ms = clamp_ms(c->due - rel);
             r->deferred += 1;
             apx_mutex_unlock(&r->mu);
             return GPTPS_DEFER;
         }
-        if (c->due) { c->due = 0; r->admitted += 1; }   /* its booked slot has come */
+        if (c->state == CH_TAKEN) {          /* its token was for a start that did not happen */
+            (void)give_back(r, c);
+            c->state = CH_ASIDE;
+            held_back = 1;
+        } else if (c->state == CH_BOOKED && r->b[c->slot].gen != c->gen) {
+            c->state = CH_ASIDE;             /* so late that its bucket filled and went to another key */
+        }
+    }
+
+    slot = c && c->state == CH_BOOKED ? (int32_t)c->slot : bucket_find(r, hash, key, name);
+    ridx = slot >= 0 ? r->b[slot].rule : rule_find(r, hash, key, name);
+    rule = rule_of(r, ridx);
+    if (!rule->count) {                      /* unlimited: no bucket */
+        if (c && c->state == CH_BOOKED) { c->state = CH_TAKEN; r->admitted += 1; }
         apx_mutex_unlock(&r->mu);
         return GPTPS_ADMIT;
     }
-
-    slot = bucket_find(r, hash, key, name);
-    ridx = slot >= 0 ? r->b[slot].rule : rule_find(r, hash, key, name);
-    rule = rule_of(r, ridx);
-    if (!rule->count) { apx_mutex_unlock(&r->mu); return GPTPS_ADMIT; }   /* unlimited: no bucket */
     if (slot < 0 && (slot = bucket_new(r, hash, key, name, ridx, rel)) < 0) {
         /* Every bucket is in use and none is full. Fail closed by default: this key
          * waits for the soonest bucket to fill (compact set full_until to it). */
@@ -413,35 +497,96 @@ static gptps_admit_decision rl_fn(const gptps_constraint_input *in, uint32_t *re
     bucket_sync(x, rule);
     nowu = rel * rule->count;
     tau  = (uint64_t)(rule->burst - 1) * rule->period;
-    if (x->tat <= nowu + tau) {              /* conforms: take a token */
+
+    if (held_back && x->want >= rel && (rel - c->since) * rule->count >= rule->period) {
+        /* It has kept the token from the others long enough: step aside (top of file). */
+        uint64_t one = ceil_div(rule->period, rule->count), part = (rel - c->since) / 8;
+        *retry_after_ms = clamp_ms(part > one ? part : one);
+        r->deferred += 1;
+        apx_mutex_unlock(&r->mu);
+        return GPTPS_DEFER;
+    }
+
+    if (c && c->state == CH_BOOKED) {
+        if (x->act <= nowu + tau) {          /* its slot has come */
+            aseq = admit_at(x, rule, nowu);
+            c->state = CH_TAKEN; c->aseq = aseq; c->apaid = rule->period; c->due = rel;
+            if (!c->since) c->since = rel;
+            r->admitted += 1;
+            d = GPTPS_ADMIT;
+        } else {
+            /* Late: the one before it started late, or another late item was asked first
+             * and used the token. Less than an interval off, wait for the next token;
+             * more, and the tokens until then are booked for others: go to the end of the
+             * line, so that many late items get a time each and not all the same one. */
+            wait = x->act - tau - nowu;
+            if (wait >= rule->period) {
+                wait = x->tat - tau - nowu;
+                x->tat += rule->period;
+                x->bk = ++x->seq;
+                charge_hold(r, c, (uint32_t)slot, CH_BOOKED, 0);
+            }
+            c->due = rel + ceil_div(wait, rule->count);
+            if (c->due > x->want) x->want = c->due;
+            *retry_after_ms = clamp_ms(c->due - rel);
+            r->late += 1;
+            d = GPTPS_DEFER;
+        }
+    } else if (x->tat <= nowu + tau) {       /* conforms: take a token */
         /* Within an interval of now, a token given back from before this charge
-         * would fall under the cap that max() applies here: mark it (do_refund). */
+         * would fall under the cap that max() applies here: mark it (give_back). */
         int clipped = x->tat < nowu + rule->period;
         x->tat = (x->tat > nowu ? x->tat : nowu) + rule->period;
-        if (clipped) x->bk = x->tat;
-        r->admitted += 1;
-        if (!charge_add(r, in->handle, (uint32_t)slot, 0)) r->untracked += 1;
+        x->seq += 1;
+        if (clipped) x->bk = x->seq;
+        aseq = admit_at(x, rule, nowu);
+        if (!held_back) r->admitted += 1;    /* else counted when it was first admitted */
+        if (c || (c = charge_add(r, in->handle)) != NULL) {
+            charge_hold(r, c, (uint32_t)slot, CH_TAKEN, rel);
+            c->aseq = aseq;
+            if (!c->since) c->since = rel;
+        } else {
+            r->untracked += 1;
+        }
         note_idle(r, x);
         d = GPTPS_ADMIT;
     } else {
+        uint64_t due;
         wait = x->tat - tau - nowu;          /* units until the next token: > 0 */
-        if ((r->flags & GPTPS_RATELIMIT_BOOK) && r->nch < r->maxch) {
+        due = rel + ceil_div(wait, rule->count);
+        if ((r->flags & GPTPS_RATELIMIT_BOOK) && (c || (c = charge_add(r, in->handle)) != NULL)) {
             /* take the token at the time it will exist, so this item, and only it,
              * comes back exactly then (COST in the header) */
-            uint64_t due = rel + ceil_div(wait, rule->count);
             x->tat += rule->period;
-            x->bk = x->tat;
-            charge_add(r, in->handle, (uint32_t)slot, due);
+            x->bk = ++x->seq;
+            charge_hold(r, c, (uint32_t)slot, CH_BOOKED, due);
             r->booked += 1;
-            *retry_after_ms = clamp_ms(due - rel);
-        } else {
-            *retry_after_ms = clamp_ms(ceil_div(wait, rule->count));
         }
+        if (due > x->want) x->want = due;
+        *retry_after_ms = clamp_ms(due - rel);
         r->deferred += 1;
         d = GPTPS_DEFER;
     }
     apx_mutex_unlock(&r->mu);
     return d;
+}
+
+/* It started. The admissions were counted at the time they were made; count this one
+ * at the time it happened, if that is later. Tokens held by others now may be all that
+ * keeps act ahead of a late start, so none of them goes back over it. */
+static void started(gptps_ratelimit *r, const rl_charge *c, uint64_t ts_ms)
+{
+    rl_bucket *x = &r->b[c->slot];
+    const rl_rule *rule;
+    uint64_t at, rel = ts_ms > r->t0 ? ts_ms - r->t0 : 0;
+    if (!x->used || x->gen != c->gen) return;
+    rule = rule_of(r, x->rule);
+    if (!rule->count) return;
+    bucket_sync(x, rule);
+    at = rel * rule->count;
+    x->run = (x->run > at ? x->run : at) + rule->period;
+    if (rel > c->due) x->ak = ++x->aseq;
+    bucket_level(x);
 }
 
 static void rl_obs(const gptps_event *ev, void *ud)
@@ -461,7 +606,11 @@ static void rl_obs(const gptps_event *ev, void *ud)
     if (r->nch && (i = charge_find(r, ev->handle)) >= 0) {
         rl_charge c = r->ch[i];
         charge_del(r, (uint32_t)i);
-        if (refund) do_refund(r, &c);
+        if (c.state != CH_ASIDE) {
+            if (!refund) started(r, &c, ev->ts_ms);
+            else if (give_back(r, &c)) r->refunded += 1;
+            else r->forfeited += 1;
+        }
     }
     apx_mutex_unlock(&r->mu);
 }
@@ -612,7 +761,7 @@ gptps_status gptps_ratelimit_install(gptps *e, const gptps_ratelimit_config *cfg
     }
     if (c.key > GPTPS_RATELIMIT_KEY_FN || (c.key == GPTPS_RATELIMIT_KEY_FN && !c.key_fn)) return GPTPS_E_INVAL;
     if (!rule_ok(c.count, c.period_ms, c.burst)) return GPTPS_E_INVAL;
-    if (!c.max_keys) c.max_keys = 1024;   /* about 64 bytes a key, 192 keyed by task name */
+    if (!c.max_keys) c.max_keys = 1024;   /* about 112 bytes a key, 240 keyed by task name */
     if (!c.max_rules) c.max_rules = 64;
     if (!c.max_charges) c.max_charges = 1024;
     if (c.max_keys > RL_MAX_KEYS || c.max_rules > RL_MAX_RULES || c.max_charges > RL_MAX_CHARGES)
@@ -769,6 +918,7 @@ gptps_status gptps_ratelimit_get_stats(const gptps_ratelimit *r, gptps_ratelimit
     out->untracked  = r->untracked;
     out->keys       = r->nkeys;
     out->charges    = r->nch;
+    out->late       = r->late;
     apx_mutex_unlock(&w->mu);
     return GPTPS_OK;
 }

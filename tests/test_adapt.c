@@ -8,7 +8,9 @@
  *     tasks.<t>.mem_bytes.
  *  2) A job that hits its cap is grown from the declaration it hit, at once.
  *  3) auto_apply writes the suggestion without being asked.
- *  4) An in-process task is never adapted: it has no measurements.
+ *  4) An in-process task is never adapted: it has no measurements - and with
+ *     measure.inproc_cpu on, when it carries its CPU time, it still is not, even when
+ *     its body returns GPTPS_E_NOMEM and auto_apply is set.
  *
  * The jobs declare 8 MiB: below the executor's 16 MiB cap floor, so no RLIMIT_AS
  * meets a sanitizer runtime's address-space reservations, as in test_measure. POSIX
@@ -147,6 +149,26 @@ int main(void)
     CHECK(r.applied == 1);
     CHECK(r.suggested >= 64 * MiB);                         /* the floor */
     CHECK(setting(e, "tasks.work.mem_bytes") == r.suggested);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_adapt_close(a);
+
+    /* 4) with measure.inproc_cpu an in-process attempt carries measurements, and a body's
+     * own GPTPS_E_NOMEM is no cap hit: its declaration grew by half each time, until no
+     * submit fitted the budget */
+    e = open_manual();
+    CHECK(gptps_settings_set(e, "measure.inproc_cpu", "true") == GPTPS_OK);
+    memset(&c, 0, sizeof c);
+    c.struct_size = sizeof c; c.min_samples = 1; c.auto_apply = 1;
+    a = gptps_adapt_open(e, &c);
+    CHECK(a != NULL);
+    reg(e, "inproc", oom, GPTPS_EXEC_INPROC);
+    reg(e, "oom", oom, GPTPS_EXEC_OOP);
+    run(e, "inproc", 3);
+    CHECK(gptps_adapt_get(a, "inproc", &r) == GPTPS_E_NOTFOUND);
+    CHECK(setting(e, "tasks.inproc.mem_bytes") == 8 * MiB);
+    run(e, "oom", 1);                                       /* a process job still is */
+    CHECK(gptps_adapt_get(a, "oom", &r) == GPTPS_OK && r.cap_hits == 1);
+    CHECK(setting(e, "tasks.oom.mem_bytes") == 12 * MiB || r.suggested > 12 * MiB);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
     gptps_adapt_close(a);
     gptps_adapt_close(NULL);

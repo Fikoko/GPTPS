@@ -236,9 +236,10 @@ the release version and is documented in `include/gptps.h`.
   (`GPTPS_SUBMIT_TAG`), for the whole engine, or per a key a host function computes. An
   item with no token is answered `GPTPS_DEFER` until exactly when the next one is due,
   so it waits holding no slot or budget, and nothing polls. The bucket is GCRA in integer
-  units of 1/count ms: a rule never drifts and is never exceeded. A token is held for its
-  item until `STARTED`, so another constraint that defers or denies the item after this
-  one, or a cancel before it runs, never wastes one. Rules are settings and change live:
+  units of 1/count ms, so a rule never drifts. The limit is on starts: an item another
+  constraint holds back gives its token up and takes a new one when it is asked again,
+  and one cancelled before it runs gives it back; `gptps_ratelimit.h` states the two
+  edge cases in which the limit can still be passed briefly. Rules are settings and change live:
   `ratelimit.rate` / `ratelimit.burst` for the default, `tasks.<name>.ratelimit.rate` /
   `.burst` per type, written `10/s`, `5/250ms`, `1/h`. Bounded: every table is allocated
   at install; past `max_keys` a new key waits for the soonest bucket to fill (fail
@@ -690,6 +691,93 @@ the release version and is documented in `include/gptps.h`.
   the same items in the same memory, so a cache costs them alike; linear code reads
   ~1.0, the walks each gate exists for read 7-16, and the bar stays at 3.0. The engine
   and add-ons are unchanged.
+- **`gptps_unregister_task` no longer hangs in the callback of a pending attempt ending
+  on a host thread.** The attempt that `gptps_complete`, `gptps_cancel` or
+  `gptps_cancel_ex` ends stays in flight until its event callback returns, so in
+  THREADED mode a removal of its type from inside that callback waited for itself: the
+  call never returned, and a later `gptps_shutdown` could not finish. It now returns
+  `GPTPS_E_BUSY` whenever it would have to wait, as it does on the engine's own threads,
+  and leaves the type untouched. An idle type, or a `GPTPS_REMOVE_CANCEL` of work that
+  is only queued, is still removed there; other callbacks on a host thread, and other
+  threads, wait as before (`tests/test_unregister_reentry.c`).
+- **A `GPTPS_REMOVE_CANCEL` wakes a tickless MANUAL host.** Removing a type whose
+  pending attempt held memory or a named resource freed that budget, but
+  `gptps_next_wake_ms` went on answering `GPTPS_WAKE_NONE`, so a host following the
+  documented loop slept with runnable work queued. The removal now makes it 0, as a
+  cancel or a completion does (`tests/test_next_wake.c`).
+- **`gptps_ratelimit` keeps its limit when items are held back after getting a token.**
+  A token taken at admission stayed good while another constraint deferred the item, or,
+  with `GPTPS_RATELIMIT_BOOK`, while every slot was busy past the booked time. The
+  bucket refilled meanwhile, and all of it was spent at once: at 10 a second with a
+  burst of 1, a one-second outage was followed by 11 starts within 100 ms. An item asked
+  again now gives its token back and takes one for that moment, a booked item asked late
+  waits for the next token or goes to the end of the line (the new
+  `gptps_ratelimit_stats.late` counts them), and a start that comes later than its
+  admission counts from when it happened. An item held back while others of its key wait
+  steps aside, so it does not starve them. Two ways a token could be given back for more
+  than it was worth, after another refund and after a change of the rule's period, are
+  fixed too.
+- **`gptps_keyed` no longer holds a key's slot through a `gptps_retry` delay.** An item
+  waiting out a retry delay kept its key's count for the whole delay, in either install
+  order, so with a limit of 1 a single failing job stopped every other job of its key
+  while nothing ran. The first ask after a failed attempt no longer admits or counts the
+  item: it comes back 1 ms later, or when every other constraint's wait is over, and is
+  counted then.
+- **The rate-limit recipe in `docs/CAPABILITIES.md` works as written.** It had offered
+  `tasks.<name>.ratelimit.rate` straight after `gptps_ratelimit_install`, but that
+  setting exists only once `gptps_ratelimit_set` has been called for the type, so a
+  limit in an operator's file did nothing. The recipe now says so, and shows how to
+  leave a type's limit to the file (`gptps_ratelimit_set(rl, name, 0, 0, 0)`).
+- **`gptps_timer`: a cron schedule no longer goes silent when the wall clock is set
+  back.** Its next release was kept as computed from the old time, so a clock corrected
+  by three hours silenced an every-minute job for three hours, and one that booted years
+  ahead silenced it for years. After a step back the next release is now the first match
+  after the new wall time. A release that has run is not repeated when the clock is
+  behind it by no more than the schedule's own period and no more than 3 hours;
+  `gptps_timer.h` states the rule.
+- **Add-ons: a timed wait no longer runs on the wall clock.** `addon_compat.h` built its
+  deadlines on `CLOCK_REALTIME`, so setting the clock back an hour put the `gptps_timer`
+  and `gptps_watchdog` threads to sleep for an hour: interval schedules stopped and a
+  hung run was not cancelled. The wait is now on `CLOCK_MONOTONIC`, and relative on
+  macOS, as on Windows. `gptps_await`, `gptps_dedup`, `gptps_xport` and
+  `gptps_durable_queue` use the same wait.
+- **`gptps_timer`: wall-clock steps under a second add up.** Each was compared only with
+  the look before it, so a time daemon correcting a clock by 900 ms at a time made a
+  daily cron job late by the sum, and `GPTPS_TIMER_MISFIRE_SKIP` could then skip it.
+  Cron schedules are re-mapped once the clock has moved by more than a second in all.
+- **`gptps_timer`: `GPTPS_TIMER_MISFIRE_SKIP` runs the latest missed cron release
+  however many were missed.** Past 1024 missed releases the 1024th was taken for the
+  latest, so an every-minute job with a 60 s grace did not run after an 18-hour suspend,
+  though it did after 16 hours. The `missed` count still stops at 1024.
+- **`gptps_dedup`: a key submitted again as its item ends is no longer lost.** The
+  engine calls the host's event callback before the add-on's observer, so a resubmit
+  from there was answered with the item that had just ended, and the new work never ran.
+  An item that was dropped, dead-lettered or cancelled before it ran is now recognised
+  by asking the engine. A `FINISHED`, and the `FAILED` of an item cancelled while it
+  ran, is delivered while the engine still holds the item: for those, pass the event on
+  first with the new `gptps_dedup_on_event`. A coalesced call on a key in flight now
+  costs one `gptps_item_state`.
+- **`gptps_ledger`: a service in its restart backoff is live.** The `FINISHED` of one
+  run of an always-up service closed its row, so `gptps_ledger_cancel_where` skipped the
+  service and its real cancel was never recorded. Between runs the row is now `WAITING`,
+  and it ends `CANCELLED` when the service is stopped. A `GPTPS_TASK_RETIRE_ON_OK`
+  service still ends `FINISHED`.
+- **`gptps_durable_queue`: a crash suspect that snoozes gives up its turn.** Suspects
+  are recovered one at a time, and one that polled by snoozing kept the turn for ever,
+  so the others stayed in the journal. The next one now goes as soon as the attempt
+  ends. If the process dies while that record runs again beside the suspect on trial,
+  both stay suspects and neither is quarantined on that evidence. The journal format is
+  unchanged.
+- **`gptps_balance`: snoozed and pending items no longer fill a shard.** They counted
+  against `shard_depth` until they ended, so an idle shard got no work while the router
+  had a backlog. They now give their place up while they sleep or wait for
+  `gptps_complete`; short snoozes cannot pile the backlog up in a shard, and an item
+  that a shard refuses with `GPTPS_E_FULL` while it holds such items goes back to the
+  router's queue instead of being dead-lettered.
+- **`gptps_adapt` leaves in-process tasks alone with `measure.inproc_cpu` on.** Their
+  thread CPU time made them look like process jobs, so a body returning `GPTPS_E_NOMEM`
+  counted as a memory cap hit and `auto_apply` raised its declaration until no submit
+  fitted.
 
 ## [1.15.1] - 2026-12-03
 

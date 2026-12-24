@@ -12,7 +12,8 @@
  *     over a long run never drifts.
  *  2) BURST: 5 at once, the sixth waits one interval.
  *  3) CHARGES: a token is held until STARTED; an item back at admission without
- *     having started is admitted on it, not charged twice; an item that ends
+ *     having started gives it back and takes one for now, not charged twice and not
+ *     starting on a token from the past; an item that ends
  *     without starting gives its token back; one that started does not; one the
  *     capped refill already gave back (the bucket full since) is forfeited, not
  *     given back twice.
@@ -25,8 +26,17 @@
  *  6) BOOK: deferred items get one token each, at consecutive intervals; back early
  *     they are deferred the rest; a tail booking is given back, one under a later
  *     booking is forfeited.
- *  7) A rate change keeps what a bucket had used, in the new unit.
+ *  7) A rate change keeps what a bucket had used, in the new unit; a token given back
+ *     after it returns what was paid for it.
  *  8) The rate syntax: what parses, what renders, what is refused.
+ *  9) HELD BACK: a small engine model - slots, a priority order, a second constraint,
+ *     starts later than their admission - checks every start against the rule, with
+ *     and without BOOK: an outage of the second constraint, of 20 and of 300 items;
+ *     booked slots that pass while the engine is busy; random mixes. Nothing over
+ *     the limit; when the constraint lets go the rule's rate is used; high-priority
+ *     items held back for good do not starve the others; the answers stay O(1) an
+ *     item with BOOK. (Before, tokens piled up while items waited and were all spent
+ *     at once: 11 starts in 100 ms at 10 a second.)
  */
 #include "../addons/gptps_ratelimit.c"
 
@@ -97,6 +107,144 @@ static int pick_odd(const gptps_constraint_input *in, uint64_t *key, void *u)
     return 1;
 }
 
+static void started_at(gptps_ratelimit *r, gptps_handle h, uint64_t now)
+{
+    gptps_event e;
+    memset(&e, 0, sizeof e);
+    e.struct_size = sizeof e; e.kind = GPTPS_EV_STARTED; e.handle = h; e.task_name = "t"; e.ts_ms = now;
+    rl_obs(&e, r);
+}
+
+/* 9) the model. Every ms: the items that are due are asked, in item order (a lower
+ * index is a higher priority), while a slot is free; an item all constraints admit
+ * starts and runs for `dur`. The second constraint defers item i for `poll` ms until
+ * open_at[i]. From busy_from to busy_to other work has every slot, so nothing is
+ * asked. Returns when the last item started. */
+#define SIM_MAX 300
+typedef struct {
+    int n, slots, dur, poll;
+    uint64_t busy_from, busy_to;
+    uint32_t count, period, burst;
+    unsigned flags;
+    uint64_t open_at[SIM_MAX], arrive[SIM_MAX];
+    uint64_t start[SIM_MAX];                   /* out */
+    uint64_t asks;                             /* out */
+} sim;
+
+static uint64_t sim_run(sim *m, uint64_t limit_ms)
+{
+    gptps_ratelimit *r = mk(GPTPS_RATELIMIT_KEY_GLOBAL, m->flags, 4, 1024);
+    uint64_t now, last = 0, tat = 0, due[SIM_MAX];
+    int st[SIM_MAX], i, left = m->n, busy = 0;     /* 0 waiting, 1 running, 2 done */
+    CHECK(gptps_ratelimit_set(r, NULL, m->count, m->period, m->burst) == GPTPS_OK);
+    m->asks = 0;
+    for (i = 0; i < m->n; ++i) { st[i] = 0; due[i] = m->arrive[i]; }
+    for (now = 1; left && now < limit_ms; ++now) {
+        for (i = 0; i < m->n; ++i)
+            if (st[i] == 1 && now >= m->start[i] + (uint64_t)m->dur) { st[i] = 2; --busy; }
+        if (now >= m->busy_from && now < m->busy_to) continue;
+        for (i = 0; i < m->n && busy < m->slots; ++i) {
+            uint32_t a = 0;
+            uint64_t u = now * m->count;
+            if (st[i] || due[i] > now) continue;
+            m->asks += 1;
+            if (adm(r, "t", 0, (gptps_handle)i + 1, now, &a) == GPTPS_ADMIT && now >= m->open_at[i]) {
+                started_at(r, (gptps_handle)i + 1, now);
+                /* the promise, replayed on the starts themselves */
+                CHECK(tat <= u + (uint64_t)(m->burst - 1) * m->period);
+                tat = (tat > u ? tat : u) + m->period;
+                st[i] = 1; m->start[i] = last = now; --left; ++busy;
+                continue;
+            }
+            if (now < m->open_at[i] && a < (uint32_t)m->poll) a = (uint32_t)m->poll;
+            due[i] = now + (a ? a : 1);
+        }
+    }
+    CHECK(left == 0);                          /* nobody starved */
+    gptps_ratelimit_close(r);
+    return last;
+}
+
+static sim g_sim;
+static uint32_t g_rnd = 12345;
+static uint32_t rnd(uint32_t n) { g_rnd = g_rnd * 1103515245u + 12345u; return (g_rnd >> 16) % n; }
+
+static void held_back(void)
+{
+    sim *m = &g_sim;
+    uint64_t end;
+    int i, b, k;
+    for (b = 0; b < 2; ++b) {
+        unsigned fl = b ? GPTPS_RATELIMIT_BOOK : 0;
+        /* an outage of 1 s, 20 items, 10 a second: 1900 ms of starts after it, and the
+         * items that stepped aside are back within an eighth of it */
+        memset(m, 0, sizeof *m);
+        m->flags = fl; m->n = 20; m->slots = 64; m->poll = 5; m->dur = 1;
+        m->count = 10; m->period = 1000; m->burst = 1;
+        for (i = 0; i < m->n; ++i) m->open_at[i] = 1000;
+        end = sim_run(m, 60000);
+        CHECK(end >= 2900 && end <= 3600);
+        /* one of a minute, 300 items */
+        m->n = 300;
+        for (i = 0; i < m->n; ++i) m->open_at[i] = 60000;
+        end = sim_run(m, 600000);
+        CHECK(end >= 89900 && end <= 60000 + 30000 + 8000);
+        /* every slot busy from 30 ms to 3 s, past the time of 30 of the 40 bookings:
+         * from then on the rule's rate, and a few answers an item with BOOK */
+        memset(m, 0, sizeof *m);
+        m->flags = fl; m->n = 40; m->slots = 8; m->dur = 1; m->busy_from = 30; m->busy_to = 3000;
+        m->count = 10; m->period = 1000; m->burst = 1;
+        end = sim_run(m, 60000);
+        CHECK(end <= 3000 + 4000 + 100);
+        if (b) CHECK(m->asks <= 4u * (unsigned)m->n);
+        /* 10 high-priority items another constraint holds back for 100 s, polling;
+         * 90 others keep most of the rate meanwhile */
+        memset(m, 0, sizeof *m);
+        m->flags = fl; m->n = 100; m->slots = 8; m->poll = 5; m->dur = 1;
+        m->count = 10; m->period = 1000; m->burst = 1;
+        for (i = 0; i < 10; ++i) m->open_at[i] = 100000;
+        (void)sim_run(m, 200000);
+        for (end = 0, i = 10; i < m->n; ++i) if (m->start[i] > end) end = m->start[i];
+        CHECK(end <= 30000);
+        /* random mixes: the bound, and an end */
+        for (k = 0; k < 150; ++k) {
+            memset(m, 0, sizeof *m);
+            m->busy_from = rnd(1000); m->busy_to = m->busy_from + rnd(3000);
+            m->flags = fl; m->n = 5 + (int)rnd(40); m->slots = 1 + (int)rnd(6); m->poll = 1 + (int)rnd(200);
+            m->dur = (int)rnd(150); m->count = 1 + rnd(12); m->period = 20 + rnd(1000); m->burst = 1 + rnd(4);
+            for (i = 0; i < m->n; ++i) {
+                m->arrive[i] = rnd(2000);
+                m->open_at[i] = rnd(3) ? 0 : rnd(5000);
+            }
+            (void)sim_run(m, 2000000);
+        }
+    }
+    /* starts after their admission (MANUAL mode runs one body after another): one
+     * admitted at 0 and started at 1000 leaves no token for another at 1000 */
+    {
+        gptps_ratelimit *r = mk(GPTPS_RATELIMIT_KEY_GLOBAL, 0, 4, 64);
+        uint32_t after;
+        CHECK(gptps_ratelimit_set(r, NULL, 10, 1000, 1) == GPTPS_OK);
+        CHECK(adm(r, "t", 0, 1, 0, NULL) == GPTPS_ADMIT);
+        started_at(r, 1, 1000);
+        CHECK(adm(r, "t", 0, 2, 1000, &after) == GPTPS_DEFER && after == 100);
+        gptps_ratelimit_close(r);
+        /* burst 2: item 1, admitted at 0, starts at 50 while item 2 holds a token it
+         * then gives back: starts at 50 and 100 leave none for 149 */
+        r = mk(GPTPS_RATELIMIT_KEY_GLOBAL, 0, 4, 64);
+        CHECK(gptps_ratelimit_set(r, NULL, 10, 1000, 2) == GPTPS_OK);
+        CHECK(adm(r, "t", 0, 1, 0, NULL) == GPTPS_ADMIT);
+        CHECK(adm(r, "t", 0, 2, 0, NULL) == GPTPS_ADMIT);
+        started_at(r, 1, 50);
+        CHECK(adm(r, "t", 0, 3, 100, NULL) == GPTPS_ADMIT);
+        ev(r, GPTPS_EV_FAILED, 2);             /* before 3 starts, as it is about to */
+        CHECK(adm(r, "t", 0, 4, 149, NULL) == GPTPS_DEFER);
+        started_at(r, 3, 100);
+        CHECK(adm(r, "t", 0, 4, 200, NULL) == GPTPS_ADMIT);
+        gptps_ratelimit_close(r);
+    }
+}
+
 int main(void)
 {
     gptps_ratelimit *r;
@@ -157,8 +305,10 @@ int main(void)
     r = mk(GPTPS_RATELIMIT_KEY_TASK, 0, 8, 64);
     CHECK(gptps_ratelimit_set(r, NULL, 1, 60000, 1) == GPTPS_OK);
     CHECK(adm(r, "t", 0, 100, 0, NULL) == GPTPS_ADMIT);              /* token taken, not started */
-    CHECK(adm(r, "t", 0, 100, 5, NULL) == GPTPS_ADMIT);              /* back again: same token */
-    CHECK(adm(r, "t", 0, 101, 5, &after) == GPTPS_DEFER && after == 59995);
+    CHECK(adm(r, "t", 0, 100, 5, NULL) == GPTPS_ADMIT);              /* back again: one token, for now */
+    /* 100 may start at 5, so the next start is due at 60005 (59995 more would be two
+     * starts within 59995 ms) */
+    CHECK(adm(r, "t", 0, 101, 5, &after) == GPTPS_DEFER && after == 60000);
     ev(r, GPTPS_EV_DEAD_LETTERED, 100);                              /* ended unstarted: refund */
     CHECK(adm(r, "t", 0, 101, 6, NULL) == GPTPS_ADMIT);
     ev(r, GPTPS_EV_STARTED, 101);
@@ -193,6 +343,21 @@ int main(void)
     CHECK(adm(r, "t", 0, 115, 3000, NULL) == GPTPS_DEFER);
     ev(r, GPTPS_EV_DROPPED, 114);
     CHECK(adm(r, "t", 0, 115, 3100, NULL) == GPTPS_ADMIT);
+    gptps_ratelimit_close(r);
+
+    /* the order of tokens is kept when one is given back between them: burst 2, A and B
+     * taken at 0, A given back at 1000, two starts at 1000 (the first under the cap, so
+     * B's token has been paid back by then), B ends at 2000 - one more start, not two */
+    r = mk(GPTPS_RATELIMIT_KEY_GLOBAL, 0, 8, 64);
+    CHECK(gptps_ratelimit_set(r, NULL, 1, 1000, 2) == GPTPS_OK);
+    CHECK(adm(r, "t", 0, 120, 0, NULL) == GPTPS_ADMIT);              /* A */
+    CHECK(adm(r, "t", 0, 121, 0, NULL) == GPTPS_ADMIT);              /* B */
+    ev(r, GPTPS_EV_FAILED, 120);
+    CHECK(run(r, "t", 0, 122, 1000, NULL) == GPTPS_ADMIT);
+    CHECK(run(r, "t", 0, 123, 1000, NULL) == GPTPS_ADMIT);
+    ev(r, GPTPS_EV_FAILED, 121);
+    CHECK(run(r, "t", 0, 124, 2000, NULL) == GPTPS_ADMIT);
+    CHECK(run(r, "t", 0, 125, 2000, &after) == GPTPS_DEFER && after == 1000);
     gptps_ratelimit_close(r);
 
     /* 4) keys and rules */
@@ -299,6 +464,17 @@ int main(void)
     CHECK(run(r, "t", 0, h++, 1000, &after) == GPTPS_DEFER && after == 334);  /* the new rate from here */
     gptps_ratelimit_close(r);
 
+    /* ... and a token given back after it returns what was paid for it, not the new
+     * price: 2 taken at 0 at 1 a second, then 1 a minute; one back at 1 leaves one used */
+    r = mk(GPTPS_RATELIMIT_KEY_GLOBAL, 0, 4, 64);
+    CHECK(gptps_ratelimit_set(r, NULL, 1, 1000, 2) == GPTPS_OK);
+    CHECK(run(r, "t", 0, 401, 0, NULL) == GPTPS_ADMIT);
+    CHECK(adm(r, "t", 0, 402, 0, NULL) == GPTPS_ADMIT);
+    CHECK(gptps_ratelimit_set(r, NULL, 1, 60000, 1) == GPTPS_OK);
+    ev(r, GPTPS_EV_FAILED, 402);
+    CHECK(adm(r, "t", 0, 403, 1, &after) == GPTPS_DEFER && after == 999);
+    gptps_ratelimit_close(r);
+
     /* 8) the syntax */
     CHECK(rate_parse("10/s", &c, &p) && c == 10 && p == 1000);
     CHECK(rate_parse(" 5/250ms ", &c, &p) && c == 5 && p == 250);
@@ -323,6 +499,8 @@ int main(void)
     rate_render(100, 120000, buf, sizeof buf); CHECK(strcmp(buf, "100/2m") == 0);
     rate_render(1, 86400000, buf, sizeof buf); CHECK(strcmp(buf, "1/d") == 0);
     rate_render(0, 1000, buf, sizeof buf);  CHECK(strcmp(buf, "0") == 0);
+
+    held_back();
 
     if (fails) { printf("%d check(s) failed\n", fails); return 1; }
     printf("ratelimit_unit: ok\n");

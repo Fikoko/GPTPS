@@ -25,6 +25,25 @@
  * GPTPS_EV_SNOOZED one run: an item retrying, backing off, requeued, snoozed,
  * preempted or pending keeps its key, because it is still the work the key names.
  *
+ * SUBMITTING A KEY AGAIN AS ITS ITEM ENDS
+ *   "Reaches" means the event has been delivered HERE, and the engine calls the host's
+ *   event callback (gptps_set_event_cb) and every observer registered after this
+ *   add-on before it. A host that submits the key again from such a callback, or from a
+ *   thread one of them woke (gptps_await_wait), can come first. An item that was
+ *   dropped, dead-lettered or cancelled before it ran the engine has already let go of,
+ *   so the submit sees that it is gone and makes a new one (with
+ *   GPTPS_DEDUP_REMEMBER_FAILED it waits for the event instead, and answers INFLIGHT).
+ *   A FINISHED, and the FAILED of an item cancelled while it ran, is delivered while
+ *   the engine still holds the item, and nothing tells it from one still running: the
+ *   submit would coalesce onto the item that has just ended, and the new work would
+ *   never run. So pass the event on first, from the engine's event callback, which runs
+ *   before every observer:
+ *
+ *     static void on_event(const gptps_event *ev, void *ud) {
+ *         gptps_dedup_on_event(dd, ev);     // the key is free (or RECENT) from here on
+ *         ... gptps_dedup_submit(dd, "sync-42", ...) ...
+ *     }
+ *
  * TWO KINDS OF KEY, ONE TABLE
  *   gptps_dedup_submit takes a string (at most max_key_len bytes; hash a longer one
  *   yourself) and leaves the item's tag alone. gptps_dedup_submit_tag takes the ABI
@@ -82,7 +101,8 @@
  * type with GPTPS_E_INVAL.
  *
  * Cost: every call is O(1) expected (one hash lookup), plus one gptps_item_state call
- * on the rare path above. One observer; a terminal event is one lookup by handle.
+ * when the key is in flight, and on the rare path above. One observer; a terminal event
+ * is one lookup by handle.
  * Thread-safe; the add-on's lock is a leaf (nothing calls into the engine under it).
  * Portable: public C99 API plus addon_compat.h's mutex/condvar. No core change.
  */
@@ -151,6 +171,13 @@ typedef struct {
  * be NULL (every default). Returns NULL on bad arguments (struct_size too small), on
  * allocation failure, or if the observer could not be registered. */
 gptps_dedup *gptps_dedup_install(gptps *e, const gptps_dedup_config *cfg);
+
+/* Tell the add-on of an event before the engine does: call it first in the callback you
+ * gave gptps_set_event_cb if you submit a key again when its item ends (see SUBMITTING A
+ * KEY AGAIN AS ITS ITEM ENDS). A terminal event frees its item's key now, or moves it to
+ * the recent window; any other event, and one for a handle under no key, is ignored,
+ * and so is the same event when the engine delivers it. NULL arguments are a no-op. */
+void gptps_dedup_on_event(gptps_dedup *dd, const gptps_event *ev);
 
 /* Submit `task_name` under the string `key`, unless an item with that key is in flight
  * or within the recent window - then submit nothing and answer with that item's

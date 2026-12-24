@@ -669,7 +669,8 @@ needed). Removal is therefore **tombstone + drain**:
   dead-lettered) when they finish; DRAIN lets queued+in-flight finish. In THREADED
   mode the caller then blocks on `cv_drain` (broadcast by the dispatcher after each
   pass) until no live item references the reg - unless the caller is one of the
-  engine's own threads (`engine_is_reentrant`), which gets `E_BUSY` instead whenever
+  engine's own threads (`engine_is_reentrant`) or a host thread inside the callback of a
+  pending attempt it is ending (`engine_is_closing`), which gets `E_BUSY` instead whenever
   there is anything to wait for, since the drain may need that very thread; MANUAL
   mode never has in-flight work between steps. Its `tasks.<name>.*` settings go right
   after the tombstone, before the drain (with `e->m` released — lock order): the ones

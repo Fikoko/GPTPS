@@ -250,8 +250,14 @@ reads at admission time.
 
 ### Rate limiting
 
-**Now:** `gptps_ratelimit_install`, then `ratelimit.rate = "10/s"` or
-`tasks.<name>.ratelimit.rate`. **Before:** a hand-written token bucket in a constraint.
+**Now:** `gptps_ratelimit_install`, then set the default rule with
+`ratelimit.rate = "10/s"`. For a rule of its own, a task type needs one
+`gptps_ratelimit_set(rl, "fetch", 10, 1000, 5)`. That call also registers
+`tasks.fetch.ratelimit.rate` and `.burst`; until it has run, those keys do not exist: a
+config file's values for them limit nothing, and setting them live fails. To leave the
+limit to the operator, call `gptps_ratelimit_set(rl, "fetch", 0, 0, 0)` for each type:
+unlimited until a file or a live setting says otherwise. **Before:** a hand-written
+token bucket in a constraint.
 
 ### Per-type concurrency cap or mutex
 

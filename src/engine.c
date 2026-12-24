@@ -309,13 +309,15 @@ typedef struct { gptps_handle h; gptps_item *it; } gptps_hslot;
  * (see gptps.cb_threads). The chains and `tid` are under e->m. `depth` is written
  * with no lock by the thread `tid` names, on leaving; the record passes to another
  * thread only when that one has the same id (the OS reused it) or takes the record
- * over idle (depth 0, below), so depth is loaded acquire and stored release. */
+ * over idle (depth 0, below), so depth is loaded acquire and stored release.
+ * `closing` is touched only by that thread, and only while depth holds the record. */
 typedef struct gptps_cb_thread {
     uint64_t                tid;
     struct gptps_cb_thread *next;
     char                    pad_[64];   /* keep depth, which its thread writes with no  */
     uint32_t                depth;      /* lock, off the line others read under e->m    */
-    char                    pad2_[60];
+    uint32_t                closing;    /* of those, the ones inside pend_close: the    */
+    char                    pad2_[56];  /* callback of an attempt this thread is ending */
 } gptps_cb_thread;
 
 /* Records are found by hashing the thread id, so entering touches one short chain
@@ -1221,9 +1223,11 @@ static void pend_close(gptps *e, gptps_item *it, const gptps_pending_ev *p)
     it->pend = GPTPS_PEND_NONE;            /* the token is stale from here */
     fifo_push(&e->running_items, it);
     e->completing += 1;
-    in = cb_enter_locked(e);               /* a gptps_shutdown from the callback is refused */
+    in = cb_enter_locked(e);               /* a gptps_shutdown from the callback is refused... */
+    if (in) in->closing += 1;              /* ...and a removal that would wait (engine_is_closing) */
     gptps_mutex_unlock(e->m);
     emit_now(e, cb, ud, p);
+    if (in) in->closing -= 1;
     cb_leave(in);
     gptps_mutex_lock(e->m);
     fifo_remove(&e->running_items, it);
@@ -2205,6 +2209,18 @@ static int engine_in_callback(const gptps *e, uint64_t tid)
     if (engine_is_reentrant(e, tid)) return 1;
     for (t = e->cb_threads[cb_bucket(tid)]; t; t = t->next)
         if (t->tid == tid) return gptps_hal_load_acquire_u32(&t->depth) > 0;
+    return 0;
+}
+
+/* Is `tid` inside the callback of a pending attempt it is ending (pend_close)? A host
+ * thread, but one that holds an item in running_items until it returns, as a worker
+ * does while it emits. The other callbacks on host threads hold none. Only ever asked
+ * about the calling thread, as above. Caller holds e->m. */
+static int engine_is_closing(const gptps *e, uint64_t tid)
+{
+    const gptps_cb_thread *t;
+    for (t = e->cb_threads[cb_bucket(tid)]; t; t = t->next)
+        if (t->tid == tid) return t->closing > 0;
     return 0;
 }
 
@@ -6257,6 +6273,7 @@ static gptps_status unregister_task(gptps *e, const char *task_name, unsigned fl
     gptps_fifo dropped;              /* items cancelled by the removal, freed after unlock */
     gptps_event_cb cb; void *ud;
     gptps_cb_thread *in;
+    uint64_t me = gptps_hal_thread_id();
     int named;                       /* every dead letter of it has its own copy of the name */
 
     if (!e || !task_name) return GPTPS_E_INVAL;
@@ -6312,7 +6329,8 @@ static gptps_status unregister_task(gptps *e, const char *task_name, unsigned fl
             fifo_detach_reg_admitted(e, &e->done,  r, &dropped);
             fifo_detach_reg_admitted(e, &e->pending, r, &dropped);   /* the treap: rebuilt by its unlinks */
             index_drop_list(e, &dropped);   /* drained below, without the lock */
-            fit_changed(e);   /* as THREADED's disp_wake does: a removal is a registry change */
+            disp_wake(e);     /* as THREADED does: what was detached may have held the budget
+                               * other work waits for, so a tickless host must step */
         } else if (reg_live_refs(r) > 0) {
             gptps_mutex_unlock(e->m);     /* DRAIN/REJECT: step the queue empty first, then remove */
             return GPTPS_E_BUSY;
@@ -6339,8 +6357,15 @@ static gptps_status unregister_task(gptps *e, const char *task_name, unsigned fl
          * elsewhere could finish, but two workers each removing the other's type
          * would wait on each other, and nothing here could tell. A removal with
          * nothing to wait for - an idle type, or a CANCEL of work that is only
-         * queued, which it detaches below - still completes here. */
-        if (engine_is_reentrant(e, gptps_hal_thread_id())) {
+         * queued, which it detaches below - still completes here.
+         * A host thread ending a pending attempt - inside the callback that
+         * gptps_complete, gptps_cancel or gptps_cancel_ex makes - is in a worker's
+         * place: the attempt it is ending is counted until that callback returns. Any
+         * other callback on a host thread holds no work up, and waits. So does the
+         * unwind of a failed load (only_tag): the attempt was being ended before the
+         * load began, so it is of no type the load registered, and leaving a type
+         * behind would leave a call into an add-on about to be unmapped. */
+        if (engine_is_reentrant(e, me) || (!only_tag && engine_is_closing(e, me))) {
             unsigned owed = (unsigned)(r->nq[GPTPS_Q_READY] + r->nq[GPTPS_Q_DONE]
                                      + r->nq[GPTPS_Q_RUNNING] + r->nq[GPTPS_Q_PENDING]);
             if (mode != GPTPS_REMOVE_CANCEL)

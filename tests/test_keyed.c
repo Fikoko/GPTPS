@@ -23,7 +23,12 @@
  *     top of max_keys: with max_keys 2 and two strand keys in line, two plain keys are
  *     still admitted at once (they used to be deferred as overflow until the strands
  *     drained), and a third waits.
- *  6) THREADED: 4 workers, 3 tags limited to 2 each and a strand, short spinning
+ *  6) With gptps_retry, in both install orders: an item waiting out a retry delay holds
+ *     no count, so another of its key runs meanwhile (it used to wait out the whole
+ *     delay with nothing running); the retry is counted again when it runs, a full key
+ *     still holds it back then, a cancel in the wait leaves nothing, and a strand's
+ *     head keeps its line while plain items of its key run.
+ *  7) THREADED: 4 workers, 3 tags limited to 2 each and a strand, short spinning
  *     bodies - the observed concurrency per tag never exceeds 2, the strand never
  *     overlaps and keeps its order, and everything drains to empty tables.
  */
@@ -32,6 +37,7 @@
 #endif
 #include "gptps.h"
 #include "gptps_keyed.h"
+#include "../addons/gptps_retry.c"   /* case 6; included, as the target links gptps_keyed alone */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -594,7 +600,90 @@ static void test_strand_budget(void)
     gptps_keyed_close(k);
 }
 
-/* 6) */
+/* 6) keyed + retry. The delay is an hour: only a wait that is really released lets the
+ * others run, and no slow runner can outlast it. A second rule, 30 ms, is waited out. */
+static gptps_status fail_first(gptps_ctx *c, void *u)
+{
+    gptps_handle h = gptps_ctx_handle(c);
+    if (h < HMAX && LD(g_fail_first[h]) == 1) { ST(g_fail_first[h], 2); return GPTPS_E_TASK; }
+    return pend_body(c, u);
+}
+
+static void test_retry_delay(int retry_first)
+{
+    gptps *e;
+    gptps_keyed *k;
+    gptps_retry *r = NULL;
+    gptps_keyed_stats s;
+    gptps_handle a, b, c, d, n;
+    reset();
+    e = open_manual(8);
+    CHECK(e != NULL); if (!e) return;
+    reg(e, "slow", fail_first, 2);
+    reg(e, "soon", fail_first, 2);
+    reg(e, "p", pend_body, 0);
+    if (retry_first) CHECK(gptps_retry_install(e, &r) == GPTPS_OK);
+    k = install(e, 1, 0, 0, NULL);
+    if (!retry_first) CHECK(gptps_retry_install(e, &r) == GPTPS_OK);
+    if (!k || !r) { gptps_shutdown(e); gptps_keyed_close(k); gptps_retry_close(r); return; }
+    CHECK(gptps_retry_on_status(r, "slow", GPTPS_E_TASK, 3600000) == GPTPS_OK);
+    CHECK(gptps_retry_on_status(r, "soon", GPTPS_E_TASK, 30) == GPTPS_OK);
+
+    /* a fails and waits an hour: b, of the same key, runs now */
+    a = sub_tag(e, "slow", 0x21, NULL, 0);
+    ST(g_fail_first[a], 1);
+    STEP_UNTIL(e, gptps_retry_delayed(r) == 1);
+    CHECK(gptps_retry_delayed(r) == 1 && LD(g_started[a]) == 1);
+    CHECK(gptps_keyed_running(k, 0x21) == 0);
+    b = sub_tag(e, "p", 0x21, NULL, 0);
+    STEP_UNTIL(e, LD(g_pend[b]) == 1);
+    CHECK(LD(g_pend[b]) == 1);
+    CHECK(gptps_keyed_running(k, 0x21) == 1);
+    CHECK(gptps_cancel(e, a) == GPTPS_OK);              /* cancelled in its wait */
+    STEP_UNTIL(e, LD(g_term[a]) == 1);
+    CHECK(gptps_keyed_running(k, 0x21) == 1);           /* b's, still */
+
+    /* a retry whose wait is over is held to the limit like any other attempt */
+    complete(e, b, GPTPS_OK);
+    c = sub_tag(e, "soon", 0x21, NULL, 0);
+    ST(g_fail_first[c], 1);
+    STEP_UNTIL(e, gptps_retry_delayed(r) == 2);
+    d = sub_tag(e, "p", 0x21, NULL, 0);
+    STEP_UNTIL(e, LD(g_pend[d]) == 1 || LD(g_pend[c]) == 1);
+    sleep_ms(40); step(e); sleep_ms(5); step(e);
+    CHECK(LD(g_pend[c]) + LD(g_pend[d]) == 1);          /* one of the two, past c's wait */
+    CHECK(gptps_keyed_running(k, 0x21) == 1);
+    if (LD(g_pend[d])) { complete(e, d, GPTPS_OK); STEP_UNTIL(e, LD(g_pend[c]) == 1); }
+    else               { complete(e, c, GPTPS_OK); STEP_UNTIL(e, LD(g_pend[d]) == 1); }
+    CHECK(LD(g_pend[c]) + LD(g_pend[d]) == 1 && LD(g_started[c]) == 2);
+    CHECK(gptps_keyed_running(k, 0x21) == 1);
+    if (LD(g_pend[c])) complete(e, c, GPTPS_OK); else complete(e, d, GPTPS_OK);
+    STEP_UNTIL(e, LD(g_term[c]) == 1 && LD(g_term[d]) == 1);
+
+    /* a strand's head in its wait: the next of the strand waits, a plain item runs */
+    CHECK(gptps_keyed_submit(k, 0x22, "slow", NULL, 0, NULL, &a) == GPTPS_OK);
+    ST(g_fail_first[a], 1);
+    CHECK(gptps_keyed_submit(k, 0x22, "p", NULL, 0, NULL, &n) == GPTPS_OK);
+    STEP_UNTIL(e, gptps_retry_delayed(r) == 3);
+    b = sub_tag(e, "p", 0x22, NULL, 0);
+    STEP_UNTIL(e, LD(g_pend[b]) == 1);
+    CHECK(LD(g_pend[b]) == 1 && LD(g_started[n]) == 0);
+    CHECK(gptps_keyed_strand_depth(k, 0x22) == 2);
+    complete(e, b, GPTPS_OK);
+    CHECK(gptps_cancel(e, a) == GPTPS_OK);              /* the head leaves: the next one runs */
+    STEP_UNTIL(e, LD(g_pend[n]) == 1);
+    CHECK(LD(g_pend[n]) == 1);
+    complete(e, n, GPTPS_OK);
+    STEP_UNTIL(e, LD(g_term[n]) == 1);
+    memset(&s, 0, sizeof s); s.struct_size = sizeof s;
+    CHECK(gptps_keyed_get_stats(k, &s) == GPTPS_OK && s.overflow == 0);
+    check_empty(k);
+    gptps_shutdown(e);
+    gptps_keyed_close(k);
+    gptps_retry_close(r);
+}
+
+/* 7) */
 #define NTAG 3
 static int g_in[NTAG + 1], g_max[NTAG + 1];
 static int g_strand_seq, g_strand_bad;
@@ -672,6 +761,8 @@ int main(void)
     test_strand_manual();
     test_overflow();
     test_strand_budget();
+    test_retry_delay(0);
+    test_retry_delay(1);
     test_threaded();
     if (fails) { printf("%d keyed check(s) FAILED\n", fails); return 1; }
     printf("keyed: all checks passed\n");

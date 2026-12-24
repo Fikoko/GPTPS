@@ -96,6 +96,15 @@ static gptps_status write_setting(gptps *e, const char *task, uint64_t v)
     return gptps_settings_set(e, key, val);
 }
 
+/* An in-process attempt carries CPU time when the host sets measure.inproc_cpu (ABI
+ * 2.12), and nothing else. Its method names the thread that ran the body; a process
+ * job's never does (docs/MEASUREMENTS.md, "In-process CPU time"). */
+static int is_inproc(const gptps_event *ev)
+{
+    const gptps_measure *cpu = gptps_event_measure(ev, GPTPS_M_CPU_USER_MS);
+    return cpu && cpu->method && strstr(cpu->method, "thread") != NULL;
+}
+
 static void obs(const gptps_event *ev, void *ud)
 {
     gptps_adapt *a = (gptps_adapt *)ud;
@@ -106,9 +115,11 @@ static void obs(const gptps_event *ev, void *ud)
     char name[GPTPS_TASK_NAME_MAX + 1];
 
     if (ev->kind != GPTPS_EV_FINISHED && ev->kind != GPTPS_EV_FAILED) return;
-    /* only measured attempts: an in-process one has none, and a cancel or a timeout says
-     * nothing about what the job needed */
+    /* only measured process jobs - an in-process attempt has at most its thread's CPU
+     * time, which says nothing about memory - and a cancel or a timeout says nothing
+     * about what the job needed */
     if (!gptps_event_measure(ev, GPTPS_M_CPU_USER_MS) && !gptps_event_measure(ev, GPTPS_M_MEM_PEAK)) return;
+    if (is_inproc(ev)) return;
     if (ev->kind == GPTPS_EV_FAILED &&
         (ev->status == GPTPS_E_CANCELLED || ev->status == GPTPS_E_TIMEOUT || ev->status == GPTPS_E_SHUTDOWN)) return;
     /* nor does an attempt whose program never started (ABI 2.8): what was measured is

@@ -19,6 +19,11 @@
  *  4) COST, a shape gate: d items waiting on one key cost O(d) constraint answers
  *     per token without GPTPS_RATELIMIT_BOOK (each token wakes every waiter) and O(1)
  *     with it - counted, not timed.
+ *  5) HELD BACK, on actual STARTED times: another constraint shuts for 150 ms in front
+ *     of 20 items at 1 per 10 ms (registered before the limiter, and after it), and
+ *     with GPTPS_RATELIMIT_BOOK the engine is busy past most of the booked times. When
+ *     that ends every start still keeps the rule (tokens used to pile up over the wait
+ *     and be spent together), and every item runs.
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #  define _POSIX_C_SOURCE 200809L
@@ -323,6 +328,62 @@ static void case_book_shape(void)
     CHECK(book == bb);                                         /* each waiter told once, never re-asked early */
 }
 
+/* 5) */
+static int g_shut, g_over, g_starts;
+static uint64_t g_tat;
+static gptps_admit_decision gate(const gptps_constraint_input *in, uint32_t *after, void *ud)
+{
+    (void)in; (void)ud;
+    *after = 2;
+    return g_shut ? GPTPS_DEFER : GPTPS_ADMIT;
+}
+
+/* 1 per 10 ms, burst 1, replayed on the starts: each at least 10 ms after the last */
+static void on_start(const gptps_event *ev, void *ud)
+{
+    (void)ud;
+    if (ev->kind != GPTPS_EV_STARTED) return;
+    if (ev->ts_ms < g_tat) ++g_over;
+    g_tat = ev->ts_ms + 10;
+    ++g_starts;
+}
+
+static void case_held_back(int gate_first, unsigned flags)
+{
+    enum { N = 20 };
+    gptps *e = open_engine(1, 64);
+    gptps_ratelimit *rl = NULL;
+    gptps_ratelimit_config c;
+    uint64_t t0;
+    int i;
+    CHECK(e != NULL);
+    if (!e) return;
+    memset(&c, 0, sizeof c);
+    c.struct_size = sizeof c; c.key = GPTPS_RATELIMIT_KEY_GLOBAL; c.flags = flags;
+    c.count = 1; c.period_ms = 10; c.burst = 1;
+    if (gate_first) CHECK(gptps_register_constraint(e, gate, NULL) == GPTPS_OK);
+    CHECK(gptps_ratelimit_install(e, &c, &rl) == GPTPS_OK && rl);
+    if (!gate_first) CHECK(gptps_register_constraint(e, gate, NULL) == GPTPS_OK);
+    CHECK(gptps_register_observer(e, on_start, NULL) == GPTPS_OK);
+    g_over = g_starts = 0; g_tat = 0;
+    g_shut = (flags & GPTPS_RATELIMIT_BOOK) == 0;
+    for (i = 0; i < N; ++i) CHECK(gptps_submit(e, "t", NULL, 0, NULL) == GPTPS_OK);
+    gptps_step(e, NULL);
+    t0 = gptps_now_ms(NULL);
+    while (gptps_now_ms(NULL) - t0 < 150) {          /* shut, or (BOOK) not stepped at all */
+        sleep_ms(1);
+        if (g_shut) gptps_step(e, NULL);
+    }
+    CHECK(g_starts <= 1 && (!g_shut || g_starts == 0));
+    g_shut = 0;
+    t0 = gptps_now_ms(NULL);
+    while (get(&g_ran) < N && gptps_now_ms(NULL) - t0 < 20000) { gptps_step(e, NULL); sleep_ms(1); }
+    CHECK(get(&g_ran) == N && g_starts == N);
+    CHECK(g_over == 0);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_ratelimit_close(rl);
+}
+
 int main(void)
 {
     apx_mutex_init(&g_mu);
@@ -330,6 +391,9 @@ int main(void)
     case_other_constraint();
     case_threaded_tag();
     case_book_shape();
+    case_held_back(0, 0);
+    case_held_back(1, 0);
+    case_held_back(0, GPTPS_RATELIMIT_BOOK);
     apx_mutex_destroy(&g_mu);
     if (fails) { printf("%d check(s) failed\n", fails); return 1; }
     printf("ratelimit: ok\n");

@@ -93,31 +93,51 @@ static APX_UNUSED void apx_mutex_lock(apx_mutex *m)    { pthread_mutex_lock(m); 
 static APX_UNUSED void apx_mutex_unlock(apx_mutex *m)  { pthread_mutex_unlock(m); }
 static APX_UNUSED void apx_mutex_destroy(apx_mutex *m) { pthread_mutex_destroy(m); }
 typedef pthread_cond_t apx_cond;
-static APX_UNUSED void apx_cond_init(apx_cond *c)      { pthread_cond_init(c, NULL); }
+/* The clock a timed wait's deadline is on: never the wall clock where that can be
+ * helped, because setting that back by an hour would stretch a wait of 50 ms to an hour.
+ * Everywhere but macOS the condvar is made on CLOCK_MONOTONIC, so apx_cond_wait_ms is
+ * only for a condvar apx_cond_init made. macOS has no pthread_condattr_setclock; its
+ * wait is relative (below). A system with no monotonic clock is left the wall clock. */
+#if defined(CLOCK_MONOTONIC)
+#  define APX_COND_CLOCK CLOCK_MONOTONIC
+#else
+#  define APX_COND_CLOCK CLOCK_REALTIME
+#endif
+static APX_UNUSED void apx_cond_init(apx_cond *c)
+{
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, APX_COND_CLOCK);
+    pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+#else
+    pthread_cond_init(c, NULL);
+#endif
+}
 static APX_UNUSED void apx_cond_signal(apx_cond *c)    { pthread_cond_signal(c); }
 static APX_UNUSED void apx_cond_broadcast(apx_cond *c) { pthread_cond_broadcast(c); }
 static APX_UNUSED void apx_cond_destroy(apx_cond *c)   { pthread_cond_destroy(c); }
+#if defined(__APPLE__) && defined(_POSIX_C_SOURCE) && !defined(_DARWIN_C_SOURCE)
+/* hidden by _POSIX_C_SOURCE; in libc all the same */
+int pthread_cond_timedwait_relative_np(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts);
+#endif
 /* Timed wait. Returns 1 if signalled, 0 on timeout. Spurious wakeups are possible
- * on both platforms, so every caller must re-check its predicate in a loop.
- *
- * Deliberately uses CLOCK_REALTIME via pthread_cond_timedwait's default clock: a
- * pthread_condattr_setclock(CLOCK_MONOTONIC) variant is not portable (macOS has no
- * such attr), and the alternative - pthread_cond_timedwait_relative_np - is
- * Apple-only. A wall-clock step therefore skews the deadline; that is a bounded,
- * documented wart on a timeout, not a correctness bug on the predicate, which every
- * caller re-checks anyway. */
+ * on both platforms, so every caller must re-check its predicate in a loop. */
 static APX_UNUSED int apx_cond_wait_ms(apx_cond *c, apx_mutex *m, unsigned ms)
 {
     struct timespec ts;
-#if defined(CLOCK_REALTIME)
-    clock_gettime(CLOCK_REALTIME, &ts);
+#if defined(__APPLE__)
+    ts.tv_sec  = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    return pthread_cond_timedwait_relative_np(c, m, &ts) == ETIMEDOUT ? 0 : 1;
 #else
-    ts.tv_sec = (time_t)time(NULL); ts.tv_nsec = 0;
-#endif
+    clock_gettime(APX_COND_CLOCK, &ts);
     ts.tv_sec  += (time_t)(ms / 1000u);
     ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
     return pthread_cond_timedwait(c, m, &ts) == ETIMEDOUT ? 0 : 1;
+#endif
 }
 /* Sync by descriptor, for a file another thread may be writing at the same time:
  * fsync needs no stdio lock, and the kernel lets writes to the file go on meanwhile.

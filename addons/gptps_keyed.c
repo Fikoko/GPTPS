@@ -16,6 +16,14 @@
  *           for an item never counted (cancelled while it waited). With the count
  *           tied to the handle, a second admission finds it already held and an end
  *           without one gives nothing back: exactly once, whatever the path.
+ *           A FAILED attempt's entry stays, uncounted, until the item is asked about
+ *           again (`again`), and that first ask is always a DEFER, of 1 ms if nothing
+ *           else holds the item. Every constraint is asked each time and the longest
+ *           wait wins, so a wait that starts there - gptps_retry's delay - is over
+ *           when the item comes back, and only then is it counted. Admitting it on the
+ *           first ask held its key's count through the whole delay with nothing
+ *           running. Its own ask is the only news of the item's wait there is, so this
+ *           works in either install order and costs an item nobody delays 1 ms.
  *   strand  a pool of line entries, linked per key in submit order. Its index is
  *           IN the item's tag (tag = TAG_BIT | seq << IDX_BITS | index), so the
  *           constraint and the observer find an item's entry in O(1) with no third
@@ -68,6 +76,7 @@ typedef struct {
     gptps_handle h;
     uint64_t     key;
     unsigned char used;
+    unsigned char again;       /* not counted: its attempt failed, and its next ask is the first since */
 } hslot;
 
 typedef struct {
@@ -85,7 +94,7 @@ struct gptps_keyed {
     void      *key_user;
 
     kslot     *keys;   size_t kmask, nkeys, max_keys, nline;   /* nline: keys with a strand line */
-    hslot     *held;   size_t hmask, nheld, max_running;
+    hslot     *held;   size_t hmask, nheld, nagain, max_running;   /* nheld: counted; nagain: the others */
     sent      *ent;    uint32_t nent, free_head; size_t max_strand, nstrand;
     uint64_t   seq;
 
@@ -183,18 +192,19 @@ static hslot *held_find(gptps_keyed *k, gptps_handle h)
     return NULL;
 }
 
-/* the caller checked nheld < max_running and that h is not held */
+/* the caller checked nheld < max_running and that h has no entry */
 static void held_put(gptps_keyed *k, gptps_handle h, uint64_t key)
 {
     size_t i = mix(h) & k->hmask;
     while (k->held[i].used) i = (i + 1) & k->hmask;
-    k->held[i].used = 1; k->held[i].h = h; k->held[i].key = key;
+    k->held[i].used = 1; k->held[i].again = 0; k->held[i].h = h; k->held[i].key = key;
     k->nheld += 1;
 }
 
 static void held_del(gptps_keyed *k, hslot *s)
 {
     size_t i = (size_t)(s - k->held), j = i, home;
+    if (s->again) k->nagain -= 1; else k->nheld -= 1;
     for (;;) {
         j = (j + 1) & k->hmask;
         if (!k->held[j].used) break;
@@ -205,7 +215,6 @@ static void held_del(gptps_keyed *k, hslot *s)
         }
     }
     k->held[i].used = 0;
-    k->nheld -= 1;
 }
 
 /* ------------------------------------------------------------------ strands */
@@ -289,11 +298,14 @@ static gptps_admit_decision keyed_fn(const gptps_constraint_input *in, uint32_t 
     uint32_t limit;
     sent *s;
     kslot *ks;
-    int say = 0;
+    hslot *hs;
+    int say = 0, again = 0;
 
     apx_mutex_lock(&k->mu);
     limit = k->limit;
-    if (held_find(k, in->handle)) {
+    hs = held_find(k, in->handle);
+    if (hs && hs->again) { held_del(k, hs); hs = NULL; again = 1; }
+    if (hs) {
         /* Already counted for this attempt: admitted by this hook, then held back by
          * another constraint (or given back by a preempt) before it started. Counting
          * it again would leak a count no end ever gives back. */
@@ -306,7 +318,7 @@ static gptps_admit_decision keyed_fn(const gptps_constraint_input *in, uint32_t 
         } else if (ks->count >= limit) {
             k->deferred_limit += 1;
             d = GPTPS_DEFER;
-        } else {
+        } else if (!again) {
             d = take(k, ks, in->handle, &say);
         }
     } else if (k->key_fn ? k->key_fn(in, &key, &limit, k->key_user) : default_key(k, in, &key)) {
@@ -323,11 +335,14 @@ static gptps_admit_decision keyed_fn(const gptps_constraint_input *in, uint32_t 
         } else if (ks->count >= limit) {
             k->deferred_limit += 1;
             d = GPTPS_DEFER;
-        } else {
+        } else if (!again) {
             d = take(k, ks, in->handle, &say);
+        } else {
+            key_maybe_del(k, ks);      /* not counted yet: a key made for it alone goes again */
         }
     }
     if (d == GPTPS_DEFER) *retry_after_ms = k->recheck_ms;
+    else if (again) { *retry_after_ms = 1; d = GPTPS_DEFER; }   /* the first ask since it failed: see `held` */
     apx_mutex_unlock(&k->mu);
     if (say)
         gptps_log(NULL, GPTPS_LOG_WARN, "gptps_keyed: a table is full (max_keys or max_running); items that need "
@@ -361,10 +376,17 @@ static void keyed_obs(const gptps_event *ev, void *ud)
     tag = ev->struct_size >= offsetof(gptps_event, tag) + sizeof ev->tag ? ev->tag : 0;
     apx_mutex_lock(&k->mu);
     if ((hs = held_find(k, ev->handle)) != NULL) {
-        /* the attempt this count was taken for has ended */
-        kslot *ks = key_find(k, hs->key);
-        held_del(k, hs);
-        if (ks) { ks->count -= 1; key_maybe_del(k, ks); }
+        kslot *ks = hs->again ? NULL : key_find(k, hs->key);
+        if (ks) { ks->count -= 1; key_maybe_del(k, ks); }   /* the attempt it was taken for has ended */
+        /* The entry stays, uncounted, for a retry (see `held` at the top). Past
+         * max_running of them it goes, and that retry is counted on its first ask. */
+        if (ks && ev->kind == GPTPS_EV_FAILED && !is_terminal(ev) && k->nagain < k->max_running) {
+            hs->again = 1;
+            k->nheld -= 1;
+            k->nagain += 1;
+        } else {
+            held_del(k, hs);
+        }
     }
     if (is_terminal(ev) && (s = ent_of(k, tag)) != NULL)
         ent_unlink(k, s);    /* the next of its key is the head from now on */
@@ -494,7 +516,7 @@ gptps_status gptps_keyed_install(gptps *e, const gptps_keyed_config *cfg, gptps_
     /* Every strand entry keeps its key present, so the key table holds those keys as
      * well as max_keys for counted attempts (see gptps_keyed_submit). */
     k->kmask = table_cap(k->max_keys + k->max_strand) - 1;
-    k->hmask = table_cap(k->max_running) - 1;
+    k->hmask = table_cap(2 * k->max_running) - 1;    /* counted attempts, and failed ones to be asked again */
     k->keys  = (kslot *)calloc(k->kmask + 1, sizeof *k->keys);
     k->held  = (hslot *)calloc(k->hmask + 1, sizeof *k->held);
     k->ent   = (sent *)calloc(k->max_strand, sizeof *k->ent);

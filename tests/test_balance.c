@@ -13,6 +13,10 @@
  *   - a tag (GPTPS_SUBMIT_TAG, ABI 2.12) reaches the shard's item and its body, and
  *     is on every event of the item - the router's own QUEUED and cancel as well
  *     as the shard's forwarded ones
+ *   - an item that snoozes, or whose attempt is pending, gives its place in the shard
+ *     up: other work goes to the idle shard at once, not when the snooze is over; short
+ *     snoozes do not let the backlog pile up in the shard; a shard full of sleepers
+ *     sends an item back to the router, not to the dead letters
  * Headless / portable.
  */
 #include "gptps_balance.h"
@@ -40,7 +44,10 @@ static void on_ev(const gptps_event *ev, void *u)
 {
     (void)u;
     if (ev->handle < MAXH) {
-        if (ev->kind == GPTPS_EV_STARTED) started_order[__atomic_fetch_add(&nstarted, 1, __ATOMIC_SEQ_CST)] = (int)ev->handle;
+        if (ev->kind == GPTPS_EV_STARTED) {          /* a poller starts more often than that */
+            int at = __atomic_fetch_add(&nstarted, 1, __ATOMIC_SEQ_CST);
+            if (at < MAXH) started_order[at] = (int)ev->handle;
+        }
         if (ev->kind == GPTPS_EV_FINISHED || ev->kind == GPTPS_EV_DROPPED || ev->kind == GPTPS_EV_DEAD_LETTERED ||
             (ev->kind == GPTPS_EV_FAILED && ev->status == GPTPS_E_CANCELLED))
             __atomic_add_fetch(&terminals[ev->handle], 1, __ATOMIC_SEQ_CST);
@@ -423,6 +430,136 @@ static void test_tag(void)
     CHECK(t_body_tag == 0xBA1A);
 }
 
+/* 9) snoozed and pending items do not occupy a shard. `hour` sleeps an hour, `pend` waits
+ *    for a gptps_complete, `poll` snoozes for 0 ms until told to stop. */
+static gptps_completion g_tok[4];
+static int g_ntok, g_polls, g_stop;
+static gptps_status t_hour(gptps_ctx *c, void *u) { (void)u; return gptps_snooze(c, 3600000u); }
+static gptps_status t_pend(gptps_ctx *c, void *u)
+{
+    int i = get(&g_ntok);
+    (void)u;
+    if (i >= 4) return GPTPS_E_TASK;
+    CHECK(gptps_complete_later(c, &g_tok[i]) == GPTPS_OK);      /* one worker: one at a time */
+    __atomic_add_fetch(&g_ntok, 1, __ATOMIC_SEQ_CST);
+    return GPTPS_PENDING;
+}
+static gptps_status t_poll(gptps_ctx *c, void *u)
+{
+    (void)u;
+    __atomic_add_fetch(&g_polls, 1, __ATOMIC_SEQ_CST);
+    return get(&g_stop) ? GPTPS_OK : gptps_snooze(c, 0);
+}
+static gptps_status t_none(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS_OK; }
+static gptps_engine_totals totals(gptps_pool *p)
+{
+    gptps_engine_totals t; memset(&t, 0, sizeof t); t.struct_size = sizeof t;
+    CHECK(gptps_engine_counts(gptps_pool_shard(p, 0), &t) == GPTPS_OK);
+    return t;
+}
+static void open_parking(gptps_pool **p, gptps_balance **b, uint32_t depth)
+{
+    gptps_balance_config bc; memset(&bc, 0, sizeof bc); bc.struct_size = sizeof bc; bc.shard_depth = depth;
+    reset_log(); g_ntok = g_polls = g_stop = 0;
+    *p = open_pool(1);
+    reg(*p, "hour", t_hour, NULL); reg(*p, "pend", t_pend, NULL);
+    reg(*p, "poll", t_poll, NULL); reg(*p, "none", t_none, NULL);
+    *b = gptps_balance_open(*p, &bc);
+    CHECK(*b != NULL);
+    gptps_balance_set_event_cb(*b, on_ev, NULL);
+}
+static void test_parked(void)
+{
+    gptps_pool *p; gptps_balance *b; gptps_balance_handle s[2], f[4]; int i, d;
+
+    for (d = 0; d < 2; ++d) {                         /* default depth, then no prefetch */
+        open_parking(&p, &b, d ? 1u : 0u);
+        for (i = 0; i < 2; ++i) CHECK(gptps_balance_submit(b, "hour", NULL, 0, &s[i]) == GPTPS_OK);
+        for (i = 0; i < 4; ++i) CHECK(gptps_balance_submit(b, "none", NULL, 0, &f[i]) == GPTPS_OK);
+        wait_terminals(4);
+        for (i = 0; i < 4; ++i) CHECK(get(&terminals[f[i]]) == 1);   /* were 0 for the hour */
+        CHECK(gptps_balance_queued(b) == 0);
+        CHECK(gptps_balance_shard_load(b, 0) == 2);                  /* still held, asleep */
+        for (i = 0; i < 2; ++i) CHECK(gptps_balance_cancel(b, s[i]) == GPTPS_OK);
+        wait_terminals(6);
+        CHECK(terminal_total() == 6 && get(&cancelled) == 2);
+        CHECK(gptps_balance_shard_load(b, 0) == 0);
+        gptps_pool_close(p); gptps_balance_close(b);
+    }
+}
+static void test_pending(void)
+{
+    gptps_pool *p; gptps_balance *b; gptps_balance_handle s[2], f[4]; int i;
+    gptps *e;
+    open_parking(&p, &b, 0);
+    e = gptps_pool_shard(p, 0);
+    for (i = 0; i < 2; ++i) CHECK(gptps_balance_submit(b, "pend", NULL, 0, &s[i]) == GPTPS_OK);
+    for (i = 0; i < 4; ++i) CHECK(gptps_balance_submit(b, "none", NULL, 0, &f[i]) == GPTPS_OK);
+    wait_terminals(4);
+    for (i = 0; i < 4; ++i) CHECK(get(&terminals[f[i]]) == 1);
+    CHECK(get(&g_ntok) == 2 && gptps_balance_shard_load(b, 0) == 2);
+    if (get(&g_ntok) == 2) {
+        CHECK(gptps_complete(e, g_tok[0], GPTPS_OK, NULL, 0) == GPTPS_OK);
+        /* preempted: the same item starts again, and pends again */
+        CHECK(gptps_cancel_ex(e, g_tok[1].handle, GPTPS_CANCEL_REQUEUE) == GPTPS_OK);
+        { uint64_t t = gptps_now_ms(NULL); while (get(&g_ntok) < 3 && gptps_now_ms(NULL) - t < 5000) { } }
+        CHECK(get(&g_ntok) == 3);
+        CHECK(gptps_balance_submit(b, "none", NULL, 0, &f[0]) == GPTPS_OK);
+        wait_terminals(6);
+        CHECK(get(&terminals[f[0]]) == 1);
+        { uint64_t t = gptps_now_ms(NULL); while (totals(p).pending < 1 && gptps_now_ms(NULL) - t < 5000) { } }
+        CHECK(gptps_complete(e, g_tok[2], GPTPS_OK, NULL, 0) == GPTPS_OK);
+        wait_terminals(7);
+        CHECK(terminal_total() == 7);
+        for (i = 0; i < 2; ++i) CHECK(get(&terminals[s[i]]) == 1);
+        CHECK(gptps_balance_shard_load(b, 0) == 0);
+    }
+    gptps_pool_close(p); gptps_balance_close(b);
+}
+/* Two pollers wake at once every time, so there is always a snooze to hand work over on.
+ * The type the backlog is of is held in the shard, so nothing handed over leaves: what
+ * the shard then has is all that was handed over. */
+static void test_short_snoozes_are_bounded(void)
+{
+    gptps_pool *p; gptps_balance *b; gptps_balance_handle h; int i; uint64_t t; size_t load;
+    open_parking(&p, &b, 2);
+    CHECK(gptps_set_task_dispatch_paused(gptps_pool_shard(p, 0), "none", 1) == GPTPS_OK);
+    for (i = 0; i < 2; ++i)  CHECK(gptps_balance_submit(b, "poll", NULL, 0, &h) == GPTPS_OK);
+    for (i = 0; i < 40; ++i) CHECK(gptps_balance_submit(b, "none", NULL, 0, &h) == GPTPS_OK);
+    t = gptps_now_ms(NULL);
+    while (get(&g_polls) < 500 && gptps_now_ms(NULL) - t < 5000) { }
+    CHECK(get(&g_polls) >= 500);
+    load = gptps_balance_shard_load(b, 0);
+    CHECK(load <= 5);                 /* the pollers, a depth of 2, and one for a waking poller */
+    CHECK(gptps_balance_queued(b) + load == 42);
+    __atomic_store_n(&g_stop, 1, __ATOMIC_SEQ_CST);
+    CHECK(gptps_set_task_dispatch_paused(gptps_pool_shard(p, 0), "none", 0) == GPTPS_OK);
+    wait_terminals(42);
+    CHECK(terminal_total() == 42 && gptps_balance_shard_load(b, 0) == 0);
+    gptps_pool_close(p); gptps_balance_close(b);
+}
+static void test_full_of_sleepers(void)
+{
+    gptps_pool *p; gptps_balance *b; gptps_balance_handle s[3]; uint64_t t; int i;
+    open_parking(&p, &b, 2);
+    CHECK(gptps_settings_set(gptps_pool_shard(p, 0), "tasks.hour.max_queued", "2") == GPTPS_OK);
+    for (i = 0; i < 2; ++i) CHECK(gptps_balance_submit(b, "hour", NULL, 0, &s[i]) == GPTPS_OK);
+    t = gptps_now_ms(NULL);
+    while (totals(p).delayed < 2 && gptps_now_ms(NULL) - t < 5000) { }
+    CHECK(totals(p).delayed == 2);                    /* as many as the type may have waiting */
+    CHECK(gptps_balance_submit(b, "hour", NULL, 0, &s[2]) == GPTPS_OK);
+    CHECK(gptps_balance_queued(b) == 1 && terminal_total() == 0);   /* refused, not dead */
+    CHECK(gptps_balance_cancel(b, s[0]) == GPTPS_OK); /* room again: it goes */
+    CHECK(gptps_balance_queued(b) == 0 && gptps_balance_shard_load(b, 0) == 2);
+    t = gptps_now_ms(NULL);
+    while (get(&nstarted) < 3 && gptps_now_ms(NULL) - t < 5000) { }
+    CHECK(get(&nstarted) == 3);
+    for (i = 1; i < 3; ++i) CHECK(gptps_balance_cancel(b, s[i]) == GPTPS_OK);
+    wait_terminals(3);
+    CHECK(terminal_total() == 3 && get(&cancelled) == 3 && gptps_balance_shard_load(b, 0) == 0);
+    gptps_pool_close(p); gptps_balance_close(b);
+}
+
 int main(void)
 {
     test_distribution();
@@ -433,6 +570,10 @@ int main(void)
     test_submit_and_cancel_read_nothing_freed();
     test_close_hands_out_nothing();
     test_tag();
+    test_parked();
+    test_pending();
+    test_short_snoozes_are_bounded();
+    test_full_of_sleepers();
     if (fails) { printf("%d balance check(s) FAILED\n", fails); return 1; }
     printf("all balance checks passed\n");
     return 0;

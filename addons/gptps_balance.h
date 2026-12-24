@@ -44,7 +44,10 @@
  * and not counted.
  *
  * What it costs: one lock and one hash lookup per event, and a copy of the payload
- * while the item waits in the router (the engine copies again at dispatch).
+ * while the item waits in the router (the engine copies again at dispatch). With work
+ * queued here and a shard full, an event of that shard, or a submit, also reads that
+ * shard's counts (one O(1) gptps_engine_counts); a submit into an empty router reads
+ * those of every full shard.
  *
  * What it is not: not cross-process (that is xport's job; xport in engine mode is a
  * fine thing to put behind a shard) and not a scheduler for the shards' own queues -
@@ -69,9 +72,12 @@ typedef uint64_t gptps_balance_handle;
 
 typedef struct {
     size_t   struct_size;      /* = sizeof(gptps_balance_config) */
-    uint32_t shard_depth;      /* how many items a shard may hold at once (running +
-                                * waiting in ITS queue). A shard is offered work while its
-                                * outstanding count is below this. 0 => 2x that shard's
+    uint32_t shard_depth;      /* how many items may occupy a shard at once (running +
+                                * waiting in ITS queue). A shard is offered work while
+                                * fewer do. An item that snoozed (gptps_snooze), or
+                                * whose attempt is pending (gptps_complete_later),
+                                * does neither and gives its place up meanwhile; see
+                                * "Parked and pending items" below. 0 => 2x that shard's
                                 * limits.max_concurrent_tasks, as the setting reads at
                                 * open - after a live write, the value for the shard's
                                 * NEXT open, so pass the depth explicitly then. Set it
@@ -81,6 +87,21 @@ typedef struct {
      * padding after shard_depth, where an older caller's struct_size already reaches. */
     uint64_t flags;
 } gptps_balance_config;
+
+/* Parked and pending items. A shard then holds more than shard_depth: those occupying
+ * it, and beside them any number asleep or waiting for a gptps_complete. Bound the
+ * latter where the engine does - by memory or a named resource for pending attempts,
+ * by the type's max_queued for sleeping ones. A shard that refuses an item with
+ * GPTPS_E_FULL while it holds such items is full only for now: the item keeps its place
+ * in the router's queue, and that shard is offered nothing until something happens to
+ * an item it holds (one starts, ends or is cancelled). When sleepers wake, the shard
+ * can be over its depth until it catches up. An item waiting out a retry backoff, or
+ * preempted, keeps its place.
+ *   No event says that an attempt went pending. The router sees it at the next event of
+ * that shard (its next item starting is one) or at a submit. With a shard_depth of no
+ * more than max_concurrent_tasks (no prefetch) there may be no next item: work already
+ * queued here can then wait until something in the shard ends, or the next submit. Give
+ * shards whose items pend a deeper shard_depth; the default is. */
 
 /* Order the router's own queue by DUE TIME (gptps_balance_submit_opts with
  * GPTPS_SUBMIT_DEADLINE), earliest first, ahead of work with none, and only then by
@@ -136,7 +157,7 @@ gptps_status gptps_balance_cancel(gptps_balance *b, gptps_balance_handle h);
 /* Items waiting in the router (not yet handed to any shard). */
 size_t gptps_balance_queued(gptps_balance *b);
 
-/* Items handed to shard i and not yet terminal. */
+/* Items handed to shard i and not yet terminal, those asleep or pending included. */
 size_t gptps_balance_shard_load(gptps_balance *b, size_t i);
 
 /* Free. Call AFTER gptps_pool_close: shutting the shards down takes the observer

@@ -105,7 +105,8 @@ gptps_adapt_apply(a, "mrp");                        // -> tasks.mrp.mem_bytes
 - **One method per task** (MEASUREMENTS.md: never mix methods): the first `mem.peak`
   method seen is the one a task's evidence is kept in; peaks measured another way are
   counted in `other_method`, not folded in.
-- **Limits.** Only process jobs are adapted — an in-process task has no measurements.
+- **Limits.** Only process jobs are adapted — an in-process task has no
+  memory measurement (at most its thread's CPU time, with `measure.inproc_cpu`).
   Only the task type's default declaration is written: a task with a `cost()` function
   declares per item, and that wins.
 
@@ -186,16 +187,20 @@ gptps_balance_submit_ex(b, "resize", buf, len, /*priority*/ 5, &h);
   skew, which is why it is refused at the boundary rather than accounted for. Start
   services on the pool's shards directly (`gptps_pool_shard`); a balancer is for work
   items. Work submitted straight to a shard is neither seen nor counted.
-- **`shard_depth`:** how many items a shard may hold at once (running + waiting in
-  *its* queue). Deep enough that the engine's skip-to-fit and starvation guard still
+- **`shard_depth`:** how many items may occupy a shard at once (running + waiting to
+  run in *its* queue). Snoozed items and attempts pending on `gptps_complete` do not
+  count, so a shard may hold more; `gptps_balance_shard_load` includes them.
+  Deep enough that the engine's skip-to-fit and starvation guard still
   have something to order; shallow enough that a late-arriving long item cannot bury a
   shard. Set it to `max_concurrent_tasks` for no prefetch at all.
 - **Priority** orders the router queue (then FIFO) and is passed to the shard on
   dispatch, so the engine's ordering agrees with the router's.
 - **`gptps_balance_queued()`** / **`gptps_balance_shard_load(i)`** are the gauges;
   install `stats` on the shards for everything else.
-- **Cost:** one lock and one hash lookup per event; a copy of the payload while the
-  item waits here (the engine copies again at dispatch). A submit checks the type on
+- **Cost:** one lock and one hash lookup per event, and one O(1) `gptps_engine_counts`
+  when a shard is full or holds snoozed or pending items while work is queued here; a
+  copy of the payload while the item waits here (the engine copies again at dispatch).
+  A submit checks the type on
   shard 0 with one `gptps_task_lookup` (one engine lock, not two); a cancel in the router
   takes the item out of its heap in O(log n) and frees its payload at once; the router's
   heap and hash tables shrink as they empty, so memory follows the current backlog, not
@@ -244,6 +249,10 @@ gptps_shutdown(engine); gptps_dedup_close(dd);
   FAILED/`GPTPS_E_CANCELLED`. A failed attempt with a retry ahead, a backoff, a
   REQUEUE, a snooze, a preempt or a pending completion keeps it. Service types are
   refused (`GPTPS_E_INVAL`): their handle ends once per run.
+- **Submitting a key again from your event callback:** that callback runs before the
+  add-on sees the event, so call `gptps_dedup_on_event(dd, ev)` first in it. Without the
+  call, a resubmit made on the item's `FINISHED`, or on the `FAILED` of an item cancelled
+  while it ran, is answered `GPTPS_DEDUP_INFLIGHT` with the item that just ended.
 - **Recent window:** `recent_ttl_ms` keeps a key after a FINISHED item, so a retried
   request inside the window gets `GPTPS_DEDUP_RECENT` instead of running again;
   `GPTPS_DEDUP_REMEMBER_FAILED` keeps every ending. `gptps_dedup_lookup` says how it
@@ -344,7 +353,9 @@ anything a prior run left pending.
   that was running when the process died twice becomes a *suspect*, and suspects go
   back one at a time, so the next death points at one record rather than at everything
   that ran beside it. At three deaths it is quarantined at open, with a warning to the
-  log sink. Any attempt that ends clears the count.
+  log sink. Any attempt that ends clears the count. A suspect that snoozes, or fails and
+  is retried, has had its turn: the next one goes, and a death while both run
+  quarantines neither.
 - **A damaged journal is not destroyed.** A record torn at the end of the file — what a
   crash leaves — is dropped silently, as before. Damage anywhere else is skipped and
   every valid record after it kept; the original is copied to `<journal>.corrupt` first
@@ -454,7 +465,10 @@ give the item a limit of its own, a tenant's plan say), or from the `keyed.key` 
 key has `keyed.limit` attempts in flight is DEFERred and asked again `keyed.recheck_ms`
 later. The count is per attempt in flight: taken at admission, given back when that
 attempt ends (`FINISHED`, `FAILED`, `SNOOZED`, `DEAD_LETTERED`, `DROPPED`), so an item
-backing off or snoozing holds none and a pending one (`gptps_complete_later`) does. It
+backing off or snoozing holds none and a pending one (`gptps_complete_later`) does. The
+first ask after a failed attempt never admits: the item comes back 1 ms later, or when
+every other constraint's wait is over, so one waiting out a `gptps_retry` delay holds no
+count either, in either install order. The count
 is held per handle, so a re-admission of the same attempt (another constraint DEFERred
 it after this one admitted it; a preempt gave it back before it started) is not counted
 twice, and an end with no count gives nothing back.
@@ -489,8 +503,8 @@ snoozes, last status, last progress report and its queue / start / end times.
 
 - **No host lock around submit.** Rows are made by whichever event arrives first, and
   a late event never moves a row backwards (a late `QUEUED` only fills in the time, a
-  `RETRIED` after the cancel that ended the item changes nothing); a service handle
-  reopens on each run.
+  `RETRIED` after the cancel that ended the item changes nothing); a service
+  is `WAITING`, and live, between its runs.
 - **Bounded, with a stated eviction order.** `capacity` rows allocated at install, none
   per event. Ended rows go first, the one that ended longest ago first; a live row only
   when none has ended, counted in `evicted_live` (0 is the proof the table is big
@@ -501,7 +515,8 @@ snoozes, last status, last progress report and its queue / start / end times.
   predicate selects (live first, oldest first); `gptps_ledger_cancel_where` cancels the
   live ones (`gptps_cancel_ex` flags: 0, or `GPTPS_CANCEL_REQUEUE` to preempt), outside
   the ledger's lock, so each still gets exactly one terminal event, the engine's.
-- **Costs:** every event and lookup O(1) expected; find and cancel_where O(rows held).
+- **Costs:** every event and lookup O(1) expected (a `FINISHED` adds one
+  `gptps_task_flags`); find and cancel_where O(rows held).
 - **Ordering:** install before you submit; `gptps_ledger_close()` after `gptps_shutdown()`.
 
 ```c
@@ -667,12 +682,21 @@ slot, memory or budget, and nothing polls. The bucket is GCRA in integer units o
 window of t ms there are at most burst + floor(t · count / period) starts.
 
 A token is held for its item until the item's `STARTED`, so a constraint consulted
-after this one that defers or denies the item, a cancel, or a preempt before it runs,
-never wastes one: an item back at admission reuses its token, and one that ends
-without starting gives it back. Rules change live through the settings
+after this one that denies the item, a cancel, or a preempt before it runs, does not
+waste one: an item that ends without starting gives it back. Tokens are not saved up,
+though. An item back at admission because another constraint deferred it gives its old
+token back and takes one for that moment, so when an outage ends or a quota opens the
+held items start at the rule's rate, in either install order, and not all at once. If
+others of its key are waiting meanwhile, a held-back item steps aside so that it does
+not keep the tokens from them, and may start later than the other constraint alone would
+have let it: by an eighth of the time it was held back, or one interval if that is more.
+The bound assumes an admitted item starts promptly; one admitted and not yet started when
+the next token comes can start together with that token's item.
+Rules change live through the settings
 `ratelimit.rate` / `ratelimit.burst` (the default rule) and
 `tasks.<name>.ratelimit.rate` / `.burst` (registered by the first `gptps_ratelimit_set`
-for that type), written `10/s`, `5/250ms`, `100/2m`, `1/h`, `3/d`, or `0` for unlimited.
+for that type - call it with count 0 to leave a type's limit to the operator's file),
+written `10/s`, `5/250ms`, `100/2m`, `1/h`, `3/d`, or `0` for unlimited.
 
 Bounded: every table is allocated at install (`max_keys` buckets, `max_rules`,
 `max_charges` held tokens; 1024 / 64 / 1024 by default), nothing after. A full bucket is
@@ -683,10 +707,12 @@ for a task name of L bytes); d items waiting on one key cost O(d) answers per to
 because each token wakes them all and the engine's priority order picks the one that
 takes it. `GPTPS_RATELIMIT_BOOK` makes that O(1) by booking the next token for each
 deferred item, at the price of serving the items of one key first-deferred
-first-served. Works in MANUAL and THREADED mode; thread-safe (one leaf mutex). No core
+first-served. A booked item asked after its time (every slot was busy) waits for the
+next token or goes to the end of the line, so passed bookings are not started together
+(`late` counts them). Works in MANUAL and THREADED mode; thread-safe (one leaf mutex). No core
 change. Tested by `test_ratelimit` (an engine: MANUAL, THREADED, settings, another
-constraint, the O(d) vs O(1) shape) and `test_ratelimit_unit` (the arithmetic on a
-hand-set clock).
+constraint in both orders, the O(d) vs O(1) shape) and `test_ratelimit_unit` (the
+arithmetic, and a small engine model, on a hand-set clock).
 
 ## remote — the cross-host wire protocol (codec; transport pending)
 
@@ -1074,6 +1100,10 @@ gptps_shutdown(e); gptps_timer_close(tm);               // close AFTER shutdown
   occurrence for all of them, `GPTPS_TIMER_MISFIRE_SKIP` runs none; then the schedule
   continues on its grid. A release up to `misfire_grace_ms` (1000) late is just run.
   `missed` / `misfires` count them.
+- **Wall-clock steps.** Cron follows the wall clock. Set forward, the releases passed
+  over are misfires; set back, the schedule goes on at the next match of the new time, and
+  a release that ran is not repeated if the clock is behind it by no more than the
+  schedule's own period and 3 hours. Interval schedules do not use the wall clock.
 - **Overlap.** An occurrence is outstanding until its terminal event. `ALLOW` submits
   regardless; `SKIP` skips a release reached while the previous is outstanding;
   `QUEUE_ONE` holds one such release and submits it the moment the previous ends, and

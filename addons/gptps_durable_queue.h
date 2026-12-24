@@ -55,7 +55,10 @@
  * record is a suspect, and suspects go back one at a time (see gptps_dq_recover), so
  * the next death can be laid at one of them rather than at whatever ran beside the
  * culprit. After three it is quarantined at open instead of recovered, and a warning
- * goes to the core's log sink (gptps_set_log_sink). As the count clears only when an
+ * goes to the core's log sink (gptps_set_log_sink). A suspect whose attempt ends
+ * without closing its record - it snoozed, was preempted, or failed and will be
+ * retried - has had its turn, and runs again beside the next suspect: a death while
+ * both run leaves both suspects and convicts neither. As the count clears only when an
  * attempt ends, so is work that a process dying for other reasons never lets finish -
  * the honest outcome, since that work cannot complete there.
  *
@@ -244,8 +247,9 @@ gptps_status gptps_dq_submit_batch_ex(gptps_dq *dq, gptps_dq_item *items, size_t
  *
  * Suspects (see "Crash loops" above) are the exception: they are handed over one at
  * a time, oldest first - the first by this call, each next one when the previous
- * one's turn ends (its attempt ends, it reaches a verdict, or it is cancelled or
- * retracted before it runs). So the count includes at most one of them. */
+ * one's turn ends (its attempt ends, by a snooze or a preempt too, it reaches a
+ * verdict, or it is cancelled or retracted before it runs). So the count includes at
+ * most one of them. */
 size_t gptps_dq_recover(gptps_dq *dq);
 
 /* Called for every record this queue hands back to the engine - each one

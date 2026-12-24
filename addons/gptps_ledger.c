@@ -14,6 +14,7 @@
  * Lock order: lg->mu is a LEAF. It is never held across a call into the engine
  * (gptps_item_state, gptps_cancel_ex): a cancel can deliver its terminal event on the
  * calling thread, straight back into this observer, and the mutex is not recursive.
+ * gptps_task_flags likewise: asked before the lock is taken.
  */
 #if !defined(_WIN32)
 #  define _POSIX_C_SOURCE 200809L
@@ -189,9 +190,11 @@ static row *new_row(gptps_ledger *lg, gptps_handle h)
 
 static void end_row(gptps_ledger *lg, row *r, gptps_ledger_state st, const gptps_event *ev)
 {
-    /* A handle ends once; a second end can only be a late duplicate, which must not
-     * rewrite the facts the first one recorded. */
-    if (r->on == L_ENDED) return;
+    /* A handle ends once, so a second end must not rewrite the facts the first one
+     * recorded - except after a FINISHED: only a service sees another end then, and that
+     * FINISHED ended one run (one ledger_obs could not tell for a service's, its type
+     * already draining toward removal). */
+    if (r->on == L_ENDED && !(r->en.state == GPTPS_LEDGER_FINISHED && st != GPTPS_LEDGER_FINISHED)) return;
     r->en.state       = st;
     r->en.ended_ms    = ev->ts_ms;
     r->en.last_status = ev->status;
@@ -203,7 +206,8 @@ static void end_row(gptps_ledger *lg, row *r, gptps_ledger_state st, const gptps
  * an event an older binary add-on emits through emit_event is shorter. */
 #define EV_HAS(ev, f) ((ev)->struct_size >= offsetof(gptps_event, f) + sizeof((ev)->f))
 
-static void apply(gptps_ledger *lg, row *r, const gptps_event *ev)
+/* `run_end`: a FINISHED that ends one run of an always-up service, not its handle. */
+static void apply(gptps_ledger *lg, row *r, const gptps_event *ev, int run_end)
 {
     gptps_ledger_entry *en = &r->en;
     const gptps_measure *m;
@@ -223,8 +227,8 @@ static void apply(gptps_ledger *lg, row *r, const gptps_event *ev)
         if (!en->queued_ms) en->queued_ms = ev->ts_ms;
         break;
     case GPTPS_EV_STARTED:
-        /* The one event that may reopen an ended row: a service handle ends once per
-         * run and then runs again. No other handle starts after its end. */
+        /* The one event that may reopen an ended row: a service whose FINISHED could
+         * not be told for a run's end. No other handle starts after its end. */
         if (r->on == L_ENDED) {
             list_unlink(lg, (uint32_t)(r - lg->rows));
             list_push(lg, (uint32_t)(r - lg->rows), L_LIVE);
@@ -251,7 +255,12 @@ static void apply(gptps_ledger *lg, row *r, const gptps_event *ev)
         if (r->on == L_LIVE) { en->state = GPTPS_LEDGER_WAITING; en->last_status = ev->status; }
         en->snoozes += 1;
         break;
-    case GPTPS_EV_FINISHED:      end_row(lg, r, GPTPS_LEDGER_FINISHED, ev);      break;
+    case GPTPS_EV_FINISHED:
+        if (!run_end) { end_row(lg, r, GPTPS_LEDGER_FINISHED, ev); break; }
+        /* It restarts after its backoff, or a stop that lands first gives the handle the
+         * FAILED / GPTPS_E_CANCELLED it is still owed: live until then. */
+        if (r->on == L_LIVE) { en->state = GPTPS_LEDGER_WAITING; en->last_status = ev->status; }
+        break;
     case GPTPS_EV_DEAD_LETTERED: end_row(lg, r, GPTPS_LEDGER_DEAD_LETTERED, ev); break;
     case GPTPS_EV_DROPPED:       end_row(lg, r, GPTPS_LEDGER_DROPPED, ev);       break;
     default: break;
@@ -265,15 +274,26 @@ static int is_end(const gptps_event *ev)
         || (ev->kind == GPTPS_EV_FAILED && ev->status == GPTPS_E_CANCELLED);
 }
 
+/* Does this FINISHED end one run of a service the engine restarts, rather than the
+ * handle? (GPTPS_TASK_SERVICE in gptps.h: always-up unless RETIRE_ON_OK.) */
+static int ends_run_only(const gptps_ledger *lg, const gptps_event *ev)
+{
+    uint64_t fl = 0;
+    return ev->kind == GPTPS_EV_FINISHED && ev->task_name
+        && gptps_task_flags(lg->e, ev->task_name, &fl) == GPTPS_OK
+        && (fl & (GPTPS_TASK_SERVICE | GPTPS_TASK_RETIRE_ON_OK)) == GPTPS_TASK_SERVICE;
+}
+
 static void ledger_obs(const gptps_event *ev, void *ud)
 {
     gptps_ledger *lg = (gptps_ledger *)ud;
     gptps_item_phase ph;
     row *r;
-    int ask = 0;
+    int ask = 0, run_end;
 
     if (ev->kind == GPTPS_EV_SAMPLE || ev->handle == 0) return;
     if (ev->kind > GPTPS_EV_PROGRESS) return;   /* a kind from a later engine: ignore */
+    run_end = ends_run_only(lg, ev);
 
     apx_mutex_lock(&lg->mu);
     r = find_row(lg, ev->handle);
@@ -312,7 +332,7 @@ static void ledger_obs(const gptps_event *ev, void *ud)
         }
         if (!r) r = new_row(lg, ev->handle);
     }
-    apply(lg, r, ev);
+    apply(lg, r, ev, run_end);
     apx_mutex_unlock(&lg->mu);
 }
 

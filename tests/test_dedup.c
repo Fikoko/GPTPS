@@ -19,7 +19,10 @@
  *      key. Driven deterministically through the config's `submit` hook, which steps
  *      a MANUAL engine to the item's end before the submit "returns";
  *   8) THREADED, many threads, the same few keys: never two items of one key at once,
- *      and nothing left in flight at the end (the TSan leg runs this).
+ *      and nothing left in flight at the end (the TSan leg runs this);
+ *   9) a key submitted again from the host's own event callback, which the engine calls
+ *      before this add-on's observer, is answered with the item that has just ended, so
+ *      the new work is lost - or a FAILED attempt or a snooze seen there frees the key.
  * Plus refusals (service type, unknown type, long key), forget and adopt.
  */
 #include "gptps_dedup.h"
@@ -395,6 +398,88 @@ static void test_race(int flood)
     gptps_shutdown(e); gptps_dedup_close(dd);
 }
 
+/* The host's event callback runs before the add-on's observer. On `g_re_kind` it submits
+ * the key again, once; g_re_pass: it passes the event on first (gptps_dedup_on_event). */
+static gptps_dedup        *g_re_dd;
+static gptps_event_kind    g_re_kind;
+static int                 g_re_pass, g_re_done;
+static gptps_handle        g_re_old, g_re_new;
+static gptps_dedup_outcome g_re_how;
+static void resubmit_cb(const gptps_event *ev, void *u)
+{
+    (void)u;
+    if (g_re_pass) gptps_dedup_on_event(g_re_dd, ev);
+    if (g_re_done || ev->kind != g_re_kind) return;
+    g_re_done = 1; g_re_old = ev->handle;
+    CHECK(gptps_dedup_submit(g_re_dd, "again", "ok", NULL, 0, NULL, &g_re_new, &g_re_how) == GPTPS_OK);
+}
+static void resubmit_on(const char *task, gptps_event_kind kind, int cancel, int pass,
+                        uint64_t ttl, unsigned flags, gptps_dedup_outcome want)
+{
+    gptps *e = open_engine(1, 1);
+    gptps_dedup *dd = install(e, 0, ttl, flags);
+    gptps_handle h = 0;
+    gptps_dedup_counts k;
+    g_clock = 0;
+    g_re_dd = dd; g_re_kind = kind; g_re_pass = pass; g_re_done = 0;
+    g_re_old = g_re_new = 0; g_re_how = GPTPS_DEDUP_NEW;
+    CHECK(gptps_set_event_cb(e, resubmit_cb, NULL) == GPTPS_OK);
+    CHECK(gptps_dedup_submit(dd, "again", task, NULL, 0, NULL, &h, NULL) == GPTPS_OK);
+    if (cancel) CHECK(gptps_cancel(e, h) == GPTPS_OK);
+    drain(e);
+    CHECK(g_re_done && g_re_old == h);
+    CHECK(g_re_how == want);
+    CHECK((want == GPTPS_DEDUP_NEW) == (g_re_new != h));
+    CHECK(get(&g_terminal) == (want == GPTPS_DEDUP_NEW ? 2 : 1));
+    k = counts(dd);
+    CHECK(k.in_flight == 0 && k.submitted == (want == GPTPS_DEDUP_NEW ? 2u : 1u));
+    gptps_shutdown(e); gptps_dedup_close(dd);
+}
+/* The host's callback can outrun the submit too: the end is passed on while the submit
+ * is still out. What is kept is that call's, not the later delivery to the observer -
+ * here the engine's own event has not come at all when the submit returns. */
+static gptps_status ended_before_return(void *u, const char *task, const void *p, size_t len,
+                                        const gptps_submit_options *o, gptps_handle *h)
+{
+    gptps_status st = gptps_submit_ex((gptps *)u, task, p, len, o, h);
+    gptps_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.struct_size = sizeof ev; ev.kind = GPTPS_EV_FINISHED; ev.handle = *h; ev.task_name = task;
+    if (st == GPTPS_OK) { gptps_dedup_on_event(g_re_dd, &ev); gptps_dedup_on_event(g_re_dd, &ev); }
+    return st;
+}
+static void test_on_event_outruns_submit(void)
+{
+    gptps *e = open_engine(1, 1);
+    gptps_dedup_config c;
+    gptps_handle h1 = 0, h2 = 0;
+    gptps_dedup_outcome how;
+    memset(&c, 0, sizeof c);
+    c.struct_size = sizeof c; c.submit = ended_before_return; c.submit_user = e;
+    g_re_dd = gptps_dedup_install(e, &c);
+    CHECK(g_re_dd != NULL);
+    CHECK(gptps_dedup_submit(g_re_dd, "fast", "ok", NULL, 0, NULL, &h1, &how) == GPTPS_OK);
+    CHECK(counts(g_re_dd).in_flight == 0);
+    CHECK(gptps_dedup_submit(g_re_dd, "fast", "ok", NULL, 0, NULL, &h2, &how) == GPTPS_OK);
+    CHECK(how == GPTPS_DEDUP_NEW && h2 != h1);
+    drain(e);
+    gptps_shutdown(e); gptps_dedup_close(g_re_dd);
+}
+static void test_resubmit_from_callback(void)
+{
+    resubmit_on("ok",     GPTPS_EV_FINISHED,      0, 1, 0, 0, GPTPS_DEDUP_NEW);     /* was INFLIGHT: lost */
+    resubmit_on("ok",     GPTPS_EV_FINISHED,      0, 1, 100, 0, GPTPS_DEDUP_RECENT);
+    resubmit_on("fail",   GPTPS_EV_DEAD_LETTERED, 0, 1, 0, 0, GPTPS_DEDUP_NEW);
+    /* what the engine has let go of needs no help */
+    resubmit_on("fail",   GPTPS_EV_DEAD_LETTERED, 0, 0, 0, 0, GPTPS_DEDUP_NEW);
+    resubmit_on("ok",     GPTPS_EV_FAILED,        1, 0, 0, 0, GPTPS_DEDUP_NEW);     /* a cancel */
+    resubmit_on("fail",   GPTPS_EV_DEAD_LETTERED, 0, 1, 100, GPTPS_DEDUP_REMEMBER_FAILED, GPTPS_DEDUP_RECENT);
+    /* an attempt or a snooze is not the end, passed on or not */
+    resubmit_on("flaky",  GPTPS_EV_FAILED,        0, 1, 0, 0, GPTPS_DEDUP_INFLIGHT);
+    resubmit_on("snooze", GPTPS_EV_SNOOZED,       0, 1, 0, 0, GPTPS_DEDUP_INFLIGHT);
+    gptps_dedup_on_event(NULL, NULL);
+}
+
 /* THREADED: threads hammer four keys; the bodies check no key ever runs twice at
  * once, and at the end every key is free again. */
 #if !defined(_WIN32)
@@ -458,6 +543,8 @@ int main(void)
     test_bounds();
     test_race(0);
     test_race(80);
+    test_resubmit_from_callback();
+    test_on_event_outruns_submit();
 #if !defined(_WIN32)
     test_threaded();
 #endif

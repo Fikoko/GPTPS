@@ -16,7 +16,9 @@
  *     it 0 - then a step runs the held item;
  *  5) a pending attempt with a deadline: the wake is that deadline, and stepping at it
  *     ends the attempt with GPTPS_E_TIMEOUT;
- *  6) a cancel and a dispatch resume poke the engine (0);
+ *  6) a cancel and a dispatch resume poke the engine (0), and so does a
+ *     GPTPS_REMOVE_CANCEL of the type whose pending attempt holds the budget: the
+ *     tickless loop then runs what waited for it;
  *  7) NULL arguments are GPTPS_E_INVAL, and a THREADED engine answers too.
  * A wait "not over yet" (a wake > 0, a step that runs nothing) is checked only where
  * the clock, read around the calls, says the wait cannot have ended: a host may stall
@@ -295,6 +297,38 @@ static void test_pokes(void)
     gptps_shutdown(e);
 }
 
+/* `by_res`: the named resource is what the pending attempt holds, else memory. */
+static void test_removal_frees_budget(int by_res)
+{
+    gptps *e = open_manual();
+    size_t ran = 0;
+    CHECK(e != NULL);
+    if (!e) return;
+    CHECK(gptps_settings_set(e, "limits.max_memory_bytes", "1000") == GPTPS_OK);
+    reg(e, "hold", task_hold, 0);
+    reg(e, "quick", task_quick, 0);
+    if (by_res) {
+        CHECK(gptps_define_resource(e, "slot", 1) == GPTPS_OK);
+        CHECK(gptps_set_task_resource_cost(e, "hold", "slot", 1) == GPTPS_OK);
+        CHECK(gptps_set_task_resource_cost(e, "quick", "slot", 1) == GPTPS_OK);
+    } else {
+        CHECK(gptps_settings_set(e, "tasks.hold.mem_bytes", "700") == GPTPS_OK);
+        CHECK(gptps_settings_set(e, "tasks.quick.mem_bytes", "700") == GPTPS_OK);
+    }
+    g_runs = 0;
+    CHECK(gptps_submit(e, "hold", NULL, 0, NULL) == GPTPS_OK);
+    CHECK(gptps_step(e, &ran) == GPTPS_OK && ran == 1);    /* it pends, holding the budget */
+    CHECK(gptps_submit(e, "quick", NULL, 0, NULL) == GPTPS_OK);
+    CHECK(gptps_step(e, &ran) == GPTPS_OK && ran == 0);
+    CHECK(wake(e) == GPTPS_WAKE_NONE);                     /* only the host can help... */
+    CHECK(gptps_unregister_task(e, "hold", GPTPS_REMOVE_CANCEL) == GPTPS_OK);
+    CHECK(wake(e) == 0);                                   /* ...and it just did */
+    CHECK(gptps_step(e, &ran) == GPTPS_OK && ran == 1);
+    CHECK(g_runs == 2);
+    CHECK(wake(e) == GPTPS_WAKE_NONE);
+    gptps_shutdown(e);
+}
+
 static void test_args_and_threaded(void)
 {
     gptps *e = NULL;
@@ -320,6 +354,8 @@ int main(void)
     test_blocked_by_pending();
     test_pending_deadline();
     test_pokes();
+    test_removal_frees_budget(0);
+    test_removal_frees_budget(1);
     test_args_and_threaded();
     if (fails) { printf("test_next_wake: %d failure(s)\n", fails); return 1; }
     printf("test_next_wake: OK\n");

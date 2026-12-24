@@ -15,7 +15,9 @@
  *   5) late events: an end that outruns its QUEUED makes the row; the late QUEUED of a
  *      row already dropped makes none (the tombs); a RETRIED delivered after the cancel
  *      that ended the item neither reopens the row nor, once dropped, remakes it.
- *   6) THREADED: a SERVICE handle reopens on each run and ends on its stop.
+ *   6) THREADED: a SERVICE handle runs again after each FINISHED and ends on its stop;
+ *      in its restart backoff the row is live, so cancel_where reaches it, and a direct
+ *      cancel there is recorded; one with RETIRE_ON_OK does end FINISHED.
  *   7) THREADED: many short items on several workers - STARTED and the end routinely
  *      outrun QUEUED - and every row ends FINISHED, none live, nothing evicted.
  */
@@ -53,6 +55,18 @@ static void reg(gptps *e, const char *n, gptps_run_fn f, uint32_t retries, uint3
     d.default_policy.struct_size = sizeof d.default_policy;
     d.default_policy.max_retries = retries;
     d.default_policy.on_failure = GPTPS_ON_FAILURE_DEAD_LETTER;
+    CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+}
+
+/* a service whose runs end OK at once and restart an hour later */
+static void reg_backoff(gptps *e, const char *n, uint64_t flags)
+{
+    gptps_task_def d;
+    memset(&d, 0, sizeof d);
+    d.struct_size = sizeof d; d.name = n; d.run = ok_body; d.flags = flags;
+    d.default_cost.struct_size = sizeof d.default_cost;
+    d.default_policy.struct_size = sizeof d.default_policy;
+    d.default_policy.retry_backoff_seconds = 3600;
     CHECK(gptps_register_task(e, &d) == GPTPS_OK);
 }
 
@@ -273,9 +287,9 @@ int main(void)
     gptps_ledger_close(lg);
 
     /* ===== 6) a SERVICE reopens per run (services are THREADED-only) ===== */
-    /* Its first two runs end FINISHED, each closing the row; the third ends
-     * CANCELLED. Only a row reopened by each STARTED can end in that state: a row
-     * left closed by the first FINISHED would keep it. */
+    /* Its first two runs end FINISHED and the third CANCELLED. Only a row that lives on
+     * past each FINISHED can end in that state: a row closed by the first one would
+     * keep it. */
     e = open_engine(GPTPS_RUN_THREADED, 1); if (!e) return 1;
     reg(e, "svc", svc_body, 0, GPTPS_TASK_SERVICE);
     CHECK(gptps_ledger_install(e, 0, &lg) == GPTPS_OK);
@@ -288,6 +302,48 @@ int main(void)
     CHECK(gptps_ledger_stats_get(lg, &st) == GPTPS_OK && st.live == 0 && st.ended == 1);
     CHECK(gptps_shutdown(e) == GPTPS_OK);
     gptps_ledger_close(lg);
+
+    /* ===== 6b) a service in restart backoff - an hour, so it never leaves it ===== */
+    {
+        gptps_item_phase ph;
+        uint64_t tag = 7;
+        int direct;
+        e = open_engine(GPTPS_RUN_THREADED, 1); if (!e) return 1;
+        reg_backoff(e, "always", GPTPS_TASK_SERVICE);
+        reg_backoff(e, "once", GPTPS_TASK_SERVICE | GPTPS_TASK_RETIRE_ON_OK);
+        CHECK(gptps_ledger_install(e, 0, &lg) == GPTPS_OK);
+        for (direct = 0; direct < 2; ++direct) {
+            h = submit_tag(e, "always", tag);
+            t = gptps_now_ms(NULL);
+            do {                                       /* the run is over and accounted for */
+                ph = GPTPS_ITEM_GONE;
+                CHECK(gptps_item_state(e, h, &ph, NULL) == GPTPS_OK);
+            } while (ph != GPTPS_ITEM_DELAYED && gptps_now_ms(NULL) - t < 20000);
+            CHECK(ph == GPTPS_ITEM_DELAYED);
+            CHECK(gptps_ledger_get(lg, h, &row) == GPTPS_OK);
+            CHECK(row.state == GPTPS_LEDGER_WAITING && row.runs == 1 && row.ended_ms == 0);
+            CHECK(row.last_status == GPTPS_OK);
+            if (direct) {
+                CHECK(gptps_cancel(e, h) == GPTPS_OK);
+            } else {
+                CHECK(gptps_ledger_cancel_where(lg, tag_is, &tag, 0, &n) == GPTPS_OK);
+                CHECK(n == 1);                         /* was 0: the service came back */
+                CHECK(gptps_item_state(e, h, &ph, NULL) == GPTPS_E_NOTFOUND);
+            }
+            CHECK(gptps_ledger_get(lg, h, &row) == GPTPS_OK);
+            CHECK(row.state == GPTPS_LEDGER_CANCELLED && row.last_status == GPTPS_E_CANCELLED);
+            CHECK(row.runs == 1 && row.ended_ms > 0);
+        }
+        h = submit_tag(e, "once", tag);
+        t = gptps_now_ms(NULL);
+        do {
+            CHECK(gptps_ledger_get(lg, h, &row) == GPTPS_OK);
+        } while (!gptps_ledger_ended(row.state) && gptps_now_ms(NULL) - t < 20000);
+        CHECK(row.state == GPTPS_LEDGER_FINISHED && row.runs == 1);
+        CHECK(gptps_ledger_stats_get(lg, &st) == GPTPS_OK && st.live == 0 && st.ended == 3);
+        CHECK(gptps_shutdown(e) == GPTPS_OK);
+        gptps_ledger_close(lg);
+    }
 
     /* ===== 7) THREADED: many short items ===== */
     {
