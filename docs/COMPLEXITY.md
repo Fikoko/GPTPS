@@ -23,7 +23,7 @@ each operation meets differs.
 - **optimal**: matches the lower bound for the goal.
 - **constant-factor**: asymptotically optimal; only a constant could still be improved.
 - **fixed (2.12)**: an asymptotic gap that this release closed. `CHANGELOG.md`
-  `[Unreleased]` has the details and the test that enforces it.
+  `[1.16.0]` has the details and the test that enforces it.
 - **accepted gap**: a cheaper structure exists for the same goal, and we chose not to
   use it. Each one carries its reason, and [Gaps we accept and why](#gaps-we-accept-and-why)
   collects them.

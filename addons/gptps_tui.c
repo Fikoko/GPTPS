@@ -5606,7 +5606,7 @@ static int paint_due(int first, int kp, int mode, int dirty, uint64_t vis, uint6
  * observer signals it only on a dirty 0 -> 1 transition while the loop waits in ON_DEMAND,
  * and only after it has dropped the lock - at most one signal a frame interval, none when
  * no loop waits. Setters, quit and gptps_tui_wake signal it too. */
-/* RECENT fills a tall terminal (1.15.2): after a dashboard frame, a journal still at its
+/* RECENT fills a tall terminal (1.16.0): after a dashboard frame, a journal still at its
  * default size (*_auto) that is full grows by the rows the frame left blank under it -
  * ACTIVITY by them, PROBLEMS to half of that (its share of RECENT when both are full) - in
  * place, its records kept (ring_carry). Only the live loop does this (gptps_tui_render and

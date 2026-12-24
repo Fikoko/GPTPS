@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) 2026 Fikoko. See LICENSE for the full text. */
 /*
- * test_tui_term (1.15.2) - the live dashboard on a real (pseudo) terminal, and what it
+ * test_tui_term (1.16.0) - the live dashboard on a real (pseudo) terminal, and what it
  * leaves the terminal as. POSIX only. Each case runs gptps_tui_run in a child whose
  * stdin / stdout / stderr are the slave side of a pty, and drives it from the master:
  *

@@ -7,6 +7,21 @@ the release version and is documented in `include/gptps.h`.
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-24
+
+More control over each item, and seven new opt-in add-ons (core ABI 2.12). The core gains
+start times, per-item tags, a control plane (pause a type's dispatch, cap it, sweep it, ask
+why an item waits), snooze, external completion, preemption, progress reports and
+`gptps_next_wake_ms` for tickless hosts. The new add-ons are `gptps_dedup`, `gptps_keyed`,
+`gptps_ledger`, `gptps_ratelimit`, `gptps_ring`, `gptps_timer` and `gptps_watchdog`;
+`gptps_orch`, `gptps_retry`, `gptps_stats` and `gptps_xport` grow too. Several quadratic
+paths are now linear. Nothing new runs until the host calls it, links it or turns it on,
+apart from the speed work, the fixes, the statistics' percentiles and the dashboard's
+display changes. Every released name, value and field offset keeps its place.
+
+1.15.1 was never published as a release of its own: its dashboard fixes, listed under its
+heading below, reach a release for the first time here.
+
 ### Added
 
 - **A start time on a submit: `GPTPS_SUBMIT_NOT_BEFORE` (ABI 2.12).** Set the flag and
