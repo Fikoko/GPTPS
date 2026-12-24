@@ -798,16 +798,18 @@ GPTPS_API void gptps_set_log_sink(gptps_log_sink_fn fn, void *user_data); /* NUL
  *    accessor is not covered: have it read. Nor is a hook that runs under the
  *    engine lock, which must not call into the engine at all - see above.)
  *    gptps_unregister_task() returns GPTPS_E_BUSY too, when called from a task
- *    body or from a callback on one of the engine's own threads, whenever the
- *    removal would have to wait for work of that type, which may need that
- *    thread. Signal your main thread instead.
+ *    body, from a callback on one of the engine's own threads, or from the event
+ *    callback gptps_complete / gptps_cancel / gptps_cancel_ex makes as it ends a
+ *    pending attempt, whenever the removal would have to wait for work of that
+ *    type, which may need that thread. Signal your main thread instead.
  *  - Every callback must RETURN normally: no longjmp, C++ exception or thread exit
  *    out of one. The engine marks the thread as inside the callback until it
  *    returns, so a thread that escapes one is refused gptps_shutdown and gptps_step
  *    from then on - and so is a later thread the OS gives the same id. The marks
  *    are bounded: with more than 1024 threads inside such callbacks at once (or
  *    escaped from one), or with no memory for a mark, a callback runs unmarked, and
- *    a gptps_shutdown or gptps_step from it is not refused.
+ *    a gptps_shutdown or gptps_step from it - or a gptps_unregister_task from the
+ *    callback of a pending attempt ending on a host thread - is not refused.
  *  - FORK: an engine must not be used in a child of fork(). Its mutex may be held
  *    by a thread that did not survive, so the child would deadlock; every entry
  *    point therefore returns GPTPS_E_SHUTDOWN on an engine created before the
@@ -1176,6 +1178,10 @@ GPTPS_API gptps_status gptps_clone_task(gptps *e, const char *src_name, const ch
  * ended - a task body removing a different type whose work runs on other workers -
  * because two such waits can wait on each other. A removal with nothing to wait for
  * - an idle type, or a CANCEL of work that is only queued - still completes there.
+ * The same goes for a thread of yours inside the event callback that gptps_complete,
+ * gptps_cancel or gptps_cancel_ex makes as it ends a pending attempt (ABI 2.12): that
+ * attempt is in flight until the callback returns. From any other callback on a thread
+ * of yours - the QUEUED of a gptps_submit, say - a removal waits as usual.
  * To remove a busy type from a callback, signal a thread of your own to do it.
  *
  * THREADED mode blocks until the drain/cancel completes. DRAIN waits for queued +
@@ -1483,7 +1489,8 @@ GPTPS_API gptps_status gptps_step(gptps *e, size_t *out_ran);
  * between steps (a tickless RTOS, an event loop with a timer) instead of polling.
  * *out_ms receives how many ms from now:
  *   0                 step now: work was submitted, completed (gptps_complete),
- *                     cancelled or resumed, a budget was raised, or something admitted
+ *                     cancelled or resumed, a budget was raised, a type was removed
+ *                     with GPTPS_REMOVE_CANCEL, or something admitted
  *                     is still waiting to run, since the last step;
  *   n                 nothing is due before n ms: the earliest of a start time
  *                     (GPTPS_SUBMIT_NOT_BEFORE), a retry backoff, a constraint DEFER,

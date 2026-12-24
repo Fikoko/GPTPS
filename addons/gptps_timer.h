@@ -220,7 +220,23 @@ gptps_status gptps_timer_add_interval(gptps_timer *tm, const gptps_timer_job *jo
  * each - a host that wants it adds one schedule per offset period, or converts.
  * Wall-clock steps are followed: each release is mapped onto the monotonic clock when
  * it is next looked at, and the timer re-maps every cron schedule when the wall clock
- * moves against the monotonic one by more than a second.
+ * has moved against the monotonic one by more than a second, in one step or in several.
+ *   Set forward  the releases passed over are late ones: see MISFIRES above.
+ *   Set back     the next release is again the first match after the wall clock, so a
+ *                schedule goes on at once however far the clock went back. Releases
+ *                that have run and now lie ahead again are repeated, unless the clock
+ *                is behind the latest of them by no more than the schedule's own period
+ *                (the gap to the match after it) and no more than 3 hours: then that
+ *                one and those before it are not. (For one submitted ahead, how far the
+ *                clock is behind its submit is what counts.) So a job of 02:30 daily
+ *                that has run does not run again when the clock goes from 02:45 to
+ *                02:15, but does when it goes back 5 hours; one of every minute, set
+ *                back an hour, goes on every minute. An occurrence already submitted
+ *                keeps its start.
+ * The timer sees a step when it next looks at the clocks: the timer thread does within
+ * GPTPS_TIMER_MAX_SLEEP_MS, a MANUAL host when it calls gptps_timer_tick or
+ * gptps_timer_next_ms - one with cron schedules should look that often too, not sleep a
+ * long next_ms whole: a release between a step back and a later look than that is lost.
  * Returns as gptps_timer_add_interval, with GPTPS_E_INVAL for a spec outside the
  * subset or longer than GPTPS_TIMER_CRON_MAX. */
 gptps_status gptps_timer_add_cron(gptps_timer *tm, const gptps_timer_job *job,

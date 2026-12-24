@@ -30,9 +30,17 @@
  *   no such lock is needed, because rows are made by whichever event arrives first, and
  *   a row's state is never moved BACKWARDS by a late one: a QUEUED that arrives after
  *   STARTED only fills in the queue time, a RETRIED that arrives after the cancel that
- *   ended the item changes nothing, and an ended row stays ended - except that a
- *   GPTPS_TASK_SERVICE handle, which ends once per run, goes back to RUNNING when its
- *   next run starts. Install the ledger before you submit, as for any observer.
+ *   ended the item changes nothing, and an ended row stays ended. Install the ledger
+ *   before you submit, as for any observer.
+ *
+ * SERVICES
+ *   A GPTPS_TASK_SERVICE handle is a supervised lifetime: a run that returns GPTPS_OK
+ *   emits a FINISHED and the engine starts another after its backoff. Between runs the
+ *   row is WAITING, and live - cancel_where selects it, and eviction spares it as it
+ *   does other live rows - until the service is stopped: CANCELLED then, by the FAILED /
+ *   GPTPS_E_CANCELLED its stop produces. With GPTPS_TASK_RETIRE_ON_OK a FINISHED does
+ *   end the handle, and the row. (A run that ends OK while its type is being unregistered
+ *   can show FINISHED until that stop's event arrives.)
  *
  * BOUNDED, AND THE EVICTION ORDER IS THE CONTRACT
  *   `capacity` rows, all allocated at install; nothing is allocated per event. When a
@@ -52,8 +60,10 @@
  *
  * COSTS
  *   Every event, get and the late-event check: O(1) expected (an open-addressed index by
- *   handle). find, count and cancel_where: O(rows held) - they visit every row once,
- *   live rows first, oldest first, then ended rows in the order they ended.
+ *   handle); a FINISHED also looks its type's flags up (gptps_task_flags, one engine
+ *   lock) to tell a service's run from an item's end. find, count and cancel_where:
+ *   O(rows held) - they visit every row once, live rows first, oldest first, then ended
+ *   rows in the order they ended.
  *
  * THREADS
  *   Every call may be made from any thread, including an event callback or a task body,
@@ -78,8 +88,9 @@ typedef enum {
     GPTPS_LEDGER_QUEUED = 1,      /* submitted, no run started yet */
     GPTPS_LEDGER_RUNNING,         /* a run started and has not ended */
     GPTPS_LEDGER_WAITING,         /* a run ended without ending the handle: a failed
-                                   * attempt before its retry or requeue, or a snooze
-                                   * or preempt (GPTPS_EV_SNOOZED) */
+                                   * attempt before its retry or requeue, a snooze or
+                                   * preempt (GPTPS_EV_SNOOZED), or a service between
+                                   * two runs */
     /* ended - gptps_ledger_ended() is true from here on */
     GPTPS_LEDGER_FINISHED,        /* GPTPS_EV_FINISHED */
     GPTPS_LEDGER_CANCELLED,       /* GPTPS_EV_FAILED carrying GPTPS_E_CANCELLED */

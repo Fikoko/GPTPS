@@ -170,7 +170,7 @@ install, or grows them only outside the event path, as its header states.
 | sched: shed-late | deny work that is already late | O(1), with a lock taken only on the deny path | O(1) | optimal |
 | pool: route, cancel | shard selection and cancel without a table | O(1); the shard index is packed into the handle | O(1) time and O(1) space per item | optimal |
 | balance: queue, cancel | late-binding join-shortest-queue | indexed binary heap: O(log n) push, pop and cancel; the heap and its tables shrink below a quarter full | O(log n) | **fixed (2.12)**: cancel was lazy, and payloads stayed until a pop |
-| balance: shard choice | least loaded with room | O(shards) scan of a contiguous array | O(log shards) with a heap | constant-factor: shard counts are small |
+| balance: shard choice | least loaded with room | O(shards) scan of a contiguous array | O(log shards) with a heap | constant-factor: shard counts are small. A submit into an empty router also reads the counts of each full shard, O(1) each |
 | balance: submit-time check | is the type valid on shard 0 | one `gptps_task_lookup` (one lock) | one lock | **fixed (2.12)**: it was two locks |
 | orch: terminal event | release the gates waiting on a handle | reverse index: O(1 + k), k being the gates touched | O(1 + k) | **fixed (2.12)**: it walked every gate, O(G·deps) per event (`tests/test_orch_perf.c`) |
 | orch: remembered ends | answer dependencies on handles that already ended | a bounded set (`done_cap`, `gptps_orch_prune`) that keeps how each handle ended | O(in flight) with a high-water mark plus an in-flight set | accepted gap: the smaller form forgets how a handle ended, which the trigger rules need |

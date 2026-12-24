@@ -32,6 +32,11 @@
  *     grid says (the heap orders them right);
  *  9) cron on a fake wall clock: on time, then a wall-clock jump of an hour is noticed
  *     and coalesced;
+ * 9b) the wall clock set back: by hours or years, a schedule goes on at the next match of
+ *     the new time; by minutes, a release that ran is not repeated; small steps add up,
+ *     both ways; a step seen while a tick is submitting is not lost;
+ * 9c) MISFIRE_SKIP with more missed cron releases than are counted still runs the latest
+ *     one when that is within its grace;
  * 10) complexity gate: an idle tick is O(1) in the number of schedules (shape, not a
  *     rate): 256x the schedules may not cost 8x per tick.
  * Every handle the timer submits reaches exactly one terminal event (checked at the end
@@ -924,6 +929,217 @@ static void case_cron_timer(void)
     gptps_timer_close(tm);
 }
 
+/* ---- 9b: the wall clock set back ---- */
+static void both(int64_t ms) { g_mono += (uint64_t)ms; g_wall += ms; }
+
+/* minute by minute for n minutes; how many occurrences were submitted */
+static int minutes(gptps *e, gptps_timer *tm, gptps_timer_id id, int n)
+{
+    uint64_t f0 = info_of(tm, id).fired;
+    while (n-- > 0) { both(MIN_MS); pump(e, tm); }
+    return (int)(info_of(tm, id).fired - f0);
+}
+
+static gptps_timer    *g_step_tm;          /* the QUEUED callback sets the clock back, once */
+static gptps_timer_id  g_step_id;
+static void step_in_submit(const gptps_event *ev, void *u)
+{
+    uint64_t nx;
+    (void)u;
+    if (ev->kind != GPTPS_EV_QUEUED || !g_step_tm) return;
+    g_wall -= 30 * DAY_MS;
+    CHECK(gptps_timer_next_ms(g_step_tm, &nx) == GPTPS_OK);   /* sees the step, mid-tick */
+    g_step_tm = NULL;
+}
+
+static void case_cron_back(void)
+{
+    /* every minute, 10 runs, then back by `back`: it goes on every minute */
+    static const int64_t back[] = { 3 * MIN_MS, HOUR_MS, 3 * HOUR_MS, 2000000 * MIN_MS };
+    const int64_t day = ymd(2026, 12, 20) * DAY_MS;
+    gptps *e = open_manual();
+    gptps_timer *tm, *first;
+    gptps_timer_job j;
+    gptps_timer_id id, id2;
+    gptps_timer_info in;
+    uint64_t f0;
+    size_t i;
+    int k;
+    CHECK(e != NULL);
+    if (!e) return;
+    g_mono = 50000000; g_wall = day;
+    tm = fake_timer(e, 4);
+    job_init(&j, GPTPS_TIMER_OVERLAP_ALLOW, GPTPS_TIMER_MISFIRE_COALESCE);
+    for (i = 0; i < sizeof back / sizeof back[0]; ++i) {
+        g_wall = day + 12 * HOUR_MS + 30500;
+        CHECK(gptps_timer_add_cron(tm, &j, "* * * * *", 0, &id) == GPTPS_OK);
+        pump(e, tm);                               /* sees this loop's own setting */
+        CHECK(minutes(e, tm, id, 10) == 10);
+        g_wall -= back[i];
+        pump(e, tm);                               /* the look that sees the step */
+        CHECK(minutes(e, tm, id, 10) == 10);
+        in = info_of(tm, id);
+        CHECK(in.next_wall_ms > g_wall && in.next_wall_ms <= g_wall + MIN_MS);
+        CHECK(in.missed == 0);
+        /* less than its period: the minute that ran is not run again */
+        g_wall -= 40000;                           /* hh:mm:30.5 -> the minute before :50.5 */
+        pump(e, tm);
+        CHECK(minutes(e, tm, id, 1) == 0);
+        CHECK(minutes(e, tm, id, 5) == 5);
+        CHECK(gptps_timer_remove(tm, id) == GPTPS_OK);
+    }
+    /* never run: a clock booted ahead, corrected before the first release */
+    g_wall = day + 400 * DAY_MS;
+    CHECK(gptps_timer_add_cron(tm, &j, "30 2 * * *", 0, &id) == GPTPS_OK);
+    g_wall = day;
+    pump(e, tm);
+    CHECK(info_of(tm, id).next_wall_ms == day + 2 * HOUR_MS + 30 * MIN_MS);
+    CHECK(gptps_timer_remove(tm, id) == GPTPS_OK);
+    /* daily at 02:30, run, back half an hour: once. Back 5 hours: repeated, even when a
+     * further small step comes after. */
+    g_wall = day + 2 * HOUR_MS + 15 * MIN_MS;
+    CHECK(gptps_timer_add_cron(tm, &j, "30 2 * * *", 0, &id) == GPTPS_OK);
+    CHECK(minutes(e, tm, id, 30) == 1);
+    g_wall -= 30 * MIN_MS;                         /* 02:45 -> 02:15 */
+    CHECK(minutes(e, tm, id, 60) == 0);
+    CHECK(info_of(tm, id).next_wall_ms == day + DAY_MS + 2 * HOUR_MS + 30 * MIN_MS);
+    g_wall -= 5 * HOUR_MS;                         /* 03:15 -> 22:15 the day before */
+    CHECK(minutes(e, tm, id, 180) == 0);           /* 01:15 */
+    g_wall -= 5000;
+    CHECK(minutes(e, tm, id, 120) == 1);           /* 02:30 again */
+    CHECK(gptps_timer_remove(tm, id) == GPTPS_OK);
+    /* the clock goes back to just before the release, which passes before the next look:
+     * late, not lost */
+    g_wall = day + 12 * HOUR_MS;
+    CHECK(gptps_timer_add_cron(tm, &j, "30 2 * * *", 0, &id) == GPTPS_OK);
+    pump(e, tm);
+    g_wall = day + 2 * HOUR_MS + 30 * MIN_MS - 300;
+    both(800);
+    pump(e, tm);
+    CHECK(info_of(tm, id).fired == 1);
+    CHECK(gptps_timer_remove(tm, id) == GPTPS_OK);
+    /* already due when a small step is seen, and still due after it: late, not lost */
+    g_wall = day + 2 * HOUR_MS + 29 * MIN_MS;
+    CHECK(gptps_timer_add_cron(tm, &j, "30 2 * * *", 0, &id) == GPTPS_OK);
+    pump(e, tm);
+    both(MIN_MS + 20000);
+    g_wall -= 5000;
+    pump(e, tm);
+    CHECK(info_of(tm, id).fired == 1);
+    CHECK(gptps_timer_remove(tm, id) == GPTPS_OK);
+    /* a step back nobody looked at before the add: a release from before the add is not
+     * the new schedule's to run late */
+    g_wall = day + 12 * HOUR_MS + 4100;
+    CHECK(gptps_timer_add_cron(tm, &j, "0 0 1 1 *", 0, &id2) == GPTPS_OK);
+    pump(e, tm);
+    both(900);
+    g_wall -= 4900;                                /* 12:00:05 -> 12:00:00.1 */
+    CHECK(gptps_timer_add_cron(tm, &j, "0 12 * * *", 0, &id) == GPTPS_OK);
+    both(10);
+    pump(e, tm);
+    CHECK(info_of(tm, id).fired == 0);
+    CHECK(info_of(tm, id).next_wall_ms == day + DAY_MS + 12 * HOUR_MS);
+    CHECK(gptps_timer_remove(tm, id) == GPTPS_OK);
+    CHECK(gptps_timer_remove(tm, id2) == GPTPS_OK);
+    /* a long lead is not a step: submitted 4 hours ahead, then 5 s back, once only */
+    {
+        gptps_timer *tl;
+        gptps_timer_config c;
+        memset(&c, 0, sizeof c); c.struct_size = sizeof c;
+        c.lead_ms = 4 * (uint64_t)HOUR_MS; c.mono_ms = fake_mono; c.wall_ms = fake_wall;
+        g_wall = day + 23 * HOUR_MS;
+        tl = gptps_timer_create(e, &c);
+        CHECK(tl != NULL);
+        CHECK(gptps_timer_add_cron(tl, &j, "30 2 * * *", 0, &id) == GPTPS_OK);
+        pump(e, tl);
+        CHECK(info_of(tl, id).fired == 1);
+        both(10000); g_wall -= 15000;
+        pump(e, tl);
+        CHECK(info_of(tl, id).next_wall_ms == day + 2 * DAY_MS + 2 * HOUR_MS + 30 * MIN_MS);
+        CHECK(minutes(e, tl, id, 300) == 0);
+        gptps_timer_stop(tl, GPTPS_TIMER_STOP_CANCEL);
+        first = tl;
+    }
+    /* steps under a second add up. Forward: 20 of 900 ms do not make the job late; back:
+     * 100 of them are a step of 90 s, and the next release is still a minute's. */
+    j.misfire = GPTPS_TIMER_MISFIRE_SKIP;
+    g_wall = day;
+    CHECK(gptps_timer_add_cron(tm, &j, "0 1 * * *", 0, &id) == GPTPS_OK);
+    for (k = 0; k < 20; ++k) { both(MIN_MS); g_wall += 900; pump(e, tm); }
+    for (k = 0; k < 3600 && !info_of(tm, id).fired && !info_of(tm, id).missed; ++k) {
+        uint64_t nx;
+        CHECK(gptps_timer_next_ms(tm, &nx) == GPTPS_OK);
+        both(nx < 1000 ? (int64_t)nx : 1000);
+        pump(e, tm);
+    }
+    in = info_of(tm, id);
+    CHECK(in.fired == 1 && in.missed == 0 && in.misfires == 0);
+    CHECK(g_wall >= day + HOUR_MS && g_wall <= day + HOUR_MS + 1000);
+    for (k = 0; k < 100; ++k) { g_wall -= 900; pump(e, tm); }
+    CHECK(info_of(tm, id).fired == 1);             /* 01:00 is not run twice */
+    CHECK(gptps_timer_remove(tm, id) == GPTPS_OK);
+    /* Two due in one tick; the first one's submit sees the clock go back a month. The
+     * second, popped but not yet decided, must follow it too. */
+    j.misfire = GPTPS_TIMER_MISFIRE_COALESCE;
+    g_wall = day + 59000;
+    CHECK(gptps_timer_add_cron(tm, &j, "* * * * *", 0, &id) == GPTPS_OK);
+    CHECK(gptps_timer_add_cron(tm, &j, "* * * * *", 0, &id2) == GPTPS_OK);
+    CHECK(gptps_timer_tick(tm, NULL) == GPTPS_OK);
+    both(1000);
+    gptps_set_event_cb(e, step_in_submit, NULL);
+    g_step_tm = tm; g_step_id = id2;
+    CHECK(gptps_timer_tick(tm, NULL) == GPTPS_OK);
+    CHECK(g_step_tm == NULL);
+    f0 = info_of(tm, g_step_id).fired;
+    both(MIN_MS); CHECK(gptps_timer_tick(tm, NULL) == GPTPS_OK);
+    both(MIN_MS); CHECK(gptps_timer_tick(tm, NULL) == GPTPS_OK);
+    CHECK(info_of(tm, g_step_id).fired >= f0 + 1);
+    CHECK(info_of(tm, id).next_wall_ms <= g_wall + MIN_MS);
+    CHECK(info_of(tm, id2).next_wall_ms <= g_wall + MIN_MS);
+    gptps_timer_stop(tm, 0);
+    gptps_shutdown(e);
+    gptps_timer_close(first);
+    gptps_timer_close(tm);
+}
+
+/* ---- 9c: more missed cron releases than are counted ---- */
+static void case_cron_cap(void)
+{
+    static const int gap[] = { 1000, 1030, 5000 };   /* minutes asleep; 1024 are counted */
+    size_t i;
+    for (i = 0; i < sizeof gap / sizeof gap[0]; ++i) {
+        gptps *e = open_manual();
+        gptps_timer *tm;
+        gptps_timer_job j;
+        gptps_timer_id id;
+        gptps_timer_info in;
+        CHECK(e != NULL);
+        if (!e) return;
+        g_mono = 60000000; g_wall = ymd(2026, 12, 20) * DAY_MS + 30000;
+        tm = fake_timer(e, 1);
+        job_init(&j, GPTPS_TIMER_OVERLAP_ALLOW, GPTPS_TIMER_MISFIRE_SKIP);
+        j.misfire_grace_ms = 60000;
+        CHECK(gptps_timer_add_cron(tm, &j, "* * * * *", 0, &id) == GPTPS_OK);
+        both(gap[i] * MIN_MS);
+        pump(e, tm);
+        in = info_of(tm, id);
+        CHECK(in.fired == 1 && in.misfires == 1);
+        CHECK(in.missed == (uint64_t)(gap[i] < 1024 ? gap[i] : 1024) - 1);
+        CHECK(in.next_wall_ms == g_wall + 30000);
+        /* and none when the latest one is past the grace */
+        CHECK(gptps_timer_remove(tm, id) == GPTPS_OK);
+        CHECK(gptps_timer_add_cron(tm, &j, "0-29 * * * *", 0, &id) == GPTPS_OK);
+        both(100 * HOUR_MS);
+        both((45 * MIN_MS - g_wall % HOUR_MS + HOUR_MS) % HOUR_MS);     /* hh:45 */
+        pump(e, tm);
+        CHECK(info_of(tm, id).fired == 0);
+        gptps_timer_stop(tm, 0);
+        gptps_shutdown(e);
+        CHECK(all_terminal_once());
+        gptps_timer_close(tm);
+    }
+}
+
 /* ---- 10: complexity gate ---- */
 static double idle_tick_ns(size_t S)
 {
@@ -985,6 +1201,8 @@ int main(int argc, char **argv)
     case_table();
     case_many();
     case_cron_timer();
+    case_cron_back();
+    case_cron_cap();
     if (fails) { printf("test_timer: %d failure(s)\n", fails); return 1; }
     printf("test_timer: OK\n");
     return 0;

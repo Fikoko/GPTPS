@@ -16,12 +16,21 @@
  * On a worker:
  *   - a task body removing its own type ("self")          CANCEL, DRAIN -> E_BUSY
  *   - a FINISHED callback removing its own type ("fin")   CANCEL, DRAIN -> E_BUSY
+ * On a thread of our own, inside the callback of a pending attempt it is ending -
+ * the FINISHED of gptps_complete, the FAILED of gptps_cancel, the SNOOZED of
+ * gptps_cancel_ex:
+ *   - its own type ("pend")                  CANCEL, DRAIN -> E_BUSY, type untouched
+ *   - another type with work in flight       CANCEL -> E_BUSY
+ *   - an idle type                           CANCEL -> OK
+ * but inside a QUEUED callback, which holds no work up, a DRAIN still waits -> OK; and
+ * so does a CANCEL on another thread, while the callback is still running -> OK.
  * Then, from a thread of our own, every removal goes through.
  *
  * Before the fix this test does not fail, it hangs; the CTest TIMEOUT is its verdict.
  * Headless / portable.
  */
 #include "gptps.h"
+#include "gptps_hal.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -105,9 +114,53 @@ static void on_retried(void)          /* on the dispatcher, which admits nothing
     put(&cb_done, 1);
 }
 
+/* --- on a host thread, inside the callback of a pending attempt it is ending --- */
+static gptps_completion p_tok;
+static int p_ready, p_arm, p_calls;
+static int st_p_cancel, st_p_drain, st_p_other, st_p_idle, p_exists;
+static int st_queued_drain, st_other_thread, other_done, other_waited;
+static gptps_thread *p_remover;
+
+static gptps_status task_pend(gptps_ctx *c, void *u)
+{
+    (void)u;
+    if (gptps_complete_later(c, &p_tok) != GPTPS_OK) return GPTPS_E_TASK;
+    put(&p_ready, 1);
+    return GPTPS_PENDING;
+}
+static void *remover(void *arg)
+{
+    (void)arg;
+    put(&st_other_thread, (int)gptps_unregister_task(eng, "pend", GPTPS_REMOVE_CANCEL));
+    put(&other_done, 1);
+    return NULL;
+}
+static void on_pend_end(void)
+{
+    if (get(&p_arm) == 1) {                      /* remove from in here */
+        put(&st_p_cancel, (int)gptps_unregister_task(eng, "pend", GPTPS_REMOVE_CANCEL));
+        put(&st_p_drain,  (int)gptps_unregister_task(eng, "pend", GPTPS_REMOVE_DRAIN));
+        put(&st_p_other,  (int)gptps_unregister_task(eng, "blk", GPTPS_REMOVE_CANCEL));
+        put(&st_p_idle,   (int)gptps_unregister_task(eng, "idle2", GPTPS_REMOVE_CANCEL));
+        put(&p_exists, gptps_task_exists(eng, "pend") && gptps_task_exists(eng, "blk"));
+    } else {                                     /* hold on while another thread removes it */
+        uint64_t t0 = gptps_now_ms(NULL);
+        p_remover = gptps_thread_start(remover, NULL);
+        while (gptps_task_exists(eng, "pend") && gptps_now_ms(NULL) - t0 < 5000) { }
+        spin_ms(50);                             /* a removal that did not wait shows here */
+        put(&other_waited, !gptps_task_exists(eng, "pend") && !get(&other_done));
+    }
+    bump(&p_calls);
+}
+
 static void on_event(const gptps_event *ev, void *ud)
 {
     (void)ud;
+    if (strcmp(ev->task_name, "pend") == 0 && get(&p_arm) &&
+        (ev->kind == GPTPS_EV_FINISHED || ev->kind == GPTPS_EV_FAILED || ev->kind == GPTPS_EV_SNOOZED))
+        on_pend_end();
+    if (ev->kind == GPTPS_EV_QUEUED && strcmp(ev->task_name, "drainq") == 0)
+        put(&st_queued_drain, (int)gptps_unregister_task(eng, "drainq", GPTPS_REMOVE_DRAIN));
     if (ev->kind == GPTPS_EV_FAILED && ev->status == GPTPS_E_CANCELLED &&
         strcmp(ev->task_name, "q") == 0) bump(&q_terminal);
     if (ev->kind == GPTPS_EV_FINISHED && strcmp(ev->task_name, "fin") == 0) {   /* a worker */
@@ -126,6 +179,66 @@ static void reg(const char *name, gptps_run_fn fn, uint32_t retries)
     d.default_policy.struct_size = sizeof d.default_policy;
     d.default_policy.max_retries = retries;
     CHECK(gptps_register_task(eng, &d) == GPTPS_OK);
+}
+
+/* One "pend" attempt, parked on its token. 1 once a completion of it would be taken:
+ * its body has returned, so what ends it does so on the calling thread. */
+static int park(gptps_handle *h)
+{
+    gptps_item_phase ph;
+    uint64_t t0 = gptps_now_ms(NULL);
+    put(&p_ready, 0);
+    if (gptps_submit(eng, "pend", NULL, 0, h) != GPTPS_OK || !wait_flag(&p_ready)) return 0;
+    while (gptps_now_ms(NULL) - t0 < 5000)
+        if (gptps_item_state(eng, *h, &ph, NULL) == GPTPS_OK && ph == GPTPS_ITEM_PENDING) return 1;
+    return 0;
+}
+
+/* "blk" is running throughout. how: 0 complete, 1 cancel, 2 preempt. */
+static void end_and_remove(int how)
+{
+    gptps_handle h = 0;
+    reg("idle2", task_nop, 0);
+    CHECK(park(&h));
+    put(&p_calls, 0); put(&p_exists, 0);
+    put(&st_p_cancel, -1); put(&st_p_drain, -1); put(&st_p_other, -1); put(&st_p_idle, -1);
+    put(&p_arm, 1);
+    if (how == 0)      CHECK(gptps_complete(eng, p_tok, GPTPS_OK, NULL, 0) == GPTPS_OK);
+    else if (how == 1) CHECK(gptps_cancel(eng, h) == GPTPS_OK);
+    else               CHECK(gptps_cancel_ex(eng, h, GPTPS_CANCEL_REQUEUE) == GPTPS_OK);
+    put(&p_arm, 0);
+    CHECK(get(&p_calls) == 1);                   /* on this thread, before it returned */
+    CHECK(get(&st_p_cancel) == GPTPS_E_BUSY && get(&st_p_drain) == GPTPS_E_BUSY);
+    CHECK(get(&st_p_other) == GPTPS_E_BUSY);
+    CHECK(get(&st_p_idle) == GPTPS_OK && gptps_task_exists(eng, "idle2") == 0);
+    CHECK(get(&p_exists) == 1);
+    /* out of the callback the same thread may wait, and the refusals left the type whole */
+    CHECK(gptps_unregister_task(eng, "pend", GPTPS_REMOVE_CANCEL) == GPTPS_OK);
+    reg("pend", task_pend, 0);
+}
+
+static void host_thread_cases(void)
+{
+    gptps_handle h = 0;
+    reg("pend", task_pend, 0);
+    end_and_remove(0);
+    end_and_remove(1);
+    end_and_remove(2);
+
+    /* not a callback of an attempt ending: the removal waits for the work, and returns */
+    reg("drainq", task_nop, 0);
+    CHECK(gptps_submit(eng, "drainq", NULL, 0, &h) == GPTPS_OK);
+    CHECK(get(&st_queued_drain) == GPTPS_OK && gptps_task_exists(eng, "drainq") == 0);
+
+    /* an unrelated thread is not refused: it waits for the callback, then succeeds */
+    CHECK(park(&h));
+    put(&p_calls, 0); put(&st_other_thread, -1); put(&p_arm, 2);
+    CHECK(gptps_complete(eng, p_tok, GPTPS_OK, NULL, 0) == GPTPS_OK);
+    CHECK(get(&p_calls) == 1 && p_remover != NULL);
+    if (p_remover) gptps_thread_join(p_remover);
+    CHECK(get(&other_waited) == 1 && get(&st_other_thread) == GPTPS_OK);
+    CHECK(gptps_task_exists(eng, "pend") == 0);
+    put(&p_arm, 0);
 }
 
 int main(void)
@@ -173,6 +286,9 @@ int main(void)
     CHECK(wait_flag(&fin_done));
     CHECK(get(&st_fin_cancel) == GPTPS_E_BUSY && get(&st_fin_drain) == GPTPS_E_BUSY);
     CHECK(gptps_task_exists(eng, "self") == 1 && gptps_task_exists(eng, "fin") == 1);
+
+    /* a thread of ours, ending a pending attempt ("blk" is still running) */
+    host_thread_cases();
 
     /* From a thread of our own, every removal goes through. */
     put(&go, 1);

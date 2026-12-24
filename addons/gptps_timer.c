@@ -44,13 +44,19 @@
 #define TM_LIMIT_MS          ((uint64_t)1 << 53)
 #define TM_NONE              UINT64_MAX
 #define TM_NPOS              ((size_t)-1)
-/* A wall clock that moved against the monotonic one by more than this re-maps every
- * cron schedule's next release. Less would re-map on ordinary NTP slewing jitter. */
+/* A wall clock that moved against the monotonic one by more than this, at once or bit
+ * by bit, re-maps every cron schedule's next release. Less would re-map on ordinary NTP
+ * slewing jitter. */
 #define TM_WALL_STEP_MS      1000
+/* How far behind a release that has run the wall clock may be set and that release still
+ * not be repeated (see cron_rebase). Three hours, as Vixie cron has it: past that it is a
+ * clock being corrected, not adjusted. */
+#define TM_WALL_BACK_MS      ((int64_t)3 * 3600000)
 /* A cron misfire counts the releases it missed by stepping through them, at most this
  * many per episode: past it the count saturates and the schedule jumps straight to
- * the first match after now. Counting a laptop's week asleep on "* * * * *" one minute
- * at a time would be 10080 steps for a number nobody needs exactly. */
+ * the latest one (by bisection) and on to the first match after now. Counting a
+ * laptop's week asleep on "* * * * *" one minute at a time would be 10080 steps for a
+ * number nobody needs exactly. */
 #define TM_CRON_COUNT_CAP    1024u
 /* Day steps a cron search may take. A spec that passed the parse's "some date
  * matches" check matches within 8 years (Feb 29 across a skipped leap year), which is
@@ -316,6 +322,9 @@ typedef struct {
     cron_spec            cron;                /* cron */
     int                  off_min;
     int64_t              next_wall;
+    int64_t              ran_wall;    /* latest release an occurrence stood for, if has_ran */
+    int64_t              ran_at;      /* and when it was submitted, if that was before it */
+    unsigned char        has_ran;
     uint64_t             ahead_r;     /* release of the last occurrence submitted ahead */
     gptps_handle         ahead_h;
     uint32_t             seq, out_seq;
@@ -351,7 +360,8 @@ struct gptps_timer {
     int64_t  (*wall_fn)(void *);
     void      *clock_user;
     size_t     ncron;
-    int64_t    wall_off;       /* wall - mono when cron keys were last mapped */
+    int64_t    off_lo, off_hi; /* wall - mono: the range the cron keys were mapped with */
+    uint64_t   looked;         /* when wall_check last compared the clocks (mono) */
     int        in_tick, kick, stop_req, stopped, thread_on, nwait;
     tm_thread  th;
 };
@@ -401,10 +411,15 @@ static uint64_t release_of(const sched *s, uint64_t now, int64_t wall)
 }
 
 /* When this schedule next needs a decision - the heap key. */
-static uint64_t key_of(const gptps_timer *tm, const sched *s, uint64_t now, int64_t wall)
+static uint64_t key_of(gptps_timer *tm, const sched *s, uint64_t now, int64_t wall)
 {
     uint64_t r, kn, kq = TM_NONE;
     if (!s->id || s->dying) return TM_NONE;
+    if (s->is_cron) {                   /* what wall_check measures a step from */
+        int64_t off = wall - (int64_t)now;
+        if (off < tm->off_lo) tm->off_lo = off;
+        if (off > tm->off_hi) tm->off_hi = off;
+    }
     if (s->held) kq = s->out_live ? TM_NONE : 0;  /* the observer clears out_live */
     r = release_of(s, now, wall);
     if (r == TM_NONE) return kq;
@@ -471,15 +486,51 @@ static void h_remove(gptps_timer *tm, uint32_t slot)
     h_down(tm, tm->s[tm->heap[i]].hpos);
 }
 
-/* A wall-clock step re-keys every cron schedule. Rare (a step of more than
- * TM_WALL_STEP_MS), and O(S log S) when it happens. */
+/* The wall clock went back: a cron schedule's next release is again the first match after
+ * the wall clock, not one computed from a time that has not come yet. A match that has run
+ * already is passed over if the clock is behind it (or behind its submit, for one
+ * submitted ahead: a long lead is not a step) by no more than the schedule's own
+ * period (the gap to the match after it) and TM_WALL_BACK_MS. The period is what bounds
+ * the silence: a flat limit would silence an every-minute schedule for all of it. `slack`
+ * is how long ago the clock may have gone back: a match since then is late, not lost. */
+static void cron_rebase(sched *s, int64_t wall, int64_t slack)
+{
+    int64_t nx, after = wall - slack;
+    if (!s->never && s->next_wall <= wall) return;      /* due before and after the step */
+    if (s->has_ran && s->ran_wall > after && s->ran_wall <= wall) {
+        after = s->ran_wall;
+    } else if (s->has_ran && s->ran_wall > wall) {
+        int64_t behind = s->ran_at - wall;
+        if (behind <= TM_WALL_BACK_MS &&
+            !cron_next_ms(&s->cron, s->off_min, s->ran_wall, &nx) && behind <= nx - s->ran_wall)
+            after = s->ran_wall;
+        else
+            s->has_ran = 0;             /* to be repeated: a later small step must not undo that */
+    }
+    s->never = (unsigned char)(cron_next_ms(&s->cron, s->off_min, after, &nx) != 0);
+    if (!s->never) s->next_wall = nx;
+}
+
+/* A wall-clock step re-keys every cron schedule, and one back recomputes their next
+ * releases first. Rare (a step of more than TM_WALL_STEP_MS), and O(S log S) when it
+ * happens. The step is measured from every offset a key was mapped with, not from the
+ * last look, so small steps add up to one. */
 static void wall_check(gptps_timer *tm, uint64_t now, int64_t wall)
 {
-    int64_t off = wall - (int64_t)now, d;
+    int64_t off = wall - (int64_t)now;
     size_t  i;
-    d = off - tm->wall_off;
-    tm->wall_off = off;
-    if (!tm->ncron || (d <= TM_WALL_STEP_MS && d >= -TM_WALL_STEP_MS)) return;
+    int     back = tm->off_hi - off > TM_WALL_STEP_MS;
+    uint64_t slack = sat_sub(now, tm->looked);
+    tm->looked = now;
+    if (tm->ncron && !back && off - tm->off_lo <= TM_WALL_STEP_MS) return;
+    tm->off_lo = tm->off_hi = off;
+    if (!tm->ncron) return;
+    /* Every live slot, not the heap: a schedule a tick has popped is in no heap, and
+     * that tick keys it from next_wall when it puts it back. */
+    for (i = 0; back && i < tm->cap; ++i)
+        if (tm->s[i].id && tm->s[i].is_cron)
+            cron_rebase(&tm->s[i], wall, slack > GPTPS_TIMER_MAX_SLEEP_MS
+                                         ? (int64_t)GPTPS_TIMER_MAX_SLEEP_MS : (int64_t)slack);
     for (i = 0; i < tm->hn; ++i) {
         sched *s = &tm->s[tm->heap[i]];
         if (s->is_cron) s->key = key_of(tm, s, now, wall);
@@ -599,7 +650,8 @@ gptps_timer *gptps_timer_create(gptps *e, const gptps_timer_config *cfg)
         tm->s[i].hpos = TM_NPOS;
     }
     tm->nfree = cap;
-    tm->wall_off = tm_wall(tm) - (int64_t)tm_mono(tm);
+    tm->looked = tm_mono(tm);
+    tm->off_lo = tm->off_hi = tm_wall(tm) - (int64_t)tm->looked;
     apx_mutex_init(&tm->mu);
     apx_cond_init(&tm->cv);
     if (gptps_register_observer(e, tm_obs, tm) != GPTPS_OK) {
@@ -669,6 +721,9 @@ static gptps_status add_common(gptps_timer *tm, const gptps_timer_job *job, int 
     s->last_status = GPTPS_OK;
     now = tm_mono(tm);
     wall = tm_wall(tm);
+    /* A step no look has seen yet is settled for the others first: seen later, it would
+     * be taken for one since this add, and a release from before the add for a late one. */
+    if (is_cron) wall_check(tm, now, wall);
     s->is_cron = (unsigned char)is_cron;
     if (is_cron) {
         s->cron = *cs;
@@ -746,6 +801,7 @@ gptps_status gptps_timer_remove(gptps_timer *tm, gptps_timer_id id)
 static int plan(gptps_timer *tm, sched *s, uint64_t now, int64_t wall, uint64_t *nb, uint64_t *rel)
 {
     uint64_t r, count, late_first, late_last;
+    int64_t  last = 0;                       /* cron: the latest release that is past */
     int      blocked = s->overlap != GPTPS_TIMER_OVERLAP_ALLOW && s->out_live;
     if (s->held && !s->out_live) {           /* QUEUE_ONE: the owed run, at once */
         s->held = 0;
@@ -757,6 +813,9 @@ static int plan(gptps_timer *tm, sched *s, uint64_t now, int64_t wall, uint64_t 
     if (r > now) {                           /* ahead of its release */
         if (sat_sub(r, tm->lead) > now || s->ahead_r > now || blocked) return 0;
         if (s->is_cron) {
+            s->ran_wall = s->next_wall;
+            s->ran_at = wall;
+            s->has_ran = 1;
             if (cron_next_ms(&s->cron, s->off_min, s->next_wall, &s->next_wall)) s->never = 1;
         } else {
             s->next_mono = sat_add(s->next_mono, s->period);
@@ -769,14 +828,24 @@ static int plan(gptps_timer *tm, sched *s, uint64_t now, int64_t wall, uint64_t 
      * occurrence, never one per release it missed. */
     late_first = now - r;
     if (s->is_cron) {
-        int64_t w = s->next_wall, last = w;
+        int64_t w = s->next_wall;
+        last = w;
         count = 0;
         while (w <= wall && count < TM_CRON_COUNT_CAP) {
             last = w;
             count += 1;
             if (cron_next_ms(&s->cron, s->off_min, w, &w)) { s->never = 1; break; }
         }
-        if (!s->never && w <= wall && cron_next_ms(&s->cron, s->off_min, wall, &w)) s->never = 1;
+        if (!s->never && w <= wall) {        /* the cap: the latest one, uncounted */
+            int64_t hi = wall, mid, m;       /* none is past hi and not after wall */
+            last = w;
+            while (hi - last >= 60000) {
+                mid = last + (hi - last) / 2;
+                if (!cron_next_ms(&s->cron, s->off_min, mid, &m) && m <= wall) last = m;
+                else hi = mid;
+            }
+            if (cron_next_ms(&s->cron, s->off_min, wall, &w)) s->never = 1;
+        }
         s->next_wall = w;
         late_last = (uint64_t)(wall - last);
     } else {
@@ -792,11 +861,12 @@ static int plan(gptps_timer *tm, sched *s, uint64_t now, int64_t wall, uint64_t 
         }
         s->missed += count - 1;              /* coalesced into the one run below */
     }
-    if (blocked) {
-        if (s->overlap == GPTPS_TIMER_OVERLAP_SKIP || s->held) s->skipped += 1;
-        else                                                   s->held = 1;
+    if (blocked && (s->overlap == GPTPS_TIMER_OVERLAP_SKIP || s->held)) {
+        s->skipped += 1;
         return 0;
     }
+    if (s->is_cron) { s->ran_wall = s->ran_at = last; s->has_ran = 1; }
+    if (blocked) { s->held = 1; return 0; }
     *nb = 0; *rel = now;
     return 1;
 }
@@ -934,8 +1004,8 @@ static void timer_main(gptps_timer *tm)
         apx_mutex_lock(&tm->mu);
         if (tm->stop_req) break;
         if (!tm->kick && next) {
-            /* Capped: the condvar's clock is the wall clock (addon_compat.h), and a
-             * cron schedule must notice a wall-clock step; both are bounded by this. */
+            /* Capped: the wait itself is on a clock nothing sets (addon_compat.h), but
+             * a cron schedule must notice a wall-clock step, and this bounds how late. */
             unsigned w = next > GPTPS_TIMER_MAX_SLEEP_MS ? GPTPS_TIMER_MAX_SLEEP_MS : (unsigned)next;
             tm->nwait += 1;
             (void)apx_cond_wait_ms(&tm->cv, &tm->mu, w);

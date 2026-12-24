@@ -15,6 +15,8 @@
  *      gptps_watchdog_beat) for longer than its interval finishes; one that goes
  *      silent is cancelled no sooner than its interval after its last beat; a type
  *      with interval 0 may be silent as long as it likes.
+ *   6) the wall clock set back an hour (POSIX): the thread still cancels a silent run,
+ *      since its timed wait is not on that clock.
  *
  * The intervals are long next to the gaps between beats (and, in 1 and 3, next to the
  * time between a beat and the tick that reads it): a run's thread can be stopped by
@@ -22,9 +24,30 @@
  * whose beats stall past its interval - so a short margin fails the test, not the
  * add-on.
  */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
 #include "gptps_watchdog.h"
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
+
+/* The clock an add-on's timed wait builds its deadline from, with the wall clock reading
+ * g_ahead_s ahead: what a deadline made just before the clock was set back that far is
+ * to the condvar. The add-on's source is compiled in, so its wait reads this one. */
+#if !defined(_WIN32)
+#  include <pthread.h>
+static int g_ahead_s;
+static int stepped_clock_gettime(clockid_t clk, struct timespec *ts)
+{
+    int rc = clock_gettime(clk, ts);
+    if (rc == 0 && clk == CLOCK_REALTIME) ts->tv_sec += __atomic_load_n(&g_ahead_s, __ATOMIC_SEQ_CST);
+    return rc;
+}
+#  define clock_gettime stepped_clock_gettime
+#  include "../addons/gptps_watchdog.c"
+#  undef clock_gettime
+#endif
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
@@ -161,7 +184,7 @@ int main(void)
     gptps *e;
     gptps_watchdog *wd;
     gptps_watchdog_config c;
-    gptps_watchdog_stats st;
+    gptps_watchdog_stats st = { 0 };
     gptps_handle h, h2, hq;
     size_t acted, n;
     uint64_t next;
@@ -307,6 +330,32 @@ int main(void)
         CHECK(gptps_shutdown(e) == GPTPS_OK);
         gptps_watchdog_close(wd);
     }
+
+#if !defined(_WIN32)
+    /* ===== 6) the wall clock set back an hour: the thread still wakes ===== */
+    {
+        gptps_handle hh;
+        uint64_t t0;
+        __atomic_store_n(&g_ahead_s, 3600, __ATOMIC_SEQ_CST);
+        (void)stepped_clock_gettime;     /* macOS waits relatively and may not call it */
+        e = open_engine(GPTPS_RUN_THREADED, 1); if (!e) return 1;
+        reg(e, "hang", hang_body);                /* gives up by itself after 10 s */
+        memset(&c, 0, sizeof c);
+        c.default_stale_ms = 400; c.period_ms = 10;
+        CHECK(gptps_watchdog_install(e, &c, &wd) == GPTPS_OK);
+        CHECK(gptps_set_task_dispatch_paused(e, "hang", 1) == GPTPS_OK);
+        hh = submit_tag(e, "hang", 0);
+        CHECK(gptps_set_task_dispatch_paused(e, "hang", 0) == GPTPS_OK);
+        t0 = gptps_now_ms(NULL);
+        while (__atomic_load_n(&g_end[slot_of(hh)], __ATOMIC_SEQ_CST) == 0
+               && gptps_now_ms(NULL) - t0 < 20000) { }
+        CHECK(g_end[slot_of(hh)] == 1 && g_st[slot_of(hh)] == GPTPS_E_CANCELLED);
+        gptps_watchdog_stop(wd);
+        CHECK(gptps_shutdown(e) == GPTPS_OK);
+        gptps_watchdog_close(wd);
+        __atomic_store_n(&g_ahead_s, 0, __ATOMIC_SEQ_CST);
+    }
+#endif
 
     if (fails) { printf("test_watchdog: %d failure(s)\n", fails); return 1; }
     printf("test_watchdog: OK\n");

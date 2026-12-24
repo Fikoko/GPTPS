@@ -17,6 +17,14 @@
  * An entry is SUBMITTING (reserved, its submit not yet returned), INFLIGHT (on a
  * handle chain), or RECENT (on the FIFO).
  *
+ * An INFLIGHT entry can outlive its item for as long as the terminal event takes to
+ * get here: the engine calls the host's event callback and every observer registered
+ * later first, and a submit made from one of those, or by a thread one of them woke,
+ * comes in that gap. find_settled closes it where the engine can say the item is gone;
+ * a FINISHED, or the FAILED of an attempt cancelled while it ran, is delivered before
+ * the engine lets go of its item, so for those the host passes the event on itself
+ * (gptps_dedup_on_event).
+ *
  * Lock order: dd->mu is a LEAF. It is never held across a call into the engine -
  * not gptps_submit (whose QUEUED runs every observer on this thread), not
  * gptps_item_state, not gptps_task_flags - so no engine lock or callback can ever be
@@ -264,6 +272,10 @@ static void end_entry(gptps_dedup *dd, uint32_t idx, gptps_event_kind kind,
 static void early_push(gptps_dedup *dd, const gptps_event *ev)
 {
     dd_early *s;
+    size_t i;
+    /* The host may have passed the same event on already (gptps_dedup_on_event). */
+    for (i = 0; i < dd->early_n; ++i)
+        if (dd->early[(dd->early_head + i) % DD_EARLY_CAP].h == ev->handle) return;
     if (dd->early_n == DD_EARLY_CAP) {          /* oldest out; dd_submit recovers it */
         dd->early_head = (dd->early_head + 1) % DD_EARLY_CAP;
         dd->early_n -= 1;
@@ -300,6 +312,19 @@ static void dd_obs(const gptps_event *ev, void *ud)
     idx = find_handle(dd, ev->handle);
     if (idx != DD_NIL) end_entry(dd, idx, ev->kind, ev->status, 1);
     else if (dd->nsubmitting) early_push(dd, ev);   /* maybe a submit's not yet returned */
+    apx_mutex_unlock(&dd->mu);
+}
+
+void gptps_dedup_on_event(gptps_dedup *dd, const gptps_event *ev)
+{
+    uint32_t idx;
+    if (!dd || !ev || !is_terminal(ev)) return;
+    apx_mutex_lock(&dd->mu);
+    idx = find_handle(dd, ev->handle);
+    if (idx != DD_NIL) end_entry(dd, idx, ev->kind, ev->status, 1);
+    /* Kept for a submit still out now, not when dd_obs sees it: the host may submit the
+     * key again before that, and would wait for that submit only to be given its item. */
+    else if (dd->nsubmitting) early_push(dd, ev);
     apx_mutex_unlock(&dd->mu);
 }
 
@@ -365,17 +390,36 @@ static gptps_status submit_engine(gptps_dedup *dd, const char *task, const void 
 
 /* Find the key's entry, waiting out another thread's submit of it. Returns the entry
  * (INFLIGHT or RECENT) or DD_NIL if the key is free; *busy is set if the wait ran out.
- * Caller holds mu, which this may release and retake while it waits. */
+ * Caller holds mu, which this may release and retake while it waits or asks the engine.
+ *   An INFLIGHT entry is answered only once the engine still holds its item: one it has
+ * let go of ended, with its event on the way here (see the top of the file). The key is
+ * freed as that event would free it: what the engine lets go of BEFORE it reports the
+ * end is a cancel, a dead letter or a drop, which leave nothing behind - unless
+ * REMEMBER_FAILED keeps them, and then the entry stays for the event that says how it
+ * ended; nothing is to be submitted either way. */
 static uint32_t find_settled(gptps_dedup *dd, int is_tag, const char *key, size_t klen,
                              uint64_t tag, uint32_t hash, int *busy)
 {
     uint64_t deadline = 0;
+    gptps_handle asked = 0;    /* the engine still holds this one, or it was just freed */
+    int remembers = dd->ttl != 0 && (dd->flags & GPTPS_DEDUP_REMEMBER_FAILED);
     *busy = 0;
     for (;;) {
         uint32_t idx;
         uint64_t now;
         purge_expired(dd, dd_now(dd));
         idx = find_key(dd, is_tag, key, klen, tag, hash);
+        if (idx != DD_NIL && dd->ent[idx].state == ST_INFLIGHT && !remembers &&
+            dd->ent[idx].h != asked) {
+            gptps_item_phase ph = GPTPS_ITEM_GONE;
+            gptps_status st;
+            asked = dd->ent[idx].h;
+            apx_mutex_unlock(&dd->mu);
+            st = gptps_item_state(dd->e, asked, &ph, NULL);
+            apx_mutex_lock(&dd->mu);
+            if (st == GPTPS_E_NOTFOUND && (idx = find_handle(dd, asked)) != DD_NIL) ent_free(dd, idx);
+            continue;                      /* look again: mu was released */
+        }
         if (idx == DD_NIL || dd->ent[idx].state != ST_SUBMITTING) return idx;
         /* Someone else is between reserving this key and hearing back from the engine;
          * their answer is ours. Real time, not dd->clock: this bounds a wait on a
@@ -436,8 +480,8 @@ static gptps_status dd_submit(gptps_dedup *dd, int is_tag, const char *key, size
     apx_mutex_unlock(&dd->mu);
 
     /* A service's handle ends once per run, so its key would be freed while the
-     * instance lives on. Asked here, not before the lookup, so a coalesced call costs
-     * no engine lock. */
+     * instance lives on. Asked here, not before the lookup: a coalesced call does not
+     * look at the type. */
     st = gptps_task_flags(dd->e, task, &fl);
     if (st == GPTPS_OK && (fl & GPTPS_TASK_SERVICE)) st = GPTPS_E_INVAL;
     if (st == GPTPS_OK) st = submit_engine(dd, task, payload, len, opts, &h);

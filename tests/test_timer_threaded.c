@@ -17,6 +17,8 @@
  *     time fits;
  *  3) stop joins the thread before gptps_shutdown, and every handle reaches exactly one
  *     terminal event.
+ *  4) the wall clock set back an hour (POSIX): an interval schedule keeps running, since
+ *     the thread's timed wait is not on that clock.
  * Timing bounds are loose on purpose: a loaded runner delays starts, which is allowed;
  * an early start never is.
  */
@@ -31,6 +33,23 @@
 #include <time.h>
 #if defined(_WIN32)
 #  include <windows.h>
+#endif
+
+/* The clock an add-on's timed wait builds its deadline from, with the wall clock reading
+ * g_ahead_s ahead: what a deadline made just before the clock was set back that far is
+ * to the condvar. The add-on's source is compiled in, so its wait reads this one. */
+#if !defined(_WIN32)
+#  include <pthread.h>
+static int g_ahead_s;
+static int stepped_clock_gettime(clockid_t clk, struct timespec *ts)
+{
+    int rc = clock_gettime(clk, ts);
+    if (rc == 0 && clk == CLOCK_REALTIME) ts->tv_sec += __atomic_load_n(&g_ahead_s, __ATOMIC_SEQ_CST);
+    return rc;
+}
+#  define clock_gettime stepped_clock_gettime
+#  include "../addons/gptps_timer.c"
+#  undef clock_gettime
 #endif
 
 static int fails = 0;
@@ -235,10 +254,45 @@ static void case_queue_one(void)
     gptps_timer_close(tm);
 }
 
+#if !defined(_WIN32)
+static void case_wall_back(void)
+{
+    gptps *e = open_threaded();
+    gptps_timer *tm;
+    gptps_timer_config c;
+    gptps_timer_job j;
+    gptps_timer_id id;
+    uint64_t tw;
+    CHECK(e != NULL);
+    if (!e) return;
+    __atomic_store_n(&g_ahead_s, 3600, __ATOMIC_SEQ_CST);
+    (void)stepped_clock_gettime;     /* macOS waits relatively and may not call it */
+    memset(&c, 0, sizeof c); c.struct_size = sizeof c;
+    c.lead_ms = GPTPS_TIMER_ZERO;       /* every release needs the thread awake */
+    tm = gptps_timer_create(e, &c);
+    CHECK(tm != NULL);
+    job_init(&j, GPTPS_TIMER_OVERLAP_ALLOW);
+    CHECK(gptps_timer_add_interval(tm, &j, 50, 50, &id) == GPTPS_OK);
+    CHECK(gptps_timer_start(tm) == GPTPS_OK);
+    tw = gptps_now_ms(NULL);
+    while (__atomic_load_n(&g_n, __ATOMIC_SEQ_CST) < 5 && gptps_now_ms(NULL) - tw < WAIT_MAX_MS)
+        sleep_ms(10);
+    CHECK(__atomic_load_n(&g_n, __ATOMIC_SEQ_CST) >= 5);
+    CHECK(gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL) == GPTPS_OK);
+    gptps_shutdown(e);
+    CHECK(g_queued == g_terminal);
+    gptps_timer_close(tm);
+    __atomic_store_n(&g_ahead_s, 0, __ATOMIC_SEQ_CST);
+}
+#endif
+
 int main(void)
 {
     case_interval();
     case_queue_one();
+#if !defined(_WIN32)
+    case_wall_back();
+#endif
     if (fails) { printf("test_timer_threaded: %d failure(s)\n", fails); return 1; }
     printf("test_timer_threaded: OK\n");
     return 0;

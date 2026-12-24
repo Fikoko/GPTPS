@@ -32,18 +32,34 @@
  * after its token was due begins the next interval there (3 a second starts 0, 334,
  * 668 ms ...: never early, at most one ms late per token); from a burst of 2 the
  * bucket carries the fraction and the long-run rate is the rule's exactly.
- *   A token taken for an item that then does not start is given back. That happens
- * when ANOTHER constraint defers or denies the same item after this one admitted it
- * (constraints are consulted in turn and an admit here is not the last word), or when
- * the item is cancelled or ends between admission and its start. The token is held
- * for the item by handle (a "charge") until it STARTS; if the item comes back to
- * admission before that, it is admitted on the token it already holds; if it ends
- * first (FINISHED, FAILED, DEAD_LETTERED, DROPPED with no STARTED before it), the
- * token goes back to its bucket - unless the bucket has been within one token of full
- * since it was taken: the refill, capped at the burst, has then already given it back,
- * and giving it back twice would let one start more than the limit. Such a token is
- * forfeited and counted (`forfeited`). So a deferring neighbour can delay a token's use
- * but never waste one the bucket was still short of, and the limit is never exceeded.
+ *   The bound is on the starts as they happen, not on the admissions. A token taken for
+ * an item that then does not start is given back. That happens when ANOTHER constraint
+ * defers or denies the same item (every constraint is asked, in either install order,
+ * and an admit here is not the last word), or when the item is cancelled or ends
+ * between admission and its start. The token is held for the item by handle (a
+ * "charge") until it STARTS. If the item ends first (FINISHED, FAILED, DEAD_LETTERED,
+ * DROPPED with no STARTED before it), the token goes back to its bucket - unless the
+ * bucket has been within one token of full since it was taken: the refill, capped at
+ * the burst, has then already given it back, and giving it back twice would let one
+ * start more than the limit. Such a token is forfeited and counted (`forfeited`). If
+ * the item comes back to admission first, the token goes back in the same way and the
+ * item needs one for that moment: tokens are not saved up for items another constraint
+ * holds back, so when it lets go - an outage ends, a quota opens - they start at the
+ * rule's rate, not all at once. A start later than its admission (MANUAL mode runs one
+ * body after another; a worker was slow to pick it up) counts from when it happened, for
+ * every admission after it. One made in between, while that start is still to come,
+ * cannot know of it, and the two can then start together: when a worker is held up
+ * between the two, or a MANUAL host waits before its next gptps_step with an item
+ * admitted at the end of the last one (step again while gptps_next_wake_ms says 0).
+ *   An item that another constraint holds back does not keep the tokens from the others
+ * of its key for long: once it has been held back for an interval (period / count) while
+ * another item waits for a token, it is asked again only after an eighth of the time it
+ * has been held back so far, at least an interval. So it costs the others a token or
+ * more, growing with the logarithm of the wait, and it may start that much later than
+ * the other constraint alone would have let it. With many items held back one by one
+ * (a deep backlog behind gptps_keyed, say) the starts can stay well under the rule's
+ * rate: this constraint cannot see that another one is about to defer. Prefer
+ * GPTPS_RATELIMIT_BOOK there: its line gives each item one turn.
  *
  * KEYS (gptps_ratelimit_config.key).
  *   GPTPS_RATELIMIT_KEY_TASK    one bucket per task type (the default).
@@ -65,9 +81,11 @@
  * the soonest bucket fills (fail closed: the limit is never exceeded, a new key just
  * waits); with GPTPS_RATELIMIT_FAIL_OPEN it is admitted without a limit instead. Each
  * overflow is counted (gptps_ratelimit_get_stats). At most max_charges tokens are
- * held for items not yet started; past that a token is taken without being held, and
+ * held for items not yet started (an item asked again and waiting without one still
+ * counts); past that a token is taken without being held, and
  * is lost if that item then does not start - the safe direction: the limit is kept,
- * a token is wasted - and counted as `untracked`.
+ * a token is wasted - and counted as `untracked` (such an item's start counts from its
+ * admission, however late it is, so size max_charges for the items that may be waiting).
  *
  * SETTINGS. The default rule is the "ratelimit.rate" and "ratelimit.burst" settings;
  * a task type's rule (KEY_TASK) is "tasks.<name>.ratelimit.rate" and
@@ -92,7 +110,12 @@
  * token is instead taken (booked) for the deferred item at the time it will be due,
  * and the item comes back exactly then: O(1) per token. The price is the order: among
  * items waiting on one key, the first deferred is the first served, whatever their
- * priority. A booked item that ends before its slot gives its token back only if no
+ * priority. The booking says when to come back; whether the item may start then is
+ * still the limit's to say. An item asked after its time (the engine was busy, a start
+ * before it was late) waits for the next token, or, when that is an interval or more
+ * away, goes to the end of the line (`late` counts both), so a line whose slots passed
+ * while every worker was busy is spread out again, not started at once.
+ *   A booked item that ends before its slot gives its token back only if no
  * later booking was made on that key (it is lost otherwise, and counted as
  * `forfeited`: giving it back could let two later items start inside one interval).
  * A deep backlog on one key is best kept short anyway: a type's max_queued
@@ -104,9 +127,9 @@
  * take one mutex of the add-on's, a LEAF - nothing is called while it is held - so it
  * works in MANUAL and THREADED mode alike. Rules may change at any time; a changed
  * rate applies to each bucket from its next use, keeping what it had used up
- * (rounded up to the new unit); a booking already made keeps its time, and an item
- * already deferred comes back at the time it was given - a faster rule does not
- * call it back early.
+ * (rounded up to the new unit); an item already deferred, booked or not, comes back at
+ * the time it was given - a faster rule does not call it back early, a slower one may
+ * then have it wait again.
  *
  * LIFETIME. Install at setup time, while the engine is quiescent, as the seams
  * require. Close AFTER gptps_shutdown: the engine calls into the add-on (and its
@@ -156,7 +179,7 @@ typedef struct {
     uint32_t               burst;         /* 0 = 1 */
     uint32_t               max_keys;      /* buckets at once; 0 = 1024, at most 1048576 */
     uint32_t               max_rules;     /* rules of own (per name / key); 0 = 64, at most 4096 */
-    uint32_t               max_charges;   /* tokens held for unstarted items; 0 = 1024, at most 1048576 */
+    uint32_t               max_charges;   /* unstarted items it holds tokens for; 0 = 1024, at most 1048576 */
     unsigned               flags;         /* GPTPS_RATELIMIT_FAIL_OPEN | GPTPS_RATELIMIT_BOOK */
 } gptps_ratelimit_config;
 
@@ -200,7 +223,10 @@ typedef struct {
     uint64_t overflowed;    /* admissions that found no free bucket (BOUNDED) */
     uint64_t untracked;     /* tokens taken without being held (BOUNDED) */
     uint32_t keys;          /* buckets in use now */
-    uint32_t charges;       /* tokens held for unstarted items now */
+    uint32_t charges;       /* unstarted items kept account of now: each holds a token, or gave
+                             * it back and waits for another (EXACT) */
+    uint64_t late;          /* DEFER answers to a booked item asked after its time, whose token
+                             * was not there any more (COST); not in `deferred` */
 } gptps_ratelimit_stats;
 
 /* Snapshot the counters. GPTPS_E_INVAL for NULL or a struct_size below this one. */

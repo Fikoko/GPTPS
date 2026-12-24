@@ -989,6 +989,98 @@ static void test_suspects_one_at_a_time(void)
     remove(JOURNAL_C);
 }
 
+/* A suspect that snoozes has had its turn: the next one goes at once, however often the
+ * snoozer runs again. It used to keep the turn for ever, so every other suspect stayed
+ * in the journal, unsubmitted. Then what a death would be laid at, with the snoozer in
+ * flight again beside the suspect on trial, and without it - read by opening a copy of
+ * the journal as it stands, which is what a process killed there would leave. */
+static gptps_completion g_tok[2];                  /* [0] the poller's, [1] the other's */
+static int g_polls;
+static gptps_status task_poll(gptps_ctx *ctx, void *ud)
+{
+    (void)ud;
+    if (g_polls++ == 0) return gptps_snooze(ctx, 0);
+    CHECK(gptps_complete_later(ctx, &g_tok[0]) == GPTPS_OK);
+    return GPTPS_PENDING;
+}
+static gptps_status task_pend(gptps_ctx *ctx, void *ud)
+{
+    (void)ud;
+    CHECK(gptps_complete_later(ctx, &g_tok[1]) == GPTPS_OK);
+    return GPTPS_PENDING;
+}
+static uint64_t n_pended(gptps *e)
+{
+    gptps_engine_totals t;
+    memset(&t, 0, sizeof t);
+    t.struct_size = sizeof t;
+    CHECK(gptps_engine_counts(e, &t) == GPTPS_OK);
+    return t.pending;
+}
+static void killed_here(size_t want_pending, size_t want_quarantined)
+{
+    unsigned char buf[512];
+    FILE *in = fopen(JOURNAL_C, "rb"), *out = fopen(JOURNAL_A, "wb");
+    gptps *e; gptps_dq *dq; size_t n;
+    CHECK(in != NULL && out != NULL);
+    while (in && out && (n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
+    if (in) fclose(in);
+    if (out) fclose(out);
+    e = open_manual_depth(0); CHECK(e != NULL); if (!e) return;
+    dq = gptps_dq_open(e, JOURNAL_A); CHECK(dq != NULL);
+    if (dq) {
+        CHECK(gptps_dq_pending(dq) == want_pending);
+        CHECK(gptps_dq_quarantined(dq) == want_quarantined);
+    }
+    gptps_shutdown(e); gptps_dq_close(dq);
+    remove(JOURNAL_A);
+}
+static void test_suspect_snoozes(void)
+{
+    gptps *e; gptps_dq *dq; gptps_task_def d; size_t ran = 0; FILE *f; int i;
+    unsigned char two[4] = { 2, 0, 0, 0 }, b = 0;
+    remove(JOURNAL_C);
+    f = jopen(JOURNAL_C); CHECK(f != NULL); if (!f) return;
+    jrec(f, 'P', 1, "poll", &b, 1); jrec(f, 'K', 1, "", two, 4);
+    jrec(f, 'P', 2, "pend", &b, 1); jrec(f, 'K', 2, "", two, 4);
+    b = 3; jrec(f, 'P', 3, "work", &b, 1); jrec(f, 'K', 3, "", two, 4);
+    fclose(f);
+    reset_ran(); g_nq = 0; g_polls = 0;
+    __atomic_store_n(&g_block, 0, __ATOMIC_SEQ_CST);
+    e = open_manual_depth(0); CHECK(e != NULL); if (!e) return;
+    for (i = 0; i < 2; ++i) {
+        memset(&d, 0, sizeof d);
+        d.struct_size = sizeof d; d.exec = GPTPS_EXEC_INPROC;
+        d.name = i ? "pend" : "poll"; d.run = i ? task_pend : task_poll;
+        d.default_cost.struct_size = sizeof d.default_cost;
+        d.default_policy.struct_size = sizeof d.default_policy;
+        CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+    }
+    CHECK(gptps_register_observer(e, queued_obs, NULL) == GPTPS_OK);
+    dq = gptps_dq_open(e, JOURNAL_C); CHECK(dq != NULL);
+    if (!dq) { gptps_shutdown(e); return; }
+    CHECK(gptps_dq_recover(dq) == 1 && g_nq == 1);
+    CHECK(gptps_step(e, &ran) == GPTPS_OK && ran == 1);
+    CHECK(g_polls == 1 && g_nq == 2);                   /* it snoozed: the next one goes */
+    CHECK(gptps_dq_pending(dq) == 3);
+    for (i = 0; i < 50 && n_pended(e) < 2; ++i) gptps_step(e, &ran);
+    CHECK(n_pended(e) == 2);         /* both in flight, side by side */
+    CHECK(g_nq == 2);                                   /* the third still waits its turn */
+    if (n_pended(e) == 2) {
+        killed_here(3, 0);                              /* two candidates: neither convicted */
+        CHECK(gptps_dq_compact(dq) == GPTPS_OK);
+        killed_here(3, 0);                              /* nor from a compacted journal */
+        CHECK(gptps_complete(e, g_tok[0], GPTPS_OK, NULL, 0) == GPTPS_OK);
+        killed_here(1, 1);                              /* one: its third death */
+        CHECK(gptps_complete(e, g_tok[1], GPTPS_OK, NULL, 0) == GPTPS_OK);
+    }
+    while (gptps_step(e, &ran) == GPTPS_OK && ran) { }
+    CHECK(get(&g_ran[3]) == 1);
+    CHECK(gptps_dq_pending(dq) == 0 && gptps_dq_quarantined(dq) == 0);
+    gptps_shutdown(e); gptps_dq_close(dq);
+    remove(JOURNAL_C);
+}
+
 /* gptps_dq_submit_batch: every item journaled with one fsync, then each enqueued.
  * An item the engine refuses is closed, as a single submit's is; an item past the
  * limits refuses the whole batch before anything is written; the next run recovers
@@ -1773,6 +1865,7 @@ int main(void)
     test_recover_again();
     test_shutdown_not_a_crash();
     test_suspects_one_at_a_time();
+    test_suspect_snoozes();
     test_batch();
     test_resubmit_cb();
     test_damaged_journal();

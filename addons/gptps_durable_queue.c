@@ -88,6 +88,19 @@
  *               which the crash then counts against, once. An innocent suspect finishes,
  *               or fails like anything else, and its count resets.
  *   3 crashes - quarantined at open instead of recovered, with a warning.
+ *
+ * An attempt can end and its record stay open: the body snoozed, the item was
+ * preempted, or the attempt failed and is to be retried. The turn is over all the same -
+ * a job that polls by snoozing may never do anything else, and would hold every other
+ * suspect back for ever - so that record, a suspect until now, runs again beside later
+ * ones. It is RELEASED, and two rules keep the attribution honest:
+ *   - each attempt of a released record starts again from one crash short of a suspect,
+ *     so a death in it makes the record a suspect again at the next open;
+ *   - the suspect on trial is one crash short of its count for as long as a released
+ *     record is in flight beside it: a death then has two candidates, so it leaves
+ *     both suspects and convicts neither. A death while no released record runs is
+ *     down to the one on trial, as ever.
+ * Both are 'K' markers, so an older build reads the same counts.
  * The price of attribution is time: a long suspect holds the next one back for as long
  * as it runs. It is paid only after a record has been running at two deaths. */
 #define DQ_SUSPECT_AT    2u
@@ -155,6 +168,7 @@ typedef struct {
     int          quarantined; /* terminal + RETAINED (dead-lettered): poison kept for inspection */
     int          inflight;    /* an attempt started ('S') and has not ended ('F', 'D', 'Q') */
     int          suspect;     /* resubmitted one at a time this run - see "crash loops" */
+    int          released;    /* was a suspect: its turn ended, but the record is open */
     uint32_t     crashes;     /* process deaths it was running at since an attempt last ended */
     int          committing;  /* gptps_dq_submit is making its 'P' durable: not a record yet */
     int          retracting;  /* gptps_dq_cancel calls making a 'D' for it durable */
@@ -199,6 +213,8 @@ struct gptps_dq {
     dq_slot        *slots;     /* handle -> seq of an OPEN record with a handle this run */
     size_t          nslots, live, dead, reserved;
     uint64_t        trial;     /* seq of the suspect resubmitted alone right now, or 0 */
+    size_t          nreleased; /* released records in flight */
+    int             shared;    /* the suspect on trial counts one crash less: see weigh */
     gptps_dq_resubmit_cb resub;   /* gptps_dq_set_resubmit_cb */
     void           *resub_ud;
     apx_mutex       jmu;       /* the journal - see "journal writes and group commit" */
@@ -575,16 +591,26 @@ static int journal_cut(gptps_dq *dq, apx_off start)
  * rolls back too. Its cut need not be durable: whether the marker comes back or not,
  * nobody was told otherwise. Caller holds mu, not jmu. One write and no allocation:
  * see write_record and "where the journal ends". */
-static void append_marker(gptps_dq *dq, char type, uint64_t seq)
+static void append_body(gptps_dq *dq, char type, uint64_t seq, const void *body, uint32_t len)
 {
     apx_off start;
     apx_mutex_lock(&dq->jmu);
     if (dq->fp && !dq->broken) {   /* else lost: see "a broken queue" */
         start = journal_end(dq);
-        if (write_record(dq->fp, type, seq, "", NULL, 0, &dq->wpos) != 0 || fflush(dq->fp) != 0)
+        if (write_record(dq->fp, type, seq, "", body, len, &dq->wpos) != 0 || fflush(dq->fp) != 0)
             (void)journal_cut(dq, start);
     }
     apx_mutex_unlock(&dq->jmu);
+}
+static void append_marker(gptps_dq *dq, char type, uint64_t seq) { append_body(dq, type, seq, NULL, 0); }
+
+/* Set a record's crash count, in the journal too: a 'K' marker. */
+static void set_crashes(gptps_dq *dq, dq_rec *rc, uint32_t n)
+{
+    unsigned char kb[4];
+    rc->crashes = n;
+    put32(kb, n);
+    append_body(dq, 'K', rc->seq, kb, sizeof kb);
 }
 
 /* Link `w` into the waiter list, for a write of `type` about seq .. seq_end that ends
@@ -1462,11 +1488,52 @@ static size_t trial_next(gptps_dq *dq)
     return 0;
 }
 
+/* The three moments that open or close an attempt. Caller holds dq->mu, and calls
+ * weigh() once done. */
+static void set_inflight(gptps_dq *dq, dq_rec *rc, int on)
+{
+    if (rc->inflight == on) return;
+    rc->inflight = on;
+    if (rc->released) { if (on) dq->nreleased += 1; else dq->nreleased -= 1; }
+}
+
+static void begin_attempt(gptps_dq *dq, dq_rec *rc)
+{
+    if (rc->released) set_crashes(dq, rc, DQ_SUSPECT_AT - 1u);
+    set_inflight(dq, rc, 1);
+    append_marker(dq, 'S', rc->seq);
+}
+
+/* An attempt ended with the process alive, and without closing the record. */
+static void end_attempt(gptps_dq *dq, dq_rec *rc)
+{
+    if (!rc->inflight) return;
+    set_inflight(dq, rc, 0);
+    rc->crashes = 0;
+    if (rc->suspect) { rc->suspect = 0; rc->released = 1; }
+    append_marker(dq, 'F', rc->seq);
+}
+
+/* The turn of the suspect on trial is over: the next one goes. */
+static void next_turn(gptps_dq *dq) { dq->trial = 0; dq->shared = 0; trial_next(dq); }
+
+/* Keep the count of the suspect on trial at what a death right now should add to: one
+ * less while a released record is in flight beside it (see "crash loops"). O(log n),
+ * and only while there is a trial. */
+static void weigh(gptps_dq *dq)
+{
+    dq_rec *rc = dq->trial ? find_by_seq(dq, dq->trial) : NULL;
+    int share = dq->nreleased > 0;
+    if (!rc || !rc->inflight || share == dq->shared) return;
+    dq->shared = share;
+    set_crashes(dq, rc, share ? rc->crashes - 1u : rc->crashes + 1u);
+}
+
 /* Close an open record with its verdict: 'D' (gone) or 'Q' (quarantined). */
 static void close_rec(gptps_dq *dq, dq_rec *rc, char type)
 {
     if (type == 'Q') rc->quarantined = 1; else mark_done(dq, rc);
-    rc->inflight = 0;
+    set_inflight(dq, rc, 0);
     append_marker(dq, type, rc->seq);
     map_del(dq, rc->handle);
     if (dq->pending) dq->pending -= 1;
@@ -1508,7 +1575,7 @@ static void close_or_defer(gptps_dq *dq, dq_rec *rc, char type)
  * Every FAILED of an attempt that STARTED ends that attempt, the process alive: an
  * 'F', and the crash count resets (see "crash loops"). A FAILED with no attempt
  * running is a cancel that reached the item while it waited. Either way it ends the
- * turn of a suspect on trial, as does any verdict, and the next one goes. */
+ * turn of a suspect on trial, as does a SNOOZED or any verdict, and the next one goes. */
 static int has_flag(const gptps_event *ev, uint32_t f)
 {
     return ev->struct_size >= offsetof(gptps_event, flags) + sizeof ev->flags &&
@@ -1533,14 +1600,10 @@ static void dq_on_event(const gptps_event *ev, void *ud)
         int on_trial = (rc->seq == dq->trial);
         switch (ev->kind) {
         case GPTPS_EV_STARTED:
-            rc->inflight = 1;
-            append_marker(dq, 'S', rc->seq);
+            begin_attempt(dq, rc);
             break;
         case GPTPS_EV_FAILED:
-            if (rc->inflight) {
-                rc->inflight = 0; rc->crashes = 0; rc->suspect = 0;
-                append_marker(dq, 'F', rc->seq);
-            }
+            end_attempt(dq, rc);
             if (ev->status == GPTPS_E_CANCELLED && has_flag(ev, GPTPS_EV_FLAG_SELF_CANCELLED))
                 close_or_defer(dq, rc, 'D');   /* cancelled by its own body: gone */
             over = on_trial;
@@ -1553,10 +1616,8 @@ static void dq_on_event(const gptps_event *ev, void *ud)
             /* ABI 2.12: the run was set aside (snoozed or preempted) and ended cleanly:
              * not in flight, so a crash while it waits to run again is not charged to
              * it, as after a FAILED. The record stays open: the item runs again. */
-            if (rc->inflight) {
-                rc->inflight = 0; rc->crashes = 0; rc->suspect = 0;
-                append_marker(dq, 'F', rc->seq);
-            }
+            end_attempt(dq, rc);
+            over = on_trial;
             break;
         case GPTPS_EV_DEAD_LETTERED:
         case GPTPS_EV_DROPPED:
@@ -1568,7 +1629,8 @@ static void dq_on_event(const gptps_event *ev, void *ud)
             break;
         }
     }
-    if (over) { dq->trial = 0; trial_next(dq); }
+    if (over) next_turn(dq);
+    weigh(dq);
     maybe_squeeze(dq);                /* rc is not used past here */
     apx_mutex_unlock(&dq->mu);
 }
@@ -1951,11 +2013,11 @@ gptps_status gptps_dq_cancel(gptps_dq *dq, gptps_handle h)
         if (durable) {
             rc->deferred = 0;         /* withdrawn: whatever the engine said no longer matters */
             if (!rc->done && !rc->quarantined) {
-                rc->inflight = 0;
+                set_inflight(dq, rc, 0);
                 map_del(dq, rc->handle);
                 mark_done(dq, rc);
                 if (dq->pending) dq->pending -= 1;
-                if (rc->seq == dq->trial) { dq->trial = 0; trial_next(dq); }   /* its turn is over */
+                if (rc->seq == dq->trial) next_turn(dq);   /* its turn is over */
             }
         } else if (rc->done) {
             durable = 1;              /* a concurrent retraction made it */
@@ -1970,6 +2032,7 @@ gptps_status gptps_dq_cancel(gptps_dq *dq, gptps_handle h)
     } else {
         durable = 1;
     }
+    weigh(dq);
     maybe_squeeze(dq);
     apx_mutex_unlock(&dq->mu);
     if (!durable) { warn_if_broke(dq); return GPTPS_E_IO; }

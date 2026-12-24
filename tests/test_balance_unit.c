@@ -15,6 +15,10 @@
  *  4) A submit for a disabled type is GPTPS_E_NOTFOUND and for a service GPTPS_E_INVAL
  *     - now judged by one gptps_task_lookup on shard 0.
  *
+ *  5) What occupies a shard is counted exactly: items that snooze, pend, fail, are
+ *     preempted and are cancelled, in any mix, end once each and leave every count of
+ *     every shard at 0; and each count is, all along, what its items add up to.
+ *
  * Includes the add-on's source, to read its heap; links gptps_pool and the core.
  * THREADED shards (the balancer needs them), one worker, depth 1, so the router hands
  * out one item at a time and the STARTED order is the router's own order.
@@ -78,6 +82,100 @@ static int heap_ok(gptps_balance *b)
     if (b->q.n != b->queued) ok = 0;
     apx_mutex_unlock(&b->mu);
     return ok;
+}
+
+#define MIX 400
+static gptps_completion g_tok[MIX * 8];
+static int g_ntok;
+static gptps_status t_mix(gptps_ctx *c, void *u)
+{
+    uint64_t k = gptps_ctx_tag(c);
+    (void)u;
+    if (k % 4 == 1 && gptps_ctx_snoozes(c) < 3) return gptps_snooze(c, k % 3);
+    if (k % 4 == 2) {
+        gptps_completion t;
+        int i;
+        CHECK(gptps_complete_later(c, &t) == GPTPS_OK);
+        i = __atomic_fetch_add(&g_ntok, 1, __ATOMIC_SEQ_CST);
+        if (i >= MIX * 8) return GPTPS_OK;
+        __atomic_store_n(&g_tok[i].gen, t.gen, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tok[i].handle, t.handle, __ATOMIC_RELEASE);
+        return GPTPS_PENDING;
+    }
+    return k % 4 == 3 ? GPTPS_E_TASK : GPTPS_OK;
+}
+static int counts_ok(gptps_balance *b)
+{
+    size_t i, k;
+    int ok = 1;
+    apx_mutex_lock(&b->mu);
+    for (i = 0; i < b->nsh; ++i) {
+        bshard *s = &b->sh[i];
+        uint32_t n = 0, parked = 0, running = 0;
+        for (k = 0; k < s->by_eh.cap; ++k) {
+            bitem *it = s->by_eh.tab[k].key ? s->by_eh.tab[k].val : NULL;
+            if (it) { ++n; parked += it->parked; running += it->running; if (it->parked && it->running) ok = 0; }
+        }
+        if (s->load != n || s->parked != parked || s->running != running) ok = 0;
+    }
+    apx_mutex_unlock(&b->mu);
+    return ok;
+}
+/* 5) */
+static void test_mix(void)
+{
+    gptps_config cfg; gptps_pool *p; gptps_balance *b; gptps_balance_config bc;
+    gptps_task_def d;
+    static gptps_balance_handle hs[MIX];
+    int i, done = 0;
+    uint64_t t;
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.struct_size = sizeof cfg; cfg.limits.struct_size = sizeof cfg.limits;
+    cfg.limits.max_concurrent_tasks = 2; cfg.limits.max_memory_bytes = 1u << 20;
+    p = gptps_pool_open(2, &cfg);
+    CHECK(p != NULL); if (!p) return;
+    memset(&d, 0, sizeof d);
+    d.struct_size = sizeof d; d.name = "mix"; d.run = t_mix; d.exec = GPTPS_EXEC_INPROC;
+    d.default_cost.struct_size = sizeof d.default_cost;
+    d.default_policy.struct_size = sizeof d.default_policy;
+    d.default_policy.max_retries = 1;
+    CHECK(gptps_pool_register_task(p, &d) == GPTPS_OK);
+    memset(&bc, 0, sizeof bc); bc.struct_size = sizeof bc; bc.shard_depth = 3;
+    b = gptps_balance_open(p, &bc);
+    CHECK(b != NULL); if (!b) { gptps_pool_close(p); return; }
+    memset(g_terms, 0, sizeof g_terms);
+    gptps_balance_set_event_cb(b, on_ev, NULL);
+    for (i = 0; i < MIX; ++i) {
+        gptps_submit_ext x;
+        memset(&x, 0, sizeof x);
+        x.base.struct_size = sizeof x; x.base.flags = GPTPS_SUBMIT_TAG; x.tag = (uint64_t)i;
+        CHECK(gptps_balance_submit_opts(b, "mix", NULL, 0, &x.base, &hs[i]) == GPTPS_OK);
+        if (i % 7 == 0) (void)gptps_balance_cancel(b, hs[i / 2]);
+        if (i % 16 == 0) CHECK(counts_ok(b));
+    }
+    /* complete what pends - every fifth is preempted instead, and pends again */
+    t = gptps_now_ms(NULL);
+    while (terms_total() < MIX && gptps_now_ms(NULL) - t < 20000) {
+        gptps_completion k;
+        if (done >= get(&g_ntok) || done >= MIX * 8) continue;
+        k.handle = __atomic_load_n(&g_tok[done].handle, __ATOMIC_ACQUIRE);
+        if (!k.handle) continue;
+        k.gen = __atomic_load_n(&g_tok[done].gen, __ATOMIC_RELAXED);
+        for (i = 0; i < 2; ++i) {        /* the token does not say which shard it is of */
+            if (done % 5 == 4) (void)gptps_cancel_ex(gptps_pool_shard(p, (size_t)i), k.handle, GPTPS_CANCEL_REQUEUE);
+            (void)gptps_complete(gptps_pool_shard(p, (size_t)i), k, GPTPS_OK, NULL, 0);
+        }
+        ++done;
+        if (done % 16 == 0) CHECK(counts_ok(b));
+    }
+    CHECK(terms_total() == MIX);
+    for (i = 0; i < MIX; ++i) CHECK(get(&g_terms[hs[i]]) == 1);
+    CHECK(counts_ok(b) && gptps_balance_queued(b) == 0);
+    for (i = 0; i < 2; ++i)
+        CHECK(b->sh[i].load == 0 && b->sh[i].parked == 0 && b->sh[i].running == 0);
+    gptps_pool_close(p);
+    gptps_balance_close(b);
 }
 
 int main(void)
@@ -161,6 +259,7 @@ int main(void)
 
     gptps_pool_close(p);
     gptps_balance_close(b);
+    test_mix();
     if (fails) { printf("%d balance unit check(s) FAILED\n", fails); return 1; }
     printf("all balance unit checks passed\n");
     return 0;

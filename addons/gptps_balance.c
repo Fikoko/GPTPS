@@ -8,7 +8,21 @@
  * shard's engine handle to item. Dispatch runs under the lock and hands the head of
  * the heap to the least-loaded shard with room, repeating until no shard has room or
  * the heap is empty. It is called from submit (new work) and from the observers
- * (room freed by a terminal event).
+ * (room freed).
+ *
+ * Room. A shard's depth bounds what occupies it: running, or waiting in its queue. Two
+ * kinds of item it holds do neither, and once filled every place for as long as they
+ * lasted, leaving an idle shard with work queued here (ABI 2.12 brought both):
+ *   - one that SNOOZED is parked until its time comes. Its event says so, and its next
+ *     STARTED that it is back; in between only the shard knows whether it still sleeps
+ *     or is due and waiting, so the shard's own count of ready items bounds what is
+ *     handed over beside parked ones: short snoozes cannot pile the backlog up there.
+ *   - one that PENDS (gptps_complete_later) has no event for it. The shard's count of
+ *     them is read when it matters: work queued here, a shard with no other room, and
+ *     something just happened there or a submit came.
+ * Both counts are one O(1) gptps_engine_counts, and a shard that is neither full nor
+ * holds such items is never asked. A preempted item queues again at once, so it keeps
+ * its place, as does one waiting out a retry backoff.
  *
  * The one subtle rule: gptps_submit emits the engine's QUEUED event synchronously on
  * the CALLING thread, and dispatch calls gptps_submit while holding this module's
@@ -47,6 +61,8 @@ typedef struct bitem {
     uint64_t     due;         /* GPTPS_SUBMIT_DEADLINE: absolute, gptps_now_ms clock */
     uint64_t     tag;         /* GPTPS_SUBMIT_TAG (o.flags has it): the shard's item gets it, and
                                * this module's own events carry it */
+    unsigned char running;    /* its STARTED came, the end of that attempt has not */
+    unsigned char parked;     /* it snoozed, and has not started again */
     char        *task;
     void        *payload;
     size_t       len;
@@ -191,6 +207,13 @@ typedef struct {
     gptps    *e;
     uint32_t  cap;        /* shard_depth: running + waiting in the shard */
     uint32_t  load;       /* handed over, not yet terminal */
+    uint32_t  parked;     /* of load: snoozed, not started again */
+    uint32_t  running;    /* of load: in an attempt, a pending one included */
+    int       refused;    /* GPTPS_E_FULL beside parked or pending items: not offered more
+                           * until something happens there */
+    /* the shard's own counts as last read (look_at): */
+    uint64_t  pending;    /* attempts pending - work submitted straight to it included */
+    uint64_t  ready;      /* items waiting to run now */
     hmap      by_eh;
 } bshard;
 
@@ -203,6 +226,7 @@ struct gptps_balance {
     size_t         queued;      /* items in q (a cancel takes its item out: q.n == queued) */
     hmap           by_bh;
     uint64_t       next_bh, next_seq;
+    size_t         turn;        /* the shard the next submit into a backlog looks at */
     gptps_event_cb cb; void *cb_ud;
     int            by_deadline;  /* GPTPS_BALANCE_BY_DEADLINE */
 };
@@ -237,6 +261,32 @@ static void emit_own(gptps_balance *b, const bitem *it, gptps_event_kind kind, g
     emit_as(b, it->bh, it->task, kind, st, it->tag);
 }
 
+/* What occupies the shard: handed over, less what is parked or pending there. The
+ * shard's count of pending attempts includes those of work submitted straight to it,
+ * so it is held to the attempts we know of: at worst the shard gets as many items more
+ * as it runs of ours at once. */
+static uint32_t occupied(const bshard *s)
+{
+    uint32_t n = s->load - s->parked;
+    return n - (s->pending < s->running ? (uint32_t)s->pending : s->running);
+}
+static int has_room(const bshard *s)
+{
+    return !s->refused && occupied(s) < s->cap && (!s->parked || s->ready < s->cap);
+}
+/* Read the shard's own counts, if they can matter. b->mu HELD; one O(1) call, under
+ * the engine's lock, which is taken inside b->mu by gptps_submit_ex too. */
+static void look_at(bshard *s)
+{
+    gptps_engine_totals t;
+    if (!s->parked && !s->pending && s->load < s->cap) return;
+    memset(&t, 0, sizeof t);
+    t.struct_size = sizeof t;
+    if (gptps_engine_counts(s->e, &t) != GPTPS_OK) return;
+    s->pending = t.pending;
+    s->ready = t.queued - t.delayed;
+}
+
 /* Hand queued work to shards with room. b->mu HELD. Items that could not be
  * dispatched (the shard refused the submit) are returned on a list for the caller to
  * emit + free with the lock released. */
@@ -257,9 +307,14 @@ static bitem *dispatch_locked(gptps_balance *b)
          * item started during close or was dead-lettered depended on load ties. */
         if (gptps_pool_closing(b->pool)) break;
         for (i = 0; i < b->nsh; ++i)
-            if (b->sh[i].load < b->sh[i].cap && (best == (size_t)-1 || b->sh[i].load < bestload))
-            { best = i; bestload = b->sh[i].load; }
+            if (has_room(&b->sh[i]) && (best == (size_t)-1 || occupied(&b->sh[i]) < bestload))
+            { best = i; bestload = occupied(&b->sh[i]); }
         if (best == (size_t)-1) break;                  /* every shard is full to its depth */
+        if (b->sh[best].parked || b->sh[best].pending) {
+            /* its counts may be old; if it turns out full it is not picked again */
+            look_at(&b->sh[best]);
+            if (!has_room(&b->sh[best])) continue;
+        }
 
         it = heap_pop(&b->q);
         if (!it) break;
@@ -286,6 +341,21 @@ static bitem *dispatch_locked(gptps_balance *b)
         st = gptps_submit_ex(b->sh[best].e, it->task, it->payload, it->len, o, &it->eh);
         if (st == GPTPS_OK && hm_put(&b->sh[best].by_eh, it->eh, it) == 0) {
             free(it->payload); it->payload = NULL; it->len = 0;   /* the engine copied it */
+            b->sh[best].ready += 1;
+            continue;
+        }
+        /* Parked and pending items take no place here, but they do in the shard's own
+         * bounds (a type's max_queued, a bounded engine's max_items). Full with
+         * them is not a verdict on this item: it goes back where it was in the queue -
+         * the slot its pop left is still there, so the push allocates nothing - and the
+         * shard is offered no more until something happens to an item of ours in it. */
+        if (st == GPTPS_E_FULL &&
+            (b->sh[best].parked || (b->sh[best].pending && b->sh[best].running)) &&
+            heap_push(&b->q, it) == 0) {
+            it->state = IT_QUEUED; it->eh = 0;
+            b->queued += 1;
+            b->sh[best].load -= 1;
+            b->sh[best].refused = 1;
             continue;
         }
         /* Refused (E_SHUTDOWN, E_BUDGET, E_FULL...) or no memory to track it: this
@@ -320,6 +390,20 @@ static int is_terminal(const gptps_event *ev)
     return ev->kind == GPTPS_EV_FAILED && ev->status == GPTPS_E_CANCELLED;
 }
 
+/* Follow an item through its shard. b->mu HELD. */
+static void set_running(bshard *s, bitem *it, int on)
+{
+    if (it->running == on) return;
+    it->running = (unsigned char)on;
+    if (on) s->running += 1; else s->running -= 1;
+}
+static void set_parked(bshard *s, bitem *it, int on)
+{
+    if (it->parked == on) return;
+    it->parked = (unsigned char)on;
+    if (on) s->parked += 1; else s->parked -= 1;
+}
+
 /* Observer on one shard (its worker and dispatcher threads; QUEUED also on submitters). */
 static void observe(const gptps_event *ev, void *ud)
 {
@@ -327,7 +411,7 @@ static void observe(const gptps_event *ev, void *ud)
     gptps_balance *b = s->b;
     bitem *it, *fails = NULL;
     gptps_event fwd;
-    int term;
+    int term, moved = 1;
 
     if (ev->kind == GPTPS_EV_QUEUED) return;         /* see the header comment */
 
@@ -339,8 +423,31 @@ static void observe(const gptps_event *ev, void *ud)
     if (term) {
         hm_del(&s->by_eh, ev->handle);
         hm_del(&b->by_bh, it->bh);
+        set_running(s, it, 0);
+        set_parked(s, it, 0);
         s->load -= 1;
-        fails = dispatch_locked(b);                   /* room freed: hand over the next */
+    } else switch (ev->kind) {
+    case GPTPS_EV_STARTED:                            /* a parked item is back */
+        set_parked(s, it, 0);
+        set_running(s, it, 1);
+        break;
+    case GPTPS_EV_FAILED:
+        set_running(s, it, 0);
+        break;
+    case GPTPS_EV_SNOOZED:                            /* preempted: it queues again now */
+        set_running(s, it, 0);
+        if (!(ev->flags & GPTPS_EV_FLAG_PREEMPTED)) set_parked(s, it, 1);
+        break;
+    default:
+        moved = 0;
+        break;
+    }
+    if (moved) {
+        s->refused = 0;
+        if (b->queued) {
+            look_at(s);
+            fails = dispatch_locked(b);               /* hand over the next, if there is room */
+        }
     }
     apx_mutex_unlock(&b->mu);
 
@@ -529,6 +636,16 @@ gptps_status gptps_balance_submit_opts(gptps_balance *b, const char *task,
     emit_as(b, bh, task, GPTPS_EV_QUEUED, GPTPS_OK, tag);
 
     apx_mutex_lock(&b->mu);
+    /* An item that pended since its shard's last event is only seen by asking. Into an
+     * empty router, ask every full shard: this item may otherwise wait long. Into a
+     * backlog, one, in turn: O(1) shards asked a submit. */
+    if (b->queued == 1) {
+        size_t i;
+        for (i = 0; i < b->nsh; ++i) look_at(&b->sh[i]);
+    } else if (b->queued) {
+        b->turn = (b->turn + 1) % b->nsh;
+        look_at(&b->sh[b->turn]);
+    }
     fails = dispatch_locked(b);
     apx_mutex_unlock(&b->mu);
     emit_fails(b, fails);

@@ -36,7 +36,10 @@
  *  item is admitted and given back when that attempt ends - FINISHED, FAILED, SNOOZED
  *  (a snooze or a preempt), DEAD_LETTERED or DROPPED. So an item waiting to retry, or
  *  snoozing, holds no count; one whose attempt is pending (gptps_complete_later) does,
- *  because its work is still in flight.
+ *  because its work is still in flight. An item is asked about twice before a retry: the
+ *  first ask after a FAILED attempt never admits it (it comes back 1 ms later, or when
+ *  every other constraint's wait is over), so an item waiting out a gptps_retry delay
+ *  holds no count either, whichever of the two was installed first.
  *
  *  STRAND. gptps_keyed_submit(k, key, ...) submits an item that is ordered with every
  *  other item submitted through it with the same key. THE GUARANTEE: such an item is
@@ -81,7 +84,8 @@
  * paths that admit an item more than once for one attempt - another constraint
  * DEFERring it after this one admitted it, a preempt that gives back an admitted item
  * before it started - re-admit without counting it twice (it keeps its count while it
- * waits; that errs on the side of the limit), and an end with no count (an item
+ * waits; that errs on the side of the limit - a wait that begins at a retry's first ask,
+ * as gptps_retry's does, is not one of these: see LIMIT), and an end with no count (an item
  * cancelled while it waited) gives nothing back. The engine emits an attempt's end
  * before the item can be admitted again, so an end is never mistaken for the next
  * attempt's.
@@ -129,7 +133,8 @@ typedef struct {
     uint32_t           recheck_ms;   /* a waiting item is asked again after this; 0 = 10. keyed.recheck_ms */
     uint32_t           max_keys;     /* keys in flight with no strand line; 0 = 1024. Keys
                                       * with a line are budgeted on top, by max_strand */
-    uint32_t           max_running;  /* counted attempts in flight; 0 = 4096 */
+    uint32_t           max_running;  /* counted attempts in flight; 0 = 4096. As many failed
+                                      * items are remembered on top until asked again (LIMIT) */
     uint32_t           max_strand;   /* strand items not yet ended; 0 = 4096, at most 1 << 24 */
     gptps_keyed_key_fn key_fn;       /* NULL = by the keyed.key setting ("tag", the default) */
     void              *key_user;
