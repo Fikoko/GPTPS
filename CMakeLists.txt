@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.13)
-project(gptps VERSION 1.15.1 LANGUAGES C)
+project(gptps VERSION 1.16.0 LANGUAGES C)
 
 # GPTPS - General Purpose Task Processing System.
 # Embeddable, in-process C99 task-processing library. Core is strict C99;
@@ -1684,7 +1684,7 @@ target_include_directories(test_tui_fit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(test_tui_fit PRIVATE gptps)
 add_test(NAME tui_fit COMMAND test_tui_fit)
 set_tests_properties(tui_fit PROPERTIES TIMEOUT 120)
-# 1.15.2: the live dashboard on a real pty - the alternate screen entered and left, the
+# 1.16.0: the live dashboard on a real pty - the alternate screen entered and left, the
 # terminal given back on 'q', Ctrl-C, SIGTERM, a host's SIGINT handler and Ctrl-Z (under
 # job control), repainted at fg; RECENT growing on a tall terminal. POSIX: no pty on Windows.
 if(UNIX)

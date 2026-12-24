@@ -235,7 +235,7 @@ typedef struct {
     int         recent_lines;  /* PROBLEMS journal lines (0 => max_recent's value, by default 8;
                                 * -1 => off; 1..4096; else install returns NULL, with an ERROR) */
     int         activity_lines;/* ACTIVITY journal lines (0 => as recent_lines; -1 => off; 1..4096)
-                                * 1.15.2: left at the default (0 here, and max_recent 0), the live
+                                * 1.16.0: left at the default (0 here, and max_recent 0), the live
                                 * loop grows a full journal to fill the rows a tall terminal leaves
                                 * blank under RECENT - ACTIVITY by them, PROBLEMS to half - keeping
                                 * its records, within tui.budget_kb, never shrinking; a size given
