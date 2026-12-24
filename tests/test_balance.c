@@ -13,7 +13,8 @@
  *   - a tag (GPTPS_SUBMIT_TAG, ABI 2.12) reaches the shard's item and its body, and
  *     is on every event of the item - the router's own QUEUED and cancel as well
  *     as the shard's forwarded ones
- *   - an item that snoozes, or whose attempt is pending, gives its place in the shard
+ *   - an item that snoozes, waits out a retry's or a requeue's backoff, or whose attempt
+ *     is pending, gives its place in the shard
  *     up: other work goes to the idle shard at once, not when the snooze is over; short
  *     snoozes do not let the backlog pile up in the shard; a shard full of sleepers
  *     sends an item back to the router, not to the dead letters
@@ -435,6 +436,7 @@ static void test_tag(void)
 static gptps_completion g_tok[4];
 static int g_ntok, g_polls, g_stop;
 static gptps_status t_hour(gptps_ctx *c, void *u) { (void)u; return gptps_snooze(c, 3600000u); }
+static gptps_status t_fail(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS_E_TASK; }
 static gptps_status t_pend(gptps_ctx *c, void *u)
 {
     int i = get(&g_ntok);
@@ -486,6 +488,65 @@ static void test_parked(void)
         CHECK(gptps_balance_shard_load(b, 0) == 0);
         gptps_pool_close(p); gptps_balance_close(b);
     }
+}
+/* as test_parked, but each item failed and waits out an hour's backoff */
+static void test_backoff(void)
+{
+    gptps_pool *p; gptps_balance *b; gptps_balance_handle s[2], f[4]; gptps_task_def d; int i;
+
+    open_parking(&p, &b, 0);
+    for (i = 0; i < 2; ++i) {                         /* a retry's, then a requeue cycle's */
+        memset(&d, 0, sizeof d);
+        d.struct_size = sizeof d; d.name = i ? "requeue" : "retry"; d.run = t_fail; d.exec = GPTPS_EXEC_INPROC;
+        d.default_cost.struct_size = sizeof d.default_cost;
+        d.default_policy.struct_size = sizeof d.default_policy;
+        d.default_policy.max_retries = i ? 0 : 1; d.default_policy.retry_backoff_seconds = 3600;
+        d.default_policy.on_failure = i ? GPTPS_ON_FAILURE_REQUEUE : GPTPS_ON_FAILURE_DEAD_LETTER;
+        CHECK(gptps_pool_register_task(p, &d) == GPTPS_OK);
+    }
+    CHECK(gptps_balance_submit(b, "retry", NULL, 0, &s[0]) == GPTPS_OK);
+    CHECK(gptps_balance_submit(b, "requeue", NULL, 0, &s[1]) == GPTPS_OK);
+    for (i = 0; i < 4; ++i) CHECK(gptps_balance_submit(b, "none", NULL, 0, &f[i]) == GPTPS_OK);
+    wait_terminals(4);
+    for (i = 0; i < 4; ++i) CHECK(get(&terminals[f[i]]) == 1);   /* were 0 for the hour */
+    CHECK(gptps_balance_queued(b) == 0 && gptps_balance_shard_load(b, 0) == 2);
+    for (i = 0; i < 2; ++i) CHECK(gptps_balance_cancel(b, s[i]) == GPTPS_OK);
+    wait_terminals(6);
+    CHECK(terminal_total() == 6 && get(&cancelled) == 2 && gptps_balance_shard_load(b, 0) == 0);
+    gptps_pool_close(p); gptps_balance_close(b);
+}
+/* No backoff, the default: a failed item is due again at once and keeps its place, so a
+ * shard whose attempts all fail never holds more than its depth. */
+static int g_max_load;
+static gptps_status t_fail_look(gptps_ctx *c, void *u)
+{
+    int n = (int)gptps_balance_shard_load((gptps_balance *)*(void **)u, 0);
+    (void)c;
+    {
+        int m = get(&g_max_load);
+        while (n > m && !__atomic_compare_exchange_n(&g_max_load, &m, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { }
+    }
+    return GPTPS_E_TASK;
+}
+static void test_no_backoff_keeps_place(void)
+{
+    static void *bp;
+    gptps_pool *p; gptps_balance *b; gptps_task_def d; int i;
+    g_max_load = 0;
+    open_parking(&p, &b, 2);
+    bp = b;
+    memset(&d, 0, sizeof d);
+    d.struct_size = sizeof d; d.name = "flaky"; d.run = t_fail_look; d.user_data = &bp;
+    d.exec = GPTPS_EXEC_INPROC;
+    d.default_cost.struct_size = sizeof d.default_cost;
+    d.default_policy.struct_size = sizeof d.default_policy;
+    d.default_policy.max_retries = 20;
+    CHECK(gptps_pool_register_task(p, &d) == GPTPS_OK);
+    for (i = 0; i < 40; ++i) CHECK(gptps_balance_submit(b, "flaky", NULL, 0, NULL) == GPTPS_OK);
+    wait_terminals(40);
+    CHECK(terminal_total() == 40 && gptps_balance_shard_load(b, 0) == 0);
+    CHECK(get(&g_max_load) >= 1 && get(&g_max_load) <= 2);   /* reached 4 to 6 */
+    gptps_pool_close(p); gptps_balance_close(b);
 }
 static void test_pending(void)
 {
@@ -571,6 +632,8 @@ int main(void)
     test_close_hands_out_nothing();
     test_tag();
     test_parked();
+    test_backoff();
+    test_no_backoff_keeps_place();
     test_pending();
     test_short_snoozes_are_bounded();
     test_full_of_sleepers();

@@ -180,7 +180,8 @@ typedef struct {
      * image, and passes each new link back over a socket. So a replacement is born
      * exactly as the first workers were (engine mode: a fresh engine, the task table,
      * child_init, child_init_ex - its hello is read, and one that fails is discarded
-     * and counts as an attempt). It costs one idle process, and only when N > 0.
+     * and counts as an attempt; so does one the system had no process, descriptor or
+     * memory for, with a WARN). It costs one idle process, and only when N > 0.
      *   What the dead worker held is NOT retried: every request outstanding on it
      * fails with GPTPS_E_IO, as without respawn, because it may already have run and
      * the transport cannot know whether running it twice is safe. Resubmit it

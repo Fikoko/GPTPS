@@ -145,3 +145,109 @@ priority        = -5                 # background work: yields to everything els
 # max_upload_mb = 20
 # [tasks.resize]
 # quality = 85                        # a generic per-task setting (tasks.<name>.<leaf>)
+
+# ---- Add-ons ------------------------------------------------------------------
+# The sections below belong to add-ons (addons/README.md). A section has an effect only
+# if the host program links that add-on and opens it on this engine, which registers the
+# keys. If it does not, nothing reads them: gptps_config_check() logs a warning for each
+# key nothing used, and the engine runs without it. So uncomment only what your program
+# opens. A value here wins over the one the program passes when it opens the add-on, and
+# every key below can be changed while the engine runs.
+
+# gptps_tui: the terminal dashboard.
+# [tui]
+# recent        = 100        # failed, retried, dead and dropped events RECENT keeps
+# activity      = 100        # queued, started and finished events it keeps
+# recent_keep_s = 600        # clean RECENT lines older than 10 minutes; 0 => keep them until
+#                            # newer ones push them out (the default)
+
+# gptps_statslog: statistics history on disk, a JSON line per snapshot. Without these
+# keys the history is one file that grows for ever; they start new files and delete old
+# ones. Only this add-on's own files are deleted (by their name), and never the one
+# being written.
+# [statslog]
+# rotate       = "1d"        # a new file every day. "30s", "15m", "6h", "1w" (m is minutes),
+#                            # or "month" / "3month"; "" => never by time
+# rotate_bytes = 67108864    # ... or sooner, when the file would pass 64 MiB; 0 => no size limit
+# keep         = "30d"       # delete files whose period ended more than 30 days ago
+#                            # (written like rotate); "" => no age limit
+# keep_files   = 100         # and keep at most the newest 100 files; 0 => no count limit
+# localtime    = false       # false: days begin at midnight UTC; true: at local midnight
+
+# gptps_ratelimit: how many runs may START in a period; the rest wait, holding no worker.
+# Each retry is a start too. This is the default rule. Which runs share it is the
+# program's choice: each task type has a budget of its own unless it chose another key.
+# [ratelimit]
+# rate  = "50/s"             # "<count>/<period>": "10/s", "5/250ms", "100/2m", "1/h", "3/d";
+#                            # "0" or "off" => unlimited (the default)
+# burst = 10                 # how many may start at once after a quiet time; 0 => 1
+
+# One task type's own rule, in place of the default one. The keys exist once the program
+# has called gptps_ratelimit_set for that type (examples/api_rate_limit.c); without that
+# call they are reported as unused.
+# [tasks.report.ratelimit]
+# rate  = "6/m"
+# burst = 1
+
+# gptps_keyed: how many jobs of one key - a tenant, an account - may run at once.
+# [keyed]
+# limit      = 2             # at most this many at once per key (default 1)
+# key        = "tag"         # what the key is: "tag" (the tag a submit gives; an item with
+#                            # none is not limited), "task" (its type) or "task+tag". Unused
+#                            # when the program gave a key function
+# recheck_ms = 10            # how soon a waiting job is asked again, so how late a freed key
+#                            # may be taken up; longer costs less with many waiting (1 to 60000)
+
+# gptps_watchdog: end runs that stopped saying they are alive (a progress report is a sign
+# of life). An interval applies to the runs that start after it is set.
+# [watchdog]
+# default_stale_ms = 30000   # a run silent this long is stuck; 0 => not watched (the default)
+# action           = "cancel" # what happens to it: "cancel" (the default), or "requeue" to run
+#                            # it again. Unused when the program decides run by run
+# period_ms        = 1000    # how often to look. Only if the program asked for the add-on's
+#                            # own thread; without it the key is reported as unused
+
+# One task type's own interval. The key exists once the program has called
+# gptps_watchdog_set_task for that type.
+# [tasks.report.watchdog]
+# stale_ms = 600000          # 0 => never watched; -1 => watchdog.default_stale_ms
+
+# gptps_timer: recurring jobs. What runs and when is the program's; these say how it is kept.
+# [timer]
+# lead_ms          = 1000    # submit a run this long before its start time, so it starts on
+#                            # time; it waits holding no worker. 0 => at the start time
+# misfire_grace_ms = 1000    # a start this late is still on time; later, it counts as missed.
+#                            # For schedules the program gave no grace of their own
+
+# gptps_dedup: a job whose key is queued or running already is not submitted twice.
+# [dedup]
+# recent_ttl_ms   = 60000    # nor for this long after it ended; 0 => only until it ends (the
+#                            # default). A change also applies to the keys remembered now
+# remember_failed = false    # true: also when it failed; false: only after a success
+
+# gptps_retry: how long a failed job waits before its next attempt, on top of its
+# retry_backoff_seconds. How many attempts it gets is still max_retries. This is the rule
+# for every task type; one the program set for an exit code or a status comes first.
+# [retry]
+# wait_ms        = 1000      # before the first retry; 0 => nothing extra (the default),
+#                            # -1 => never retry
+# multiplier_pct = 200       # each further wait, in percent of the one before: 200 doubles
+#                            # it; 100 => always the same (the default)
+# max_wait_ms    = 60000     # and never longer than this; 0 => no limit
+# jitter         = "full"    # spread the waits, so jobs that failed together do not all come
+#                            # back together: "none", "full" (0 to the wait) or "equal" (half
+#                            # of it to all of it)
+
+# One task type's own rule, in place of the one above. The keys exist once the program has
+# called gptps_retry_set with a rule for every failure of that type.
+# [tasks.report.retry]
+# wait_ms = 5000
+
+# gptps_adapt: suggest a process job's mem_bytes from what its runs were measured to use.
+# [adapt]
+# auto_apply   = true        # write each suggestion to tasks.<name>.mem_bytes; false => only
+#                            # suggest (the default)
+# headroom_pct = 25          # added to the largest peak measured
+# min_samples  = 5           # runs to measure before the first suggestion
+# grow_pct     = 50          # added when a job hit its limit
+# floor_bytes  = 16777216    # never suggest less than this; 0 => no floor

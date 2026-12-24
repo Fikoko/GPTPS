@@ -12,8 +12,9 @@
  *
  * Room. A shard's depth bounds what occupies it: running, or waiting in its queue. Two
  * kinds of item it holds do neither, and once filled every place for as long as they
- * lasted, leaving an idle shard with work queued here (ABI 2.12 brought both):
- *   - one that SNOOZED is parked until its time comes. Its event says so, and its next
+ * lasted, leaving an idle shard with work queued here:
+ *   - one that SNOOZED, or FAILED and has a backoff to wait out, is parked until its
+ *     time comes. Its event says so, and its next
  *     STARTED that it is back; in between only the shard knows whether it still sleeps
  *     or is due and waiting, so the shard's own count of ready items bounds what is
  *     handed over beside parked ones: short snoozes cannot pile the backlog up there.
@@ -21,8 +22,13 @@
  *     them is read when it matters: work queued here, a shard with no other room, and
  *     something just happened there or a submit came.
  * Both counts are one O(1) gptps_engine_counts, and a shard that is neither full nor
- * holds such items is never asked. A preempted item queues again at once, so it keeps
- * its place, as does one waiting out a retry backoff.
+ * holds such items is never asked. A failed attempt's item is parked like a snoozed one:
+ * it waits out its backoff (a retry's or a requeue's), a gptps_retry delay on top, and
+ * its next STARTED says that it is back - or its terminal event follows at once. With
+ * retry_backoff_seconds 0, the default, it is due again at once, and a preempted item
+ * queues again at once: both keep their place. Parked, such failures let a shard hold up
+ * to three times its depth for as long as they lasted, and work stay bound behind a
+ * retry there while another shard had nothing to do.
  *
  * The one subtle rule: gptps_submit emits the engine's QUEUED event synchronously on
  * the CALLING thread, and dispatch calls gptps_submit while holding this module's
@@ -62,7 +68,8 @@ typedef struct bitem {
     uint64_t     tag;         /* GPTPS_SUBMIT_TAG (o.flags has it): the shard's item gets it, and
                                * this module's own events carry it */
     unsigned char running;    /* its STARTED came, the end of that attempt has not */
-    unsigned char parked;     /* it snoozed, and has not started again */
+    unsigned char parked;     /* it snoozed or failed, and has not started again */
+    unsigned char backoff;    /* its retry_backoff_seconds is not 0 (observe) */
     char        *task;
     void        *payload;
     size_t       len;
@@ -207,7 +214,7 @@ typedef struct {
     gptps    *e;
     uint32_t  cap;        /* shard_depth: running + waiting in the shard */
     uint32_t  load;       /* handed over, not yet terminal */
-    uint32_t  parked;     /* of load: snoozed, not started again */
+    uint32_t  parked;     /* of load: snoozed or failed, not started again */
     uint32_t  running;    /* of load: in an attempt, a pending one included */
     int       refused;    /* GPTPS_E_FULL beside parked or pending items: not offered more
                            * until something happens there */
@@ -411,9 +418,18 @@ static void observe(const gptps_event *ev, void *ud)
     gptps_balance *b = s->b;
     bitem *it, *fails = NULL;
     gptps_event fwd;
-    int term, moved = 1;
+    int term, moved = 1, backoff = -1;
 
     if (ev->kind == GPTPS_EV_QUEUED) return;         /* see the header comment */
+    if (ev->kind == GPTPS_EV_STARTED && ev->attempt <= 1 && ev->task_name) {
+        /* Whether a failure of this item will wait: no event says it. Read as it starts,
+         * always on the shard's own thread, and before b->mu: this takes the engine's
+         * settings lock, which a caller of ours (a submit, a gptps_complete that emits
+         * FAILED) may hold already, in a setting's write accessor. */
+        char key[GPTPS_TASK_NAME_MAX + 40], v[32];
+        snprintf(key, sizeof key, "tasks.%s.retry_backoff_seconds", ev->task_name);
+        backoff = gptps_settings_get(s->e, key, v, sizeof v) == GPTPS_OK && strcmp(v, "0") != 0;
+    }
 
     apx_mutex_lock(&b->mu);
     it = hm_get(&s->by_eh, ev->handle);
@@ -430,9 +446,14 @@ static void observe(const gptps_event *ev, void *ud)
     case GPTPS_EV_STARTED:                            /* a parked item is back */
         set_parked(s, it, 0);
         set_running(s, it, 1);
+        if (it->has_o && (it->o.flags & GPTPS_SUBMIT_POLICY))   /* its own, not its type's */
+            it->backoff = it->o.policy.retry_backoff_seconds != 0;
+        else if (backoff >= 0)
+            it->backoff = (unsigned char)backoff;
         break;
-    case GPTPS_EV_FAILED:
+    case GPTPS_EV_FAILED:                             /* it waits out its backoff, if it has one */
         set_running(s, it, 0);
+        if (it->backoff) set_parked(s, it, 1);
         break;
     case GPTPS_EV_SNOOZED:                            /* preempted: it queues again now */
         set_running(s, it, 0);

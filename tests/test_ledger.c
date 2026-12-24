@@ -8,6 +8,8 @@
  *   1) a row's life: QUEUED (tag, task, queue time), FINISHED (attempt, runs, end).
  *   2) a retry: a failed attempt is WAITING, not ended; the retry then FINISHES.
  *      A dead letter and a cancel end the row with their own state and status.
+ *      A requeued item's row counts the attempts of the cycle it is in: back to 1 with
+ *      the next cycle's first run.
  *   3) predicate search (oldest first, total beyond max) and bulk cancel by predicate:
  *      exactly the selected live rows end CANCELLED, the rest run.
  *   4) eviction: ended rows go first, oldest ended first; live rows only when nothing
@@ -138,6 +140,18 @@ static void spy(const gptps_event *ev, void *u)
     if (ev->handle == g_watch && ev->kind == GPTPS_EV_QUEUED) g_seen_victim_queued = 1;
 }
 
+/* 2) what the row says as each run starts */
+static uint32_t g_at[4];
+static int      g_nat;
+static void attempt_at_start(const gptps_event *ev, void *u)
+{
+    gptps_ledger_entry r;
+    if (ev->kind != GPTPS_EV_STARTED || g_nat >= 4) return;
+    CHECK(gptps_ledger_get(*(gptps_ledger **)u, ev->handle, &r) == GPTPS_OK);
+    CHECK(r.attempt == ev->attempt);
+    g_at[g_nat++] = r.attempt;
+}
+
 int main(void)
 {
     gptps *e;
@@ -178,6 +192,32 @@ int main(void)
     drain(e);
     CHECK(gptps_ledger_get(lg, h, &row) == GPTPS_OK);
     CHECK(row.state == GPTPS_LEDGER_DEAD_LETTERED && row.last_status == GPTPS_E_TASK);
+
+    /* requeue: runs 1, 2, 3 are attempts 1, 2, 1. On an engine of its own, so the counts
+     * below stay those of this one; the row is read as each run starts */
+    {
+        gptps *q = open_engine(GPTPS_RUN_MANUAL, 1);
+        gptps_ledger *lq = NULL;
+        gptps_task_def d;
+        if (!q) return 1;
+        /* registered first, so called after the ledger has seen the event */
+        CHECK(gptps_register_observer(q, attempt_at_start, &lq) == GPTPS_OK);
+        CHECK(gptps_ledger_install(q, 0, &lq) == GPTPS_OK);
+        memset(&d, 0, sizeof d);
+        d.struct_size = sizeof d; d.name = "again"; d.run = bad_body;
+        d.default_cost.struct_size = sizeof d.default_cost;
+        d.default_policy.struct_size = sizeof d.default_policy;
+        d.default_policy.max_retries = 1;
+        d.default_policy.on_failure = GPTPS_ON_FAILURE_REQUEUE;
+        CHECK(gptps_register_task(q, &d) == GPTPS_OK);
+        CHECK(gptps_submit(q, "again", NULL, 0, &h) == GPTPS_OK);
+        t = gptps_now_ms(NULL);
+        while (g_nat < 4 && gptps_now_ms(NULL) - t < 20000) CHECK(gptps_step(q, NULL) == GPTPS_OK);
+        CHECK(g_nat == 4 && g_at[0] == 1 && g_at[1] == 2 && g_at[2] == 1 && g_at[3] == 2);   /* [2] was 2 */
+        CHECK(gptps_cancel(q, h) == GPTPS_OK);
+        CHECK(gptps_shutdown(q) == GPTPS_OK);
+        gptps_ledger_close(lq);
+    }
 
     CHECK(gptps_submit(e, "ok", NULL, 0, &h) == GPTPS_OK);
     CHECK(gptps_cancel(e, h) == GPTPS_OK);

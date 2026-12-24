@@ -70,11 +70,24 @@ The meanings are those the tables below give, from the same descriptions.
 | `tasks.<task>.resources.<name>` | none | - |
 | `tui.recent` | off, its memory freed | - |
 | `tui.activity` | off, its memory freed | - |
+| `tui.recent_keep_s` | no age limit: kept until newer ones push them out | - |
 | `tui.budget_kb` | no budget | - |
 | `statslog.rotate_bytes` | no size limit | - |
 | `statslog.keep_files` | no count limit | - |
 | `ratelimit.rate` | unlimited | - |
 | `ratelimit.burst` | 1 | - |
+| `tasks.<task>.ratelimit.rate` | unlimited | - |
+| `tasks.<task>.ratelimit.burst` | 1 | - |
+| `watchdog.default_stale_ms` | such types are not watched | - |
+| `tasks.<task>.watchdog.stale_ms` | never watched | - |
+| `timer.lead_ms` | at the start time itself | - |
+| `timer.misfire_grace_ms` | none: any lateness counts | - |
+| `dedup.recent_ttl_ms` | not at all | - |
+| `retry.wait_ms` | as the task's policy says | - |
+| `retry.max_wait_ms` | no limit | - |
+| `tasks.<task>.retry.wait_ms` | as the task's policy says | - |
+| `tasks.<task>.retry.max_wait_ms` | no limit | - |
+| `adapt.floor_bytes` | no floor | - |
 
 ## Top level
 
@@ -206,6 +219,7 @@ key nothing claimed.
 | `cost_budget_pct` | whole number, 1 to 100 | `5` | at once | the dashboard observer's estimated cost (event rate x a measured cost per kpi tier), in percent of one core, past which tui.adapt reports pressure |
 | `arm` | one of `"always"`, `"on_view"` | `"always"` | at once | when the layers above gauge collect (problems, tasks, activity, latency, percentiles): always; on_view - from the first frame or key until tui.disarm_ms without one (the totals and gauges always) |
 | `disarm_ms` | whole number, 100 to 86400000 | `60000` | at once | with tui.arm=on_view: ms after the last view at which a health call stops the layers above gauge |
+| `recent_keep_s` | whole number, 0 to 31536000 | `0` | at once | seconds a line stays in the RECENT log (both journals); older ones are cleaned from it, with no effect on the totals; 0 = no age limit: kept until newer ones push them out |
 | `budget_kb` | whole number, 0 to 2147483647 | `0` | at once | a memory budget for the dashboard, in KiB: a change whose footprint (gptps_tui.h, MEMORY) would exceed it is refused with a WARN naming what it needs, and frame buffers stop growing at it (counted); 0 = no budget |
 
 ### [gpu_quota]
@@ -240,3 +254,76 @@ key nothing claimed.
 | `limit` | whole number, 1 to 1000000 | `1` | at once | attempts in flight per key (gptps_keyed); an item of a key at its limit waits, and a key function may give an item another limit |
 | `key` | one of `"tag"`, `"task"`, `"task+tag"` | `"tag"` | at once | what keys an item gptps_keyed limits: its tag (an item with no tag is not limited), its task type, or both; unused when the host gave a key function |
 | `recheck_ms` | whole number, 1 to 60000 | `10` | at once | how long an item gptps_keyed holds back (its key at its limit, or behind its strand's head) waits before it is asked again; a key that frees up is taken up within this |
+
+### [tasks.<task>.ratelimit]
+
+One task type's own rate limit, in place of `[ratelimit]`. The keys exist once the program has called `gptps_ratelimit_set` for that type.
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `rate` | a "string" | the rate of the `gptps_ratelimit_set` call | at once | rate limit of task \<task> (gptps_ratelimit): count/period, as 10/s, 5/250ms or 1/h; 0 = unlimited |
+| `burst` | whole number, 0 to 1000000 | the burst of the `gptps_ratelimit_set` call | at once | burst of task \<task> (gptps_ratelimit): starts allowed at once; 0 = 1 |
+
+### [watchdog]
+
+`period_ms` exists only when the program asked for the add-on's own thread.
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `default_stale_ms` | whole number, 0 to 4294967295 | `0` | at once | how long a run may go without a beat (a progress report, gptps_watchdog_beat) before gptps_watchdog acts on it, in ms, for a task type with no interval of its own; applies to runs that start after a change. 0 = such types are not watched |
+| `action` | one of `"cancel"`, `"requeue"` | `"cancel"` | at once | what gptps_watchdog does with a run that stopped beating: cancel it, or requeue it (preempted and run again, no attempt spent); unused when the host gave an on_stale function |
+| `period_ms` | whole number, 1 to 4294967295 | the `period_ms` `gptps_watchdog_install` is given | at once | how often gptps_watchdog's thread looks for runs that stopped beating, in ms; there only when the host asked for the thread |
+
+### [tasks.<task>.watchdog]
+
+One task type's own interval, in place of `watchdog.default_stale_ms`. The key exists once the program has called `gptps_watchdog_set_task` for that type.
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `stale_ms` | whole number, -1 to 4294967294 | the interval of the `gptps_watchdog_set_task` call | at once | how long a run of task \<task> may go without a beat before gptps_watchdog acts on it, in ms; applies to runs that start after a change. -1 = as watchdog.default_stale_ms; 0 = never watched |
+
+### [timer]
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `lead_ms` | whole number, 0 to 9007199254740992 | `1000` | at once | how long before its start time gptps_timer submits a scheduled run, in ms: it then waits in the engine, holding no slot; a run submitted already keeps its start. 0 = at the start time itself |
+| `misfire_grace_ms` | whole number, 0 to 9007199254740992 | `1000` | at once | how late gptps_timer may get to a scheduled start before it counts as missed, in ms, for a schedule added with no grace of its own; 0 = none: any lateness counts |
+
+### [dedup]
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `recent_ttl_ms` | whole number, 0 or more | `0` | at once | how long gptps_dedup remembers a key after its item ends, in ms: the same key submitted again within it does not run again; applies to the keys remembered now, too. 0 = not at all |
+| `remember_failed` | true or false | `false` | at once | whether gptps_dedup remembers a key however its item ended (dead-lettered, dropped or cancelled too), or only after a success; applies to items that end after a change |
+
+### [retry]
+
+The wait before a retry, for failures no more specific rule of the program covers. It only delays or refuses retries the task's `max_retries` allows; it adds none.
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `wait_ms` | whole number, -1 to 4294967294 | `0` | at once | the wait gptps_retry adds before the first retry of every task type without a rule of its own, in ms, on top of the task's retry_backoff_seconds; applies to failures after a change. -1 = never retry; 0 = as the task's policy says |
+| `multiplier_pct` | whole number, 100 to 4294967295 | `100` | at once | how that wait of every task type without a rule of its own grows with each further attempt, in percent: 200 doubles it, 100 keeps it |
+| `max_wait_ms` | whole number, 0 to 4294967295 | `0` | at once | the longest that wait of every task type without a rule of its own may grow to, in ms, before jitter; 0 = no limit |
+| `jitter` | one of `"none"`, `"full"`, `"equal"` | `"none"` | at once | how that wait w of every task type without a rule of its own is spread: none; full - a draw from 0 to w; equal - from w/2 to w |
+
+### [tasks.<task>.retry]
+
+One task type's own wait, in place of `[retry]`. The keys exist once the program has called `gptps_retry_set` with a `GPTPS_RETRY_MATCH_ANY` rule for that type.
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `wait_ms` | whole number, -1 to 4294967294 | the rule's `wait_ms` | at once | the wait gptps_retry adds before the first retry of task \<task>, in ms, on top of the task's retry_backoff_seconds; applies to failures after a change. -1 = never retry; 0 = as the task's policy says |
+| `multiplier_pct` | whole number, 100 to 4294967295 | the rule's `multiplier_pct` | at once | how that wait of task \<task> grows with each further attempt, in percent: 200 doubles it, 100 keeps it |
+| `max_wait_ms` | whole number, 0 to 4294967295 | the rule's `max_wait_ms` | at once | the longest that wait of task \<task> may grow to, in ms, before jitter; 0 = no limit |
+| `jitter` | one of `"none"`, `"full"`, `"equal"` | the rule's `jitter` | at once | how that wait w of task \<task> is spread: none; full - a draw from 0 to w; equal - from w/2 to w |
+
+### [adapt]
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `auto_apply` | true or false | `false` | at once | write each changed suggestion of gptps_adapt to the task's mem_bytes as it is made; false = only when the host asks (gptps_adapt_apply) |
+| `headroom_pct` | whole number, 1 to 4294967295 | `25` | at once | what gptps_adapt adds to a task's largest measured memory peak to suggest its mem_bytes, in percent |
+| `min_samples` | whole number, 1 to 4294967295 | `5` | at once | measured attempts of a task before gptps_adapt suggests a mem_bytes for it (one that hit its cap is enough) |
+| `grow_pct` | whole number, 1 to 4294967295 | `50` | at once | what gptps_adapt adds to a mem_bytes a job hit as its cap, in percent |
+| `floor_bytes` | whole number, 0 or more | `0` | at once | the least mem_bytes gptps_adapt suggests; 0 = no floor |

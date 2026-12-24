@@ -1163,6 +1163,16 @@ static void pend_to_done(gptps *e, gptps_item *it)
     fifo_push(&e->done, it);
 }
 
+/* Forget the measurements kept for `it`'s dead letter: the attempt they are of is no
+ * longer the last that failed. execute() replaces them as an attempt fails, but a
+ * pending attempt fails outside it, with nothing measured - and without this its dead
+ * letter showed an earlier attempt's CPU time beside this one's status. */
+static void measures_drop(gptps_item *it)
+{
+    gptps_free(it->last_m);
+    it->last_m = NULL; it->last_n = 0;
+}
+
 static const char *item_name(const gptps_item *it);
 /* Wake the dispatcher for work the admission memo already accounts for: an arrival
  * (adm_arrival judged it), a completion, a slot let go, a start, a cancel. None of
@@ -2083,8 +2093,7 @@ static gptps_status execute(gptps *e, gptps_item *it, gptps_event_cb cb, void *u
     }
     /* ...and its measurements (ABI 2.8): the dead letter says why without the events */
     if (st != GPTPS_OK && st != GPTPS_SNOOZE) {
-        gptps_free(it->last_m);
-        it->last_m = NULL; it->last_n = 0;
+        measures_drop(it);
         /* Not on a bounded engine: its work path allocates nothing, and until
          * measure.inproc_cpu nothing it runs had measurements to keep. Its dead letters
          * go without them; the FAILED event still carries them. */
@@ -3002,6 +3011,7 @@ static void engine_pass(gptps *e, gptps_pending_ev *pend, int *out_npend,
         while (npend < GPTPS_PENDING_CAP && (it = e->pending.head) != NULL &&
                it->deadline_ms && now >= it->deadline_ms) {
             pend_to_done(e, it);
+            measures_drop(it);
             it->outcome = GPTPS_E_TIMEOUT;
             pend[npend].kind = GPTPS_EV_FAILED; pend[npend].handle = it->handle;
             ev_set_name(pend[npend].name, item_name(it)); pend[npend].status = GPTPS_E_TIMEOUT;
@@ -6719,6 +6729,8 @@ gptps_status gptps_register_setting(gptps *e, const gptps_setting_def *def)
 {
     if (!e || !def) return GPTPS_E_INVAL;
     if (bounded_sealed(e)) return GPTPS_E_BUSY;   /* bounded: setup ended at the first submit */
+    if (gptps_settings_writing(e->settings))      /* in a write accessor: it would wait for itself */
+        return gptps_settings_has_held(e->settings, def->key) ? GPTPS_E_DUP : GPTPS_E_BUSY;
     {   /* namespaced add-on: its settings keys must live under "<ns>." */
         int bad;
     GPTPS_REFUSE_AFTER_FORK(e, GPTPS_E_SHUTDOWN);
@@ -6749,7 +6761,7 @@ size_t gptps_settings_count(gptps *e)
 gptps_status gptps_settings_get_info(gptps *e, size_t index, gptps_setting_info *out)
 { if (!e) return GPTPS_E_INVAL; GPTPS_REFUSE_AFTER_FORK(e, GPTPS_E_SHUTDOWN); return gptps_settings_info_at(e->settings, index, out); }
 gptps_status gptps_settings_get(gptps *e, const char *key, char *buf, size_t cap)
-{ if (!e) return GPTPS_E_INVAL; GPTPS_REFUSE_AFTER_FORK(e, GPTPS_E_SHUTDOWN); return gptps_settings_get_by(e->settings, key, buf, cap); }
+{ if (!e) return GPTPS_E_INVAL; GPTPS_REFUSE_AFTER_FORK(e, GPTPS_E_SHUTDOWN); if (gptps_settings_writing(e->settings)) return GPTPS_E_BUSY; return gptps_settings_get_by(e->settings, key, buf, cap); }
 /* A settings watcher is a callback on the caller's thread (engine_in_callback):
  * a gptps_shutdown from one would free the registry this call is still walking. */
 gptps_status gptps_settings_set(gptps *e, const char *key, const char *value)
@@ -8008,6 +8020,7 @@ gptps_status gptps_complete(gptps *e, gptps_completion token, gptps_status statu
         return GPTPS_E_NOTFOUND;               /* already completed, or ended otherwise */
     }
     it->outcome = status;
+    if (status != GPTPS_OK) measures_drop(it);
     ev_fill(&p, status == GPTPS_OK ? GPTPS_EV_FINISHED : GPTPS_EV_FAILED, it, status);
     if (status == GPTPS_OK) { p.result = result; p.result_len = len; }   /* lent for the emit */
     if (status == GPTPS_E_CANCELLED) p.flags = GPTPS_EV_FLAG_SELF_CANCELLED;   /* as the body's own return */

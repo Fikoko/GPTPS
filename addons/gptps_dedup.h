@@ -87,6 +87,24 @@
  *   be submitted again at once; GPTPS_DEDUP_REMEMBER_FAILED remembers every ending.
  *   gptps_dedup_lookup reports how the remembered item ended.
  *
+ * SETTINGS
+ *   Install registers two settings, so a config file, a dashboard or gptps_settings_set
+ *   can change them while the engine runs:
+ *     dedup.recent_ttl_ms    the config's; 0 = no recent window. Applies at once to the
+ *                            keys in the window too, each counted from when its item
+ *                            ended: a longer window keeps them longer, a shorter one lets
+ *                            go of those past it, 0 of all. A key whose time was up
+ *                            before the change does not come back.
+ *     dedup.remember_failed  true / false: GPTPS_DEDUP_REMEMBER_FAILED. Applies to
+ *                            items that end after the change; keys remembered stay.
+ *   Neither touches a key in flight. A config file's value wins over the config's as the
+ *   settings are registered; after that the latest change does. With two gptps_dedup on
+ *   one engine the first has the settings; the second runs on its config, and a WARN says
+ *   so.
+ *   Not settings: max_keys and max_key_len size the tables install allocates once;
+ *   `submit` and `clock` are code; the wait for another thread's submit is
+ *   GPTPS_DEDUP_BUSY_WAIT_MS, set when this file is compiled.
+ *
  * DURABILITY
  *   The table is in memory and does not survive the process. Two hooks make it work
  *   beside addons/gptps_durable_queue: `submit` in the config routes every new submit
@@ -143,7 +161,9 @@ typedef struct {
     gptps_dedup_submit_fn submit;   /* NULL = gptps_submit_ex */
     void    *submit_user;
     /* The clock the recent window runs on, in ms (NULL = gptps_now_ms(NULL), the
-     * engine's monotonic clock). For a test, or a host with its own time base. */
+     * engine's monotonic clock). For a test, or a host with its own time base. Called
+     * with the add-on's lock held, and from the settings under the engine's settings lock
+     * as well: it must call neither this add-on nor the settings API. */
     uint64_t (*clock)(void *user);
     void    *clock_user;
 } gptps_dedup_config;
@@ -169,7 +189,8 @@ typedef struct {
 
 /* Install on an engine: one observer; call BEFORE submitting work through it. cfg may
  * be NULL (every default). Returns NULL on bad arguments (struct_size too small), on
- * allocation failure, or if the observer could not be registered. */
+ * allocation failure, or if the observer could not be registered. Registers the
+ * settings (SETTINGS). */
 gptps_dedup *gptps_dedup_install(gptps *e, const gptps_dedup_config *cfg);
 
 /* Tell the add-on of an event before the engine does: call it first in the callback you

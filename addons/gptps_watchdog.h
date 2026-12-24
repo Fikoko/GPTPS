@@ -63,6 +63,31 @@
  *   pending attempt or one another thread runs; tick from a second thread to watch
  *   bodies that run inside gptps_step.
  *
+ * SETTINGS
+ *   Install registers these in the engine's settings registry, so a config file, a
+ *   dashboard or gptps_settings_set can change them while the engine runs:
+ *     watchdog.default_stale_ms  the config's; 0 = types with no interval of their own are
+ *                                not watched
+ *     watchdog.action            "cancel" or "requeue"; unused with an on_stale
+ *     watchdog.period_ms         the config's, 1 or more; only with the thread
+ *   and gptps_watchdog_set_task registers, the first time it names a type,
+ *     tasks.<name>.watchdog.stale_ms   that type's interval; 0 = never watched, -1 = as
+ *                                watchdog.default_stale_ms (GPTPS_WATCHDOG_INHERIT)
+ *   What a change does to a run already under way: an interval applies to runs that
+ *   STARTED after it - as gptps_watchdog_set_task's always has - so a run keeps the one it
+ *   started with, and one that started unwatched stays so. The action applies to every
+ *   run found stale from the next tick on; one acted on already is not acted on again.
+ *   A new period ends the thread's sleep, so it holds at once.
+ *   Who wins: a config file's value over the one the host passed, when the setting is
+ *   registered (at install; at the first set_task of a name); after that the latest
+ *   change, a set_task included. A per-task setting goes away with its task type
+ *   (gptps_unregister_task); the interval stays, and a later set_task registers the
+ *   setting again. With two watchdogs on one engine the first has the settings, per-task
+ *   ones too; the second runs on what the host gives it, and a WARN says so.
+ *   Not settings: `capacity` sizes tables allocated once, at install; on_stale is code;
+ *   and whether there is a thread at all (period_ms 0) is the host's, because a host
+ *   without one need not call gptps_watchdog_stop before gptps_shutdown.
+ *
  * BOUNDED
  *   At most `capacity` runs are watched at once, all allocated at install. A run that
  *   starts when that many are watched is not watched, and is counted in
@@ -135,13 +160,17 @@ typedef struct {
  * ticking thread. cfg NULL = all defaults (nothing is watched until set_task names a
  * type). Call BEFORE submitting work. GPTPS_E_INVAL for a bad argument (an action
  * outside the enum), GPTPS_E_NOMEM (also when the thread could not be started), or
- * what gptps_register_observer returned. */
+ * what gptps_register_observer returned. Registers the settings (SETTINGS). */
 gptps_status gptps_watchdog_install(gptps *e, const gptps_watchdog_config *cfg,
                                     gptps_watchdog **out);
 
 /* A task type's stale interval in ms: 0 = never watch it, GPTPS_WATCHDOG_INHERIT = use
  * default_stale_ms. Applies to runs that start afterwards; the name need not be
- * registered yet. GPTPS_E_INVAL for a NULL / empty / over-long name, GPTPS_E_NOMEM. */
+ * registered yet. Registers the type's setting the first time (SETTINGS), so do not call
+ * it after gptps_shutdown, nor from a hook that runs under the engine lock (gptps.h,
+ * THREADING). If registering fails - it does in a setting's write accessor, when the
+ * type has no setting yet - the interval holds all the same and a WARN says so.
+ * GPTPS_E_INVAL for a NULL / empty / over-long name, GPTPS_E_NOMEM. */
 gptps_status gptps_watchdog_set_task(gptps_watchdog *wd, const char *task_name, uint32_t stale_ms);
 
 /* A beat for the run ctx belongs to (gptps_ctx_handle), or for handle h's current run.

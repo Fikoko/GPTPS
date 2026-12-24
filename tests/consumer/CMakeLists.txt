@@ -10,7 +10,11 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 # COMPONENTS is the point: a consumer asks for the SUBSET it wants. Asking for one
 # this install does not have must fail with a sentence that says so.
-find_package(gptps 1.0 REQUIRED COMPONENTS durable_queue pool)
+# 1.16 is the first release with the last seven of these.
+find_package(gptps 1.16 REQUIRED COMPONENTS
+    durable_queue pool dedup keyed ledger ratelimit ring timer watchdog)
 
 add_executable(consumer main.c)
-target_link_libraries(consumer PRIVATE gptps::durable_queue gptps::pool)
+target_link_libraries(consumer PRIVATE gptps::durable_queue gptps::pool
+    gptps::dedup gptps::keyed gptps::ledger gptps::ratelimit gptps::ring
+    gptps::timer gptps::watchdog)

@@ -23,6 +23,11 @@
  *   9) a key submitted again from the host's own event callback, which the engine calls
  *      before this add-on's observer, is answered with the item that has just ended, so
  *      the new work is lost - or a FAILED attempt or a snooze seen there frees the key.
+ *  10) the settings: a new recent window holds for the keys remembered already, counted
+ *      from when their items ended - and no expired key comes back, none in flight is
+ *      touched, and a submit waiting for another's goes by the new flags; refusals,
+ *      read back, a config file over the host's config, save and open again, two
+ *      gptps_dedup on one engine, sets while other threads submit.
  * Plus refusals (service type, unknown type, long key), forget and adopt.
  */
 #include "gptps_dedup.h"
@@ -32,6 +37,7 @@
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
+#include "addon_settings.h"
 
 static int inc(int *p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
 static int dec(int *p) { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
@@ -141,6 +147,105 @@ static gptps_dedup_counts counts(gptps_dedup *dd)
     memset(&k, 0, sizeof k); k.struct_size = sizeof k;
     CHECK(gptps_dedup_get_counts(dd, &k) == GPTPS_OK);
     return k;
+}
+
+/* submit `key` as "ok" (or "fail"): what the answer was */
+static gptps_dedup_outcome how_of(gptps *e, gptps_dedup *dd, const char *key, const char *task)
+{
+    gptps_handle h = 0;
+    gptps_dedup_outcome how = GPTPS_DEDUP_NEW;
+    CHECK(gptps_dedup_submit(dd, key, task, NULL, 0, NULL, &h, &how) == GPTPS_OK);
+    drain(e);
+    return how;
+}
+
+static void test_settings(void)
+{
+    static const char PATH[] = "test_dedup_settings.toml", SAVED[] = "test_dedup_saved.toml";
+    gptps *e = open_engine(1, 1);
+    gptps_dedup *dd, *d2;
+    gptps_dedup_config c;
+    gptps_handle h = 0;
+    gptps_dedup_outcome how;
+
+    gptps_set_log_sink(as_sink, NULL);
+    as_warns = 0;
+    CHECK(as_absent(e, "dedup.recent_ttl_ms"));
+    dd = install(e, 0, 0, 0);
+    CHECK(as_warns == 0);
+    CHECK(as_listed(e, "dedup.recent_ttl_ms", GPTPS_SETTING_UINT, "0"));
+    CHECK(as_listed(e, "dedup.remember_failed", GPTPS_SETTING_BOOL, "false"));
+    CHECK(as_refused(e, "dedup.recent_ttl_ms", "-1"));
+    CHECK(as_refused(e, "dedup.recent_ttl_ms", "1h"));
+    CHECK(as_refused(e, "dedup.recent_ttl_ms", "18446744073709551616"));
+    CHECK(as_refused(e, "dedup.remember_failed", "yes"));
+
+    /* off, then on: only what ends afterwards is remembered */
+    g_clock = 1000;
+    CHECK(how_of(e, dd, "x", "ok") == GPTPS_DEDUP_NEW && how_of(e, dd, "x", "ok") == GPTPS_DEDUP_NEW);
+    CHECK(as_set(e, "dedup.recent_ttl_ms", "100"));
+    CHECK(how_of(e, dd, "x", "ok") == GPTPS_DEDUP_NEW && how_of(e, dd, "x", "ok") == GPTPS_DEDUP_RECENT);
+    /* longer: the key remembered already stays longer, from when its item ended */
+    CHECK(as_set(e, "dedup.recent_ttl_ms", "300"));
+    g_clock = 1299;
+    CHECK(how_of(e, dd, "x", "ok") == GPTPS_DEDUP_RECENT);
+    /* a second key, 200 younger; shorter lets go of the first and not of it */
+    g_clock = 1200;
+    CHECK(how_of(e, dd, "y", "ok") == GPTPS_DEDUP_NEW);
+    CHECK(as_set(e, "dedup.recent_ttl_ms", "150"));
+    CHECK(counts(dd).recent == 1);
+    CHECK(how_of(e, dd, "y", "ok") == GPTPS_DEDUP_RECENT);
+    /* its time is up; a longer window set before anybody looked does not bring it back */
+    g_clock = 1350;
+    CHECK(as_set(e, "dedup.recent_ttl_ms", "18446744073709551615"));
+    CHECK(how_of(e, dd, "y", "ok") == GPTPS_DEDUP_NEW);
+    g_clock = UINT64_MAX - 1;
+    CHECK(how_of(e, dd, "y", "ok") == GPTPS_DEDUP_RECENT);          /* saturates, does not wrap */
+    /* 0: the window is gone at once; a key in flight is not */
+    CHECK(gptps_dedup_submit(dd, "z", "ok", NULL, 0, NULL, &h, &how) == GPTPS_OK && how == GPTPS_DEDUP_NEW);
+    CHECK(as_set(e, "dedup.recent_ttl_ms", "0"));
+    CHECK(counts(dd).recent == 0 && counts(dd).in_flight == 1);
+    CHECK(gptps_dedup_submit(dd, "z", "ok", NULL, 0, NULL, &h, &how) == GPTPS_OK && how == GPTPS_DEDUP_INFLIGHT);
+    drain(e);
+    CHECK(counts(dd).recent == 0 && counts(dd).in_flight == 0);
+
+    /* failures: for the items that end after the change */
+    g_clock = 5000;
+    CHECK(as_set(e, "dedup.recent_ttl_ms", "100"));
+    CHECK(how_of(e, dd, "f", "fail") == GPTPS_DEDUP_NEW && how_of(e, dd, "f", "fail") == GPTPS_DEDUP_NEW);
+    CHECK(as_set(e, "dedup.remember_failed", "true"));
+    CHECK(how_of(e, dd, "f", "fail") == GPTPS_DEDUP_NEW && how_of(e, dd, "f", "fail") == GPTPS_DEDUP_RECENT);
+    CHECK(as_set(e, "dedup.remember_failed", "false"));
+    CHECK(how_of(e, dd, "f", "fail") == GPTPS_DEDUP_RECENT);        /* remembered while it was on */
+    CHECK(how_of(e, dd, "g", "fail") == GPTPS_DEDUP_NEW && how_of(e, dd, "g", "fail") == GPTPS_DEDUP_NEW);
+    CHECK(as_warns == 0);
+
+    /* a second one on the engine: its own config, one WARN, untouched by the settings */
+    d2 = install(e, 0, 50, 0);
+    CHECK(d2 != NULL && as_warns == 1 && strstr(as_last_warn, "dedup.recent_ttl_ms") != NULL);
+    CHECK(as_is(e, "dedup.recent_ttl_ms", "100"));
+    CHECK(as_set(e, "dedup.recent_ttl_ms", "0"));
+    CHECK(how_of(e, d2, "x", "ok") == GPTPS_DEDUP_NEW && how_of(e, d2, "x", "ok") == GPTPS_DEDUP_RECENT);
+    gptps_shutdown(e); gptps_dedup_close(d2); gptps_dedup_close(dd);
+
+    /* a config file, read before the add-on is there; saved, and opened again */
+    memset(&c, 0, sizeof c); c.struct_size = sizeof c;
+    c.recent_ttl_ms = 7;
+    e = as_open(PATH, "[dedup]\nrecent_ttl_ms = 5000\nremember_failed = true\n", GPTPS_RUN_MANUAL, 1);
+    if (!e) return;
+    dd = gptps_dedup_install(e, &c);
+    CHECK(as_is(e, "dedup.recent_ttl_ms", "5000") && as_is(e, "dedup.remember_failed", "true"));
+    CHECK(gptps_config_check(e) == GPTPS_OK && as_warns == 0);
+    CHECK(as_set(e, "dedup.recent_ttl_ms", "18446744073709551615") && as_set(e, "dedup.remember_failed", "false"));
+    CHECK(gptps_settings_save(e, SAVED) == GPTPS_OK);
+    gptps_shutdown(e); gptps_dedup_close(dd);
+    e = as_open(SAVED, NULL, GPTPS_RUN_MANUAL, 1);
+    if (!e) return;
+    dd = gptps_dedup_install(e, &c);
+    CHECK(as_is(e, "dedup.recent_ttl_ms", "18446744073709551615") && as_is(e, "dedup.remember_failed", "false"));
+    gptps_shutdown(e); gptps_dedup_close(dd);
+    remove(PATH); remove(SAVED);
+    gptps_set_log_sink(NULL, NULL);
 }
 
 static void test_coalesce(void)
@@ -502,6 +607,32 @@ static void *hammer(void *u)
     }
     return NULL;
 }
+/* As the case below, with the settings changed all along. */
+static void test_threaded_settings(void)
+{
+    static const char *const TTL[] = { "0", "1", "50", "18446744073709551615" };
+    gptps *e = open_engine(0, 4);
+    gptps_dedup *dd = gptps_dedup_install(e, NULL);
+    pthread_t t[4];
+    th_arg a[4];
+    gptps_dedup_counts k;
+    uint64_t deadline;
+    int i;
+    for (i = 0; i < 4; ++i) { a[i].dd = dd; a[i].coalesced = 0; pthread_create(&t[i], NULL, hammer, &a[i]); }
+    for (i = 0; i < 4000; ++i) {
+        CHECK(gptps_settings_set(e, "dedup.recent_ttl_ms", TTL[i % 4]) == GPTPS_OK);
+        CHECK(gptps_settings_set(e, "dedup.remember_failed", i & 1 ? "true" : "false") == GPTPS_OK);
+    }
+    for (i = 0; i < 4; ++i) pthread_join(t[i], NULL);
+    CHECK(gptps_settings_set(e, "dedup.recent_ttl_ms", "0") == GPTPS_OK);
+    deadline = gptps_now_ms(NULL) + 20000;
+    do k = counts(dd); while (k.in_flight != 0 && gptps_now_ms(NULL) < deadline);
+    CHECK(k.in_flight == 0 && k.recent == 0);
+    CHECK(get(&g_overlap) == 0);
+    CHECK(k.submitted + k.coalesced + k.recent_hits == 8000);
+    gptps_shutdown(e); gptps_dedup_close(dd);
+}
+
 static void test_threaded(void)
 {
     gptps *e = open_engine(0, 4);
@@ -545,8 +676,10 @@ int main(void)
     test_race(80);
     test_resubmit_from_callback();
     test_on_event_outruns_submit();
+    test_settings();
 #if !defined(_WIN32)
     test_threaded();
+    test_threaded_settings();
 #endif
     if (fails) { printf("test_dedup: %d failure(s)\n", fails); return 1; }
     printf("test_dedup: OK\n");

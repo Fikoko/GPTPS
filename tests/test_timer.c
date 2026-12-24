@@ -37,6 +37,10 @@
  *     both ways; a step seen while a tick is submitting is not lost;
  * 9c) MISFIRE_SKIP with more missed cron releases than are counted still runs the latest
  *     one when that is within its grace;
+ * 9d) the settings: listed, checked, read back; a new lead re-keys every schedule at once,
+ *     moves no release and leaves an occurrence submitted ahead alone, and does not hide
+ *     a wall-clock step; a new grace holds for the schedules that named none; a config
+ *     file wins over the host's config; saved and opened again; two timers on one engine;
  * 10) complexity gate: an idle tick is O(1) in the number of schedules (shape, not a
  *     rate): 256x the schedules may not cost 8x per tick.
  * Every handle the timer submits reaches exactly one terminal event (checked at the end
@@ -54,6 +58,8 @@
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
+
+#include "addon_settings.h"
 
 /* ---- clocks ---- */
 static uint64_t g_mono;
@@ -1179,6 +1185,163 @@ static void case_perf(void)
     CHECK(small > 0 && large < 8 * small + 50);
 }
 
+/* ---- 9d: the settings ---- */
+static uint64_t next_of(gptps_timer *tm)
+{
+    uint64_t ms = 0;
+    CHECK(gptps_timer_next_ms(tm, &ms) == GPTPS_OK);
+    return ms;
+}
+
+static void case_settings(void)
+{
+    static const char PATH[] = "test_timer_settings.toml", SAVED[] = "test_timer_saved.toml";
+    gptps *e = open_manual();
+    gptps_timer *tm, *t2;
+    gptps_timer_job j;
+    gptps_timer_config c;
+    gptps_timer_id a, b, sk, many[20], own, none;
+    gptps_item_phase ph;
+    gptps_wait_reason why;
+    uint64_t t0;
+    int64_t w0;
+    int i;
+    CHECK(e != NULL);
+    if (!e) return;
+    gptps_set_log_sink(as_sink, NULL);
+    as_warns = 0;
+
+    /* --- nothing set: they say what the config said --- */
+    g_mono = 70000000; g_wall = ymd(2026, 3, 10) * DAY_MS + 30000;
+    CHECK(as_absent(e, "timer.lead_ms"));
+    tm = fake_timer(e, 0);
+    CHECK(tm != NULL && as_warns == 0);
+    CHECK(as_listed(e, "timer.lead_ms", GPTPS_SETTING_UINT, "0"));           /* GPTPS_TIMER_ZERO */
+    CHECK(as_listed(e, "timer.misfire_grace_ms", GPTPS_SETTING_UINT, "1000"));
+    CHECK(as_refused(e, "timer.lead_ms", "-1") && as_refused(e, "timer.lead_ms", "1.5"));
+    CHECK(as_refused(e, "timer.lead_ms", "18446744073709551615"));
+    CHECK(as_refused(e, "timer.lead_ms", "9007199254740993"));               /* 2^53 + 1: past a double */
+    CHECK(as_refused(e, "timer.misfire_grace_ms", "9007199254740993"));
+    CHECK(as_refused(e, "timer.misfire_grace_ms", "later"));
+
+    /* --- the lead: every schedule is keyed again, in order, and no release moves --- */
+    t0 = g_mono;
+    job_init(&j, GPTPS_TIMER_OVERLAP_ALLOW, GPTPS_TIMER_MISFIRE_COALESCE);
+    CHECK(gptps_timer_add_interval(tm, &j, 1000000, 100000, &a) == GPTPS_OK);
+    for (i = 0; i < 20; ++i)
+        CHECK(gptps_timer_add_interval(tm, &j, 1000000, 200000u + (unsigned)((i * 7) % 20) * 1000u, &many[i]) == GPTPS_OK);
+    CHECK(next_of(tm) == 100000);
+    CHECK(as_set(e, "timer.lead_ms", "9007199254740992"));                   /* due now, whenever it is */
+    CHECK(next_of(tm) == 0);
+    CHECK(as_set(e, "timer.lead_ms", "5000"));
+    CHECK(next_of(tm) == 95000);
+    CHECK(info_of(tm, a).next_mono_ms == t0 + 100000);
+    g_mono = t0 + 95000;
+    pump(e, tm);
+    CHECK(info_of(tm, a).fired == 1 && g_runs == 0);                         /* ahead, parked */
+    CHECK(gptps_item_state(e, info_of(tm, a).last_handle, &ph, &why) == GPTPS_OK);
+    CHECK(ph == GPTPS_ITEM_DELAYED && why == GPTPS_WAIT_NOT_BEFORE);
+    /* shorter again: the one submitted keeps its place, and is not submitted twice */
+    CHECK(as_set(e, "timer.lead_ms", "0"));
+    CHECK(gptps_item_state(e, info_of(tm, a).last_handle, &ph, &why) == GPTPS_OK && ph == GPTPS_ITEM_DELAYED);
+    g_mono = t0 + 100000;
+    CHECK(gptps_timer_tick(tm, NULL) == GPTPS_OK && info_of(tm, a).fired == 1);
+    CHECK(info_of(tm, a).next_mono_ms == t0 + 1100000);
+    CHECK(next_of(tm) == 100000);
+    /* and with the new lead the others go in their own order */
+    CHECK(as_set(e, "timer.lead_ms", "3000"));
+    for (i = 0; i < 20; ++i) {
+        int k, n = 0;
+        g_mono = t0 + 197000 + (uint64_t)i * 1000;
+        CHECK(next_of(tm) == 0);
+        CHECK(gptps_timer_tick(tm, NULL) == GPTPS_OK);
+        for (k = 0; k < 20; ++k) n += (int)info_of(tm, many[k]).fired;
+        CHECK(n == i + 1);
+    }
+    for (i = 0; i < 20; ++i) CHECK(gptps_timer_remove(tm, many[i]) == GPTPS_OK);
+    CHECK(gptps_timer_remove(tm, a) == GPTPS_OK);
+    /* a schedule that waits for its run to end is still decided at its release */
+    CHECK(as_set(e, "timer.lead_ms", "0"));
+    job_init(&j, GPTPS_TIMER_OVERLAP_SKIP, GPTPS_TIMER_MISFIRE_COALESCE);
+    CHECK(gptps_timer_add_interval(tm, &j, 10000, 0, &sk) == GPTPS_OK);
+    g_pend_first = 1; g_pend_id = sk;
+    pump(e, tm);
+    CHECK(g_have_tok && next_of(tm) == 10000);
+    CHECK(as_set(e, "timer.lead_ms", "4000"));
+    CHECK(next_of(tm) == 10000);
+    CHECK(gptps_complete(e, g_tok, GPTPS_OK, NULL, 0) == GPTPS_OK);
+    CHECK(next_of(tm) == 6000);
+    CHECK(gptps_timer_remove(tm, sk) == GPTPS_OK);
+
+    /* --- a wall-clock step nobody has looked at yet is seen through a new lead --- */
+    CHECK(as_set(e, "timer.lead_ms", "0"));
+    job_init(&j, GPTPS_TIMER_OVERLAP_ALLOW, GPTPS_TIMER_MISFIRE_COALESCE);
+    w0 = g_wall;
+    CHECK(gptps_timer_add_cron(tm, &j, "* * * * *", 0, &b) == GPTPS_OK);
+    CHECK(next_of(tm) == 30000);
+    g_wall = w0 - 5 * DAY_MS;
+    CHECK(as_set(e, "timer.lead_ms", "10000"));
+    CHECK(info_of(tm, b).next_wall_ms == w0 - 5 * DAY_MS + 30000);
+    CHECK(next_of(tm) == 20000);
+    CHECK(gptps_timer_remove(tm, b) == GPTPS_OK);
+
+    /* --- the grace: for the schedules that named none --- */
+    CHECK(as_set(e, "timer.lead_ms", "0"));
+    job_init(&j, GPTPS_TIMER_OVERLAP_ALLOW, GPTPS_TIMER_MISFIRE_SKIP);
+    CHECK(gptps_timer_add_interval(tm, &j, 100000, 10000, &a) == GPTPS_OK);
+    j.misfire_grace_ms = 1000;
+    CHECK(gptps_timer_add_interval(tm, &j, 100000, 10000, &own) == GPTPS_OK);
+    j.misfire_grace_ms = GPTPS_TIMER_ZERO;
+    CHECK(gptps_timer_add_interval(tm, &j, 100000, 10000, &none) == GPTPS_OK);
+    g_mono += 11000; pump(e, tm);                                            /* 1000 late: the default grace */
+    CHECK(info_of(tm, a).fired == 1 && info_of(tm, own).fired == 1 && info_of(tm, none).missed == 1);
+    CHECK(as_set(e, "timer.misfire_grace_ms", "5000"));
+    g_mono += 104000; pump(e, tm);                                           /* 5000 late */
+    CHECK(info_of(tm, a).fired == 2 && info_of(tm, a).misfires == 0);
+    CHECK(info_of(tm, own).fired == 1 && info_of(tm, own).missed == 1 && info_of(tm, none).missed == 2);
+    CHECK(as_set(e, "timer.misfire_grace_ms", "0"));
+    g_mono += 95001; pump(e, tm);                                            /* 1 late */
+    CHECK(info_of(tm, a).fired == 2 && info_of(tm, a).missed == 1);
+    CHECK(info_of(tm, own).fired == 2 && info_of(tm, none).missed == 3);
+    CHECK(as_warns == 0);
+
+    /* --- a second timer: its own config, one WARN --- */
+    t2 = lead_timer(e, 7000);
+    CHECK(t2 != NULL && as_warns == 1 && strstr(as_last_warn, "timer.lead_ms") != NULL);
+    CHECK(as_is(e, "timer.lead_ms", "0"));
+    CHECK(as_set(e, "timer.lead_ms", "1"));
+    job_init(&j, GPTPS_TIMER_OVERLAP_ALLOW, GPTPS_TIMER_MISFIRE_COALESCE);
+    CHECK(gptps_timer_add_interval(t2, &j, 100000, 100000, &b) == GPTPS_OK);
+    CHECK(next_of(t2) == 93000);
+    gptps_timer_stop(t2, GPTPS_TIMER_STOP_CANCEL);
+    gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL);
+    CHECK(as_set(e, "timer.lead_ms", "2"));                                  /* stopped: kept, and harmless */
+    gptps_shutdown(e);
+    CHECK(all_terminal_once());
+    gptps_timer_close(t2);
+    gptps_timer_close(tm);
+
+    /* --- a config file, read before the timer is there; saved, and opened again --- */
+    memset(&c, 0, sizeof c); c.struct_size = sizeof c;
+    c.lead_ms = 9; c.mono_ms = fake_mono; c.wall_ms = fake_wall;
+    e = as_open(PATH, "[timer]\nlead_ms = 250\nmisfire_grace_ms = 0\n", GPTPS_RUN_MANUAL, 1);
+    if (!e) return;
+    tm = gptps_timer_create(e, &c);
+    CHECK(as_is(e, "timer.lead_ms", "250") && as_is(e, "timer.misfire_grace_ms", "0"));
+    CHECK(gptps_config_check(e) == GPTPS_OK && as_warns == 0);
+    CHECK(gptps_timer_add_interval(tm, &j, 1000, 1000, &a) == GPTPS_OK && next_of(tm) == 750);
+    CHECK(as_set(e, "timer.lead_ms", "300") && as_set(e, "timer.misfire_grace_ms", "40"));
+    CHECK(gptps_settings_save(e, SAVED) == GPTPS_OK);
+    gptps_shutdown(e); gptps_timer_close(tm);
+    e = as_open(SAVED, NULL, GPTPS_RUN_MANUAL, 1);
+    if (!e) return;
+    tm = gptps_timer_create(e, &c);
+    CHECK(as_is(e, "timer.lead_ms", "300") && as_is(e, "timer.misfire_grace_ms", "40"));
+    gptps_shutdown(e); gptps_timer_close(tm);
+    remove(PATH); remove(SAVED);
+    gptps_set_log_sink(NULL, NULL);
+}
+
 int main(int argc, char **argv)
 {
     /* the gate runs alone, as timer_perf, so the runs that skip timing-shape tests
@@ -1203,6 +1366,7 @@ int main(int argc, char **argv)
     case_cron_timer();
     case_cron_back();
     case_cron_cap();
+    case_settings();
     if (fails) { printf("test_timer: %d failure(s)\n", fails); return 1; }
     printf("test_timer: OK\n");
     return 0;

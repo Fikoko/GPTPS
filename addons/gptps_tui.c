@@ -218,6 +218,7 @@ static uint64_t tui_now_us(void)
 #define TUI_DISARM_DEF 60000u
 #define TUI_DISARM_MIN 100
 #define TUI_DISARM_MAX 86400000
+#define TUI_KEEP_MAX   31536000     /* tui.recent_keep_s: at most a year */
 
 /* ---- the KPI ladder ----------------------------------------------------------------
  * The public gptps_tui_kpi values keep their 1.10 numbers, so they are not in ladder
@@ -293,7 +294,7 @@ typedef struct {
     void    *payload;
     size_t   plen;
     int      has_opts;                 /* gptps_tui_add_task_ex: the hotkey submits with these */
-    gptps_submit_options opts;
+    gptps_submit_ext opts;             /* base.struct_size covers it all: a tag and a start too (1.17) */
 } tui_ui;
 #if TUI_TASKS_CAP > 32767
 #  error "tui_ui.head/next are int16_t: TUI_TASKS_CAP must fit"
@@ -307,6 +308,7 @@ typedef struct {
     char     name[TUI_NAME_CAP];
     uint64_t hash;                     /* name_hash(name): compared before the strcmp */
     int      ui;                       /* its tui_ui entry, or -1 (label = name, no hotkey) */
+    int      prog;                     /* its slot in gptps_tui.prog, plus 1 (0: none) */
     /* 64-bit: a 32-bit count wraps after ~12 h at 100k events/s */
     uint64_t started, finished, failed, retried, dead, dropped;
     /* queue->finish latency of FINISHED items only: an item that ends dead-lettered,
@@ -316,8 +318,16 @@ typedef struct {
      * values measured differently are not compared, so a different method replaces the
      * column's value and its method rather than joining them. */
     uint64_t mem_peak;
-    char     mem_method[40];
+    char     mem_method[32];           /* cut: 40 before 1.17, whose wait_h took the 8 */
+    /* the newest item of the type that was queued, retried or snoozed (1.17): the one a frame
+     * asks the engine about (look_engine). The row's size is the released one, so a
+     * tui.budget_kb that held the dashboard still does. */
+    gptps_handle wait_h;
 } tui_task;
+/* What a running item last reported through gptps_progress (1.17): one per TASKS row, for at
+ * most TUI_PROGS rows at once - a further type takes a slot in turn. */
+#define TUI_PROGS 16
+typedef struct { gptps_handle h; uint64_t done, total; int row; } tui_prog;
 
 /* A handle-table slot (see "handle table"). `ts` is the QUEUED time once the QUEUED has
  * been seen, and before that the time of a FINISHED that outran it (owe_fin), whose
@@ -329,6 +339,7 @@ typedef struct {
     uint32_t     att;                  /* highest attempt started or ended this cycle */
     uint32_t     ann;                  /* highest attempt a RETRIED announced this cycle */
     uint8_t      state, seen_q, owe_fin;
+    uint8_t      snz;                  /* TS_PENDING because its run was set aside (SNOOZED) */
 } tui_slot;
 
 /* A RECENT record. Why a FAILED failed is kept as the event left it - the dashboard's own
@@ -765,6 +776,13 @@ typedef struct {
     uint64_t started, finished, failed, dead, dropped, lat_sum, lat_max, lat_n, mem_peak;
     char     pq[3][16];                /* p50 / p95 / p99 (FULL, a wide terminal) */
 } tui_vrow;
+/* A type's note under the TASKS table (1.17): the last progress of one of its items, and why
+ * its newest waiting item waits (a gptps_wait_reason; 0: nothing to say). */
+#define TUI_NOTES 16
+typedef struct { char label[56]; int has_prog, why; uint64_t done, total; } tui_note;   /* the label: 16 columns are shown */
+/* what look_engine asked of the engine for a row, and the answer */
+#define TUI_LOOKS 64
+typedef struct { gptps_handle h; int row, why; } tui_look;
 typedef struct { uint64_t ms, fin; } tui_rs;   /* a done/s snapshot: when, and the finished count */
 typedef struct {
     /* header */
@@ -780,7 +798,16 @@ typedef struct {
     int      has_tasks, pcols, mcols, nrows, more, nfold, fold_more, max_tasks, lat_cap, has_tab;
     uint64_t lat_untracked, lat_unmatched;
     size_t   rows_at;                  /* where this frame's rows begin, after the header (tui_finish) */
+    /* WAITS (1.17; see look_engine): the engine's own counts of what is held, awaits
+     * gptps_complete or waits for a time, and the notes; look_at: when this frame
+     * should ask again with no event to say so (0: no need; look_due: as the last look set it),
+     * look_next_us: not before (TUI_DUTY), look_evs: the events seen at the last look */
+    uint64_t w_held, w_ext, w_delayed, w_snz, look_at, look_due, look_next_us, look_evs;
+    int      look_on, w_line, nlook, nnotes, notes_more, note_rows;
+    tui_look look[TUI_LOOKS];
+    tui_note notes[TUI_NOTES];
     /* RECENT */
+    uint64_t keep_ms;
     int      has_rec, act_on, scroll, nrec;
     uint64_t frame_unseen, rec_t0;     /* rec_t0: install time, RECENT's 0 */
     int      toast_on;
@@ -795,6 +822,7 @@ typedef struct {
     /* ARM (1.13): the "recording since first view" line - shown while the record is younger
      * than the session; its age, when it began after install, the disarms so far, disarm_ms */
     int      arm_show, arm_mode;
+    uint32_t look_chg;                 /* WAITS: when look_engine last saw new events (ms, wrapping) */
     uint64_t arm_age, arm_after, arm_disarms, arm_dms;
     /* the live loop: when this frame next changes with no event (0: never), and the state
      * generation it shows */
@@ -883,6 +911,8 @@ struct gptps_tui {
     /* gptps_tui_add_task's entries (see tui_ui); max_tasks is cfg.max_tasks, resolved. */
     tui_ui          *ui;
     int              nui, ui_cap, max_tasks;
+    tui_prog         prog[TUI_PROGS];   /* the running items' progress (see tui_prog); prog_n: the next to give up */
+    unsigned         prog_n;
     /* TASKS storage (the TASKS tier and up, while shown; NULL else): rows[0..nrows), row 0 = '(other)'; the
      * name index (tidx_mask + 1 int32 slots, -1 empty, at most half full); and the set of
      * the folded types' name hashes (TUI_FOLD_SLOTS; 0 empty). */
@@ -913,6 +943,10 @@ struct gptps_tui {
     uint64_t         drop_pend;     /* unseen records a resize / free / tier drop took out, not yet
                                      * on a frame's RECENT line (added there by the next one) */
     int              p_warned;      /* the WARN for the first PROBLEMS record lost has been logged */
+    int              look_blind;    /* q / term may miss work the engine holds (queued before install, or
+                                     * at OFF): look_engine asks it whatever they say (see look_seen) */
+    uint64_t         keep_ms;       /* tui.recent_keep_s x 1000: records older leave RECENT (0: kept) */
+    uint64_t         snz;           /* SNOOZED events seen (GAUGE and up): whether "delayed" is worth a line */
     /* FULL: the percentile histograms, TUI_HIST_B buckets per TASKS row (NULL below) */
     uint64_t        *hist;
     uint64_t         cancel;        /* FAILED with GPTPS_E_CANCELLED (also in fail and term) */
@@ -933,6 +967,7 @@ struct gptps_tui {
     gptps_handle     orph[TUI_ORPHANS];
     int              orph_n, orph_head;
     uint64_t         g_pend, g_run;
+    uint64_t         g_snz;         /* of g_pend, those waiting after a SNOOZED (1.17) */
     int              trk_lb;
     uint64_t         lb_gen;
     int              observing;     /* the observer is registered: a resync can be trusted */
@@ -1347,6 +1382,7 @@ static tui_slot *trk_find(gptps_tui *t, gptps_handle h)
 static void trk_state(gptps_tui *t, tui_slot *sl, int st)
 {
     if (sl->state == st) return;
+    if (sl->snz) { sl->snz = 0; t->g_snz--; }
     if (sl->state == TS_PENDING) t->g_pend--;
     else if (sl->state == TS_RUNNING) t->g_run--;
     else if (sl->state == TS_DONE) t->tab_done--;
@@ -1465,7 +1501,7 @@ static int trk_event(gptps_tui *t, const gptps_event *ev, tui_task *tk)
     case GPTPS_EV_SNOOZED:
         /* ABI 2.12: the run was set aside (snoozed or preempted) and the handle waits to
          * run again - pending, not over, and no attempt spent. */
-        if (sl->state == TS_RUNNING) trk_state(t, sl, TS_PENDING);
+        if (sl->state == TS_RUNNING) { trk_state(t, sl, TS_PENDING); sl->snz = 1; t->g_snz++; }
         break;
     case GPTPS_EV_RETRIED:
         if (ev->attempt > sl->ann) sl->ann = ev->attempt;
@@ -1542,6 +1578,14 @@ static void trk_resync(gptps_tui *t, int force)
     if (cleared) tui_kick(t);
 }
 
+/* The totals started again (install, or a tier above OFF): with the engine idle and the two
+ * equal, q > term says from here on whether it may hold work (see look_engine). */
+static void look_seen(gptps_tui *t)
+{
+    int idle = engine_idle(t->e);
+    mu_lock(&t->mu); t->look_blind = !idle || t->q != t->term; mu_unlock(&t->mu);
+}
+
 /* When a frame is due for a look trk_resync held back (gptps_now_ms terms; 0: none). */
 static uint64_t rs_due_ms(gptps_tui *t, uint64_t now)
 {
@@ -1573,6 +1617,72 @@ static uint64_t ring_held(uint64_t seq, uint64_t base, int cap) { uint64_t n = s
 static uint64_t ring_unseen_lost(uint64_t seq, uint64_t seen, int cap)
 { uint64_t u = seq - seen; return u > (uint64_t)(cap > 0 ? cap : 0) ? u - (uint64_t)(cap > 0 ? cap : 0) : 0; }
 
+/* AGE (1.17; tui.recent_keep_s), mu held: take the records older than keep_ms out of both
+ * rings. The oldest leave first, by moving *_base past them - nothing is freed or copied, and
+ * the event path knows nothing of it; each record is looked at once, so the cost is one
+ * compare a frame and one a record. Expired is not lost: what was OVERWRITTEN unseen until
+ * now is counted as ever, and the expired are taken as seen. Returns when the next record
+ * is due to go (0: none), at least a second away, so a burst leaves in one frame, not many. */
+static void ring_age(uint64_t seq, uint64_t *seen, uint64_t *base, uint64_t *lost, uint64_t *drop_pend, int cap, uint64_t to)
+{
+    uint64_t over = ring_unseen_lost(seq, *seen, cap);
+    *base = to;
+    if (*seen + over >= to) return;      /* all of them were on a frame, or counted by the next one */
+    *lost += over; *drop_pend += over; *seen = to;
+}
+static uint64_t rec_age(gptps_tui *t, uint64_t now)
+{
+    uint64_t keep = t->keep_ms, held, n, nx = 0, due;
+    if (!keep) return 0;
+    held = ring_held(t->p_seq, t->p_base, t->prob ? t->pcap : 0);
+    for (n = held; n; --n) {             /* the n-th newest: the oldest first */
+        due = t->prob[(t->phead - (int)n + t->pcap) % t->pcap].ts + keep;
+        if (due > now) { nx = due; break; }
+    }
+    if (n < held) ring_age(t->p_seq, &t->p_seen, &t->p_base, &t->p_lost, &t->drop_pend, t->pcap, t->p_seq - n);
+    held = ring_held(t->a_seq, t->a_base, t->act ? t->acap : 0);
+    for (n = held; n; --n) {
+        due = t->act[(t->ahead - (int)n + t->acap) % t->acap].ts + keep;
+        if (due > now) { if (!nx || due < nx) nx = due; break; }
+    }
+    if (n < held) ring_age(t->a_seq, &t->a_seen, &t->a_base, &t->a_lost, &t->drop_pend, t->acap, t->a_seq - n);
+    return nx && nx < now + 1000u ? now + 1000u : nx;
+}
+
+/* PROGRESS (ABI 2.12) is no part of an item's life: it goes past the counts, the journals and
+ * the handle table (trk_event would give a handle it does not hold a live slot, as if it had
+ * started) into its type's row, where the last one stands until its item's run ends. The core
+ * thins it to one per attempt each GPTPS_PROGRESS_MIN_MS. A folded type has no row: dropped. */
+static void on_progress(gptps_tui *t, const gptps_event *ev)
+{
+    const gptps_measure *d = gptps_event_measure(ev, GPTPS_M_PROGRESS_DONE),
+                        *n = gptps_event_measure(ev, GPTPS_M_PROGRESS_TOTAL);
+    int r = -1, kick = 0;
+    if (!d || !ev->handle) return;
+    mu_lock(&t->mu);
+    if (t->tasks) {
+        uint64_t h = name_hash(ev->task_name);
+        if ((r = row_lookup(t, ev->task_name, h)) < 0) r = row_add(t, ev->task_name, h);
+    }
+    if (r > 0) {
+        tui_task *tk = &t->tasks[r];
+        tui_prog *p;
+        if (!tk->prog) {                 /* a slot: a free one, else the next one round */
+            int k = 0;
+            while (k < TUI_PROGS && t->prog[k].h) ++k;
+            if (k == TUI_PROGS) k = (int)(t->prog_n++ % TUI_PROGS);
+            if (t->prog[k].h) t->tasks[t->prog[k].row].prog = 0;
+            t->prog[k].row = r; tk->prog = k + 1;
+        }
+        p = &t->prog[tk->prog - 1];
+        p->h = ev->handle; p->done = d->value; p->total = n ? n->value : 0;
+        t->gen++;
+        if (!t->dirty) { t->dirty = 1; if (t->waiting) { t->waiting = 0; t->h_kicks++; kick = 1; } }
+    }
+    mu_unlock(&t->mu);
+    if (kick) tui_kick(t);               /* after the lock, as tui_on_event does */
+}
+
 static void tui_on_event(const gptps_event *ev, void *ud)
 {
     gptps_tui *t = (gptps_tui *)ud;
@@ -1583,9 +1693,8 @@ static void tui_on_event(const gptps_event *ev, void *ud)
     /* A running job's samples (measure.sample_ms) are not part of any item's life: they
      * would only flood the log. The peak column reads the attempts' own measurements. */
     if (ev->kind == GPTPS_EV_SAMPLE) return;
-    /* Nor is a body's progress report (ABI 2.12), nor a kind a later engine adds: none
-     * of them moves a handle, and trk_event would give an unknown kind for a handle it
-     * does not hold a live slot, as if it had started. */
+    if (ev->kind == GPTPS_EV_PROGRESS) { on_progress(t, ev); return; }
+    /* Nor is a kind a later engine adds: it moves no handle this knows how to follow. */
     if (ev->kind > GPTPS_EV_SNOOZED) return;
     mu_lock(&t->mu);
     t->gen++;
@@ -1611,7 +1720,7 @@ static void tui_on_event(const gptps_event *ev, void *ud)
         case GPTPS_EV_RETRIED:       t->retr++; break;
         /* ABI 2.12: a run set aside (snoozed or preempted) - it ends a run, not the
          * handle, and is no failure */
-        case GPTPS_EV_SNOOZED:       if (g && t->inflight) t->inflight--; break;
+        case GPTPS_EV_SNOOZED:       t->snz++; if (g && t->inflight) t->inflight--; break;
         case GPTPS_EV_DEAD_LETTERED: t->dead++; t->term++; break;
         /* a terminal failure like a dead letter, just not retained (on_failure =
          * drop): it was missing from every count and showed as "?" in the log */
@@ -1653,11 +1762,15 @@ static void tui_on_event(const gptps_event *ev, void *ud)
                 tk->mem_peak = pm->value;
             }
         }
+        if (tk->prog && t->prog[tk->prog - 1].h == ev->handle) {   /* its run ended, or begins again */
+            t->prog[tk->prog - 1].h = 0; tk->prog = 0;
+        }
         switch (ev->kind) {
+            case GPTPS_EV_QUEUED: case GPTPS_EV_SNOOZED: tk->wait_h = ev->handle; break;
             case GPTPS_EV_STARTED:       tk->started++;  break;
             case GPTPS_EV_FINISHED:      tk->finished++; break;
             case GPTPS_EV_FAILED:        tk->failed++;   break;
-            case GPTPS_EV_RETRIED:       tk->retried++;  break;
+            case GPTPS_EV_RETRIED:       tk->retried++; tk->wait_h = ev->handle; break;
             case GPTPS_EV_DEAD_LETTERED: tk->dead++;     break;
             case GPTPS_EV_DROPPED:       tk->dropped++;  break;
             default: break;
@@ -2766,6 +2879,7 @@ static const tui_help TUI_HELP[] = {
     { 'H', "", "Task manager" },
     { 'K', "Enter", "inspect a task's settings" },
     { 'K', "a/c/n/d", "pause/resume \xc2\xb7 clone \xc2\xb7 new \xc2\xb7 delete" },
+    { 'K', "h", "hold / release: a held type takes submits and starts none; a paused one refuses submits" },
     { 'K', "R", "read the engine's counts again now (the same rule)" },
     { ' ', "", "" },
     { 'H', "", "Dead letters" },
@@ -2853,18 +2967,28 @@ static size_t render_tasks(gptps_tui *t, char *buf, size_t cap)
     int color = t->cfg.color;
     const char *B = color ? "\x1b[1m" : "", *INV = color ? "\x1b[7m" : "", *D = color ? "\x1b[2m" : "",
                *R = color ? "\x1b[31m" : "", *G = color ? "\x1b[32m" : "", *Y = color ? "\x1b[33m" : "", *X = color ? "\x1b[0m" : "";
-    char pn[sizeof t->prompt_name * 2], keys[200];
+    char pn[sizeof t->prompt_name * 2], keys[200], hk[200];
     int room, first, more, krows, W = draw_width(t) - 1, nw = 18, wexec = 1, wpri = 1, dsplit = 0;
     const tui_ctask *dk = NULL;           /* the task a delete prompt asks about, by its NAME */
-    snprintf(keys, sizeof keys, "%s move\t%s inspect\t%s back\ta pause\tc clone\tn new\nd delete\tR re-read\tq quit",
-             a_ud(t), a_rt(t), a_lt(t));
+    snprintf(keys, sizeof keys, "%s move\t%s inspect\t%s back\ta pause\th %s\tc clone\tn new\nd delete\tR re-read\tq quit",
+             a_ud(t), a_rt(t), a_lt(t),
+             t->task_sel >= 0 && (size_t)t->task_sel < n && c->tasks[t->task_sel].held ? "release" : "hold");
     keys_wrap(t, NULL, 0, 0, keys, &krows);
     if (t->prompt_kind == TUI_PK_CONFIRM_DELETE) {
         char one[512];
         for (i = 0; i < n && !dk; ++i) if (strcmp(c->tasks[i].name, t->prompt_name) == 0) dk = &c->tasks[i];
-        if (dk) {                         /* one row when it fits, else the question and the keys */
-            snprintf(one, sizeof one, "Delete '%s'?  %u queued, %u in-flight.  [y] remove (pause+drain)  [x] cancel-force  [n] no",
-                     tui_cl(t->prompt_name, pn, sizeof pn), dk->queued, dk->running);
+        if (dk && dk->held) {
+            /* [y] on a held type lifts the hold (tasks_press), so what was held back RUNS: said
+             * first, in the legend's place - the final fit keeps "keys:" on a short terminal, and
+             * the pane's other keys only cancel here */
+            if (dk->queued) snprintf(hk, sizeof hk, "keys: [y] RUNS the %u queued (lifts the hold)  "
+                                     "[x] cancel-force  [n] no", dk->queued);
+            else snprintf(hk, sizeof hk, "keys: [y] remove (if busy, lifts the hold: anything queued RUNS)  "
+                          "[x] cancel-force  [n] no");
+            wrap_text(NULL, 0, 0, draw_width(t), "", "", "", hk, &krows);
+        } else if (dk) {                  /* one row when it fits, else the question and the keys */
+            snprintf(one, sizeof one, "Delete '%s'?  %u queued, %u in-flight.  [y] remove (%s)  [x] cancel-force  [n] no",
+                     tui_cl(t->prompt_name, pn, sizeof pn), dk->queued, dk->running, "pause+drain");
             dsplit = u8_cols(one) > W;
         }
     }
@@ -2918,10 +3042,13 @@ static size_t render_tasks(gptps_tui *t, char *buf, size_t cap)
     if (more) pos = appendf(buf, cap, pos, "  %s+%d more (%s to scroll)%s\n", D, more, a_ud(t), X);
     if (t->prompt_kind == TUI_PK_CONFIRM_DELETE) {
         const tui_ctask *k = dk;              /* resolved by the captured NAME, not a stale index */
-        if (k)
-            pos = appendf(buf, cap, pos, "\n%sDelete '%s'?%s  %u queued, %u in-flight.%s%s[y]%s remove (pause+drain)  %s[x]%s cancel-force  %s[n]%s no\n",
+        if (k && k->held)
+            pos = appendf(buf, cap, pos, "\n%sDelete HELD '%s'?%s  %u queued, %u in-flight.\n",
+                          R, tui_cl(t->prompt_name, pn, sizeof pn), X, k->queued, k->running);
+        else if (k)
+            pos = appendf(buf, cap, pos, "\n%sDelete '%s'?%s  %u queued, %u in-flight.%s%s[y]%s remove (%s)  %s[x]%s cancel-force  %s[n]%s no\n",
                           R, tui_cl(t->prompt_name, pn, sizeof pn), X, k->queued, k->running, dsplit ? "\n" : "  ",
-                          B, X, B, X, B, X);
+                          B, X, "pause+drain", B, X, B, X);
         else
             pos = appendf(buf, cap, pos, "\n%s'%s' is gone.%s  any key to dismiss\n", R, tui_cl(t->prompt_name, pn, sizeof pn), X);
     } else if (t->prompt_kind == TUI_PK_CLONE_NAME || t->prompt_kind == TUI_PK_NEW_NAME || t->prompt_kind == TUI_PK_NEW_ARGV) {
@@ -2937,7 +3064,8 @@ static size_t render_tasks(gptps_tui *t, char *buf, size_t cap)
     pos = status_line(t, buf, cap, pos, "", D, X);
     pos = pc_footer(t, buf, cap, pos, "core counts", D, X);
     pos = appendf(buf, cap, pos, "\n");
-    pos = keys_wrap(t, buf, cap, pos, keys, NULL);
+    if (dk && dk->held) pos = wrap_text(buf, cap, pos, draw_width(t), "", R, X, hk, NULL);
+    else pos = keys_wrap(t, buf, cap, pos, keys, NULL);
     return pos;                           /* unclamped: gptps_tui_render / tui_frame finish it */
 }
 
@@ -3287,6 +3415,73 @@ static size_t counts_flow(const tui_view *v, int W, char *buf, size_t cap, size_
 }
 static int counts_rows(const tui_view *v, int W) { int r; counts_flow(v, W, NULL, 0, 0, &r); return r; }
 
+/* The waits line (1.17), in one row: what waits other than for its turn. "" when nothing does.
+ * Snoozed is counted per handle by the handle table (LATENCY and up); below it the engine's
+ * "delayed" - a snooze, a retry's backoff, a start time - stands for it, once one was seen. */
+static void waits_text(const tui_view *v, char *b, size_t cap)
+{
+    size_t p = 0;
+    b[0] = 0;
+    if (v->w_held) p = appendf(b, cap, p, "waiting: %llu held", (unsigned long long)v->w_held);
+    if (v->w_snz) p = appendf(b, cap, p, "%s%llu snoozed", p ? ", " : "waiting: ", (unsigned long long)v->w_snz);
+    else if (v->w_delayed) p = appendf(b, cap, p, "%s%llu delayed", p ? ", " : "waiting: ", (unsigned long long)v->w_delayed);
+    if (v->w_ext) (void)appendf(b, cap, p, "%s%llu external", p ? ", " : "waiting: ", (unsigned long long)v->w_ext);
+}
+
+/* a gptps_wait_reason, as a note says it: "<type> waits (...)" */
+static const char *wait_str(int why)
+{
+    switch (why) {
+    case GPTPS_WAIT_SLOTS:      return "slot";
+    case GPTPS_WAIT_MEMORY:     return "memory";
+    case GPTPS_WAIT_RESOURCE:   return "resource";
+    case GPTPS_WAIT_RESERVED:   return "reserved";
+    case GPTPS_WAIT_PAUSED:     return "held";
+    case GPTPS_WAIT_DEFERRED:   return "deferred";
+    case GPTPS_WAIT_NOT_BEFORE: return "start time";
+    case GPTPS_WAIT_BACKOFF:    return "backoff";
+    case GPTPS_WAIT_SNOOZED:    return "snoozed";
+    default:                    return "?";
+    }
+}
+
+/* The notes, flowed onto at most `max` rows of width W; what does not fit is "+N more".
+ * Returns pos; with cap 0 it only counts the rows (*rows). */
+static size_t notes_flow(const tui_view *v, int W, int max, char *buf, size_t cap, size_t pos, int *rows)
+{
+    const char *D = v->color ? "\x1b[2m" : "", *C = v->color ? "\x1b[36m" : "", *X = v->color ? "\x1b[0m" : "";
+    int k, r = 1, col = 7;
+    pos = appendf(buf, cap, pos, "  %snow:%s ", D, X);
+    for (k = 0; k < v->nnotes; ++k) {
+        const tui_note *n = &v->notes[k];
+        char lb[TUI_NAME_CAP * 2], pr[64], wt[48], a[16], b[16], full[TUI_NAME_CAP * 2 + 128];
+        int left = v->nnotes - k - 1 + v->notes_more, w, res = r == max && left ? 10 : 0;   /* room for "+N more" */
+        pr[0] = wt[0] = 0;
+        if (n->has_prog && n->total) {
+            double pc = (double)n->done * 100.0 / (double)n->total;
+            snprintf(pr, sizeof pr, " %s/%s (%d%%)", fmt_count(a, sizeof a, n->done), fmt_count(b, sizeof b, n->total),
+                     pc >= 100.0 ? 100 : (int)pc);
+        } else if (n->has_prog) snprintf(pr, sizeof pr, " %s done", fmt_count(a, sizeof a, n->done));
+        if (n->why) snprintf(wt, sizeof wt, "%s waits (%s)", pr[0] ? ", next" : "", wait_str(n->why));
+        tui_cell(n->label, lb, sizeof lb, u8_cols(n->label) < 16 ? u8_cols(n->label) : 16);
+        snprintf(full, sizeof full, "%s%s%s", lb, pr, wt);
+        w = u8_cols(full);
+        if (k && col + 3 + w > W - 1 - res) {
+            if (r == max) { pos = appendf(buf, cap, pos, "  %s+%d more%s", D, left + 1, X); k = v->nnotes; break; }
+            ++r; col = 7;
+            pos = appendf(buf, cap, pos, "\n       ");
+        } else if (k) { pos = appendf(buf, cap, pos, " %s%s%s ", D, v->uni ? "\xc2\xb7" : "|", X); col += 3; }
+        if (col + w > W - 1) pos = appendf(buf, cap, pos, "%.*s", (int)u8_fit(full, W - 1 - col), full);
+        else pos = appendf(buf, cap, pos, "%s%s%s%s%s%s%s", lb, C, pr, X, D, wt, X);
+        col += w;
+    }
+    if (k == v->nnotes && v->notes_more && col + 10 <= W - 1)
+        pos = appendf(buf, cap, pos, "  %s+%d more%s", D, v->notes_more, X);
+    pos = appendf(buf, cap, pos, "\n");
+    if (rows) *rows = r;
+    return pos;
+}
+
 /* The TASKS columns (TC_* bits) and the label's width at width W: the 77-column row of 1.15.0,
  * with max ms and the percentiles past it when they fit (88 / 100 / 109 columns, as before);
  * narrower, the columns go in this order - peak MB, avg ms, then the label from 16 to 12
@@ -3324,7 +3519,7 @@ static void tasks_columns(tui_view *v, int W)
 static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_t *warn_plost)
 {
     int R = v->R, W = v->W, i, k, n;
-    uint64_t nx_rate = 0, nx_peak = 0, nx_clock, nx_adapt = 0, nx_src = 0, nx_arm = 0;
+    uint64_t nx_rate = 0, nx_peak = 0, nx_clock, nx_adapt = 0, nx_src = 0, nx_arm = 0, nx_age;
     mu_lock(&t->mu);
     *warn_plost = 0;
     /* This frame shows the journals: what left them since the last one was not shown. */
@@ -3336,6 +3531,8 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
         if (t->prob || t->act) { t->frame_unseen += t->drop_pend; t->drop_pend = 0; }  /* RECENT is shown */
         if (t->p_lost && !t->p_warned) { t->p_warned = 1; *warn_plost = t->p_lost; }
     }
+    nx_age = rec_age(t, now);            /* after the losses: what is too old leaves, not lost */
+    v->keep_ms = t->keep_ms;
     v->gen = t->gen;
     if (loop) t->dirty = 0;
     v->src_warn = 0;
@@ -3429,6 +3626,24 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
     v->lat_untracked = t->lat_untracked; v->lat_unmatched = t->lat_unmatched;
     v->has_rec = t->prob || t->act; v->act_on = t->act != NULL;
     v->frame_unseen = t->frame_unseen;
+    /* WAITS: the engine's counts are look_engine's; the notes, of the types this height can list */
+    v->w_snz = v->look_on ? t->g_snz : 0;
+    if (t->tab || !t->snz) v->w_delayed = 0;
+    v->w_line = v->w_held || v->w_ext || v->w_snz || v->w_delayed;
+    v->nnotes = v->notes_more = v->note_rows = 0;
+    for (i = 1, k = 0; v->look_on && t->tasks && v->src != 1 && i < t->ntasks && i <= R; ++i) {
+        const tui_task *tk = &t->tasks[i];
+        tui_note *o = &v->notes[v->nnotes];
+        int why = 0;
+        while (k < v->nlook && v->look[k].row < i) ++k;       /* both in row order */
+        if (k < v->nlook && v->look[k].row == i && v->look[k].h == tk->wait_h) why = v->look[k].why;
+        if (!tk->prog && !why) continue;
+        if (v->nnotes == TUI_NOTES) { ++v->notes_more; continue; }
+        copy_u8(o->label, sizeof o->label, tk->ui >= 0 && tk->ui < t->nui ? t->ui[tk->ui].label : tk->name);
+        o->has_prog = tk->prog != 0; o->why = why;
+        o->done = tk->prog ? t->prog[tk->prog - 1].done : 0; o->total = tk->prog ? t->prog[tk->prog - 1].total : 0;
+        ++v->nnotes;
+    }
     v->nrows = v->more = v->nrec = 0;
     {   /* the layout: every line of the frame is one terminal row (each is fitted to W), and
          * the frame's last newline must not scroll the screen */
@@ -3445,7 +3660,8 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
               + (v->src == 2 ? 1 : 0)
               + ((v->l_folded || v->l_untracked || v->l_plost || v->l_trunc || v->l_nomem) ? 1 : 0)
               + (v->toast_on ? 2 : 0) + 1 + v->legrows;
-        budget = R - 1 - fixed;
+        if (v->w_line && R - 1 - fixed < 6) v->w_line = 0;    /* a short terminal: the sections first */
+        budget = R - 1 - fixed - (v->w_line ? 1 : 0);
         if (srcrows) {
             want_rows = v->src_n > ((size_t)1 << 30) ? 1 << 30 : (int)v->src_n;
             tasks_hdr = 3;
@@ -3469,6 +3685,11 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
          * TASKS section (one line says what is hidden), the gaps before the toast and the legend,
          * the kpi line, the rule under the title - then the final fit cuts what still does not
          * fit, and says so. */
+        if (tasks_hdr && v->nnotes) {    /* the notes: what the few lines of both sections leave, 0 to 4 rows */
+            int few = tasks_hdr + (want_rows <= 3 ? want_rows : 4) + (v->has_rec ? 5 : 0), nr;
+            nr = budget - few; if (nr > (R >= 40 ? 4 : 2)) nr = R >= 40 ? 4 : 2;
+            if (nr > 0) { notes_flow(v, W, nr, NULL, 0, 0, &nr); v->note_rows = nr; tasks_hdr += nr; }
+        }
         tmin = tasks_hdr ? tasks_hdr + (want_rows > 0 ? 1 : 0) : 0;   /* the header and a row or "+N more" */
         if (v->has_rec && budget < tmin + 2 + 1) { v->lay |= LAY_HIDE_REC; budget -= 1; }   /* -1: the line saying so */
         if (tasks_hdr && budget < tmin) { v->lay |= LAY_HIDE_TASKS; if (!(v->lay & LAY_HIDE_REC)) budget -= 1; }
@@ -3578,6 +3799,8 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
     if (nx_clock && (!v->next_change || nx_clock < v->next_change)) v->next_change = nx_clock;
     if (nx_adapt && (!v->next_change || nx_adapt < v->next_change)) v->next_change = nx_adapt;
     if (nx_arm && (!v->next_change || nx_arm < v->next_change)) v->next_change = nx_arm;
+    if (nx_age && (!v->next_change || nx_age < v->next_change)) v->next_change = nx_age;
+    if (v->look_at && (!v->next_change || v->look_at < v->next_change)) v->next_change = v->look_at;
 }
 
 static void tui_logf(gptps_log_level lvl, const char *fmt, ...);
@@ -4094,6 +4317,11 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
         }
     }
     pos = counts_flow(v, W, buf, cap, pos, NULL);   /* one row, or more when it does not fit */
+    if (v->w_line) {
+        char wl[128];
+        waits_text(v, wl, sizeof wl);
+        pos = appendf(buf, cap, pos, "%.*s\n", (int)u8_fit(wl, W - 1), wl);
+    }
     {   /* the tier, and the parts it runs without for want of memory (logged) */
         static const char *const MISS[5] = { "problems log", "tasks", "activity log", "latency", "percentiles" };
         char kl[320];
@@ -4212,6 +4440,7 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
         }
         if (v->more)                     /* fitted to the terminal: the rows it has no room for */
             pos = appendf(buf, cap, pos, "  %s+%d more (a taller terminal shows them)%s\n", D, v->more, X);
+        if (v->note_rows) pos = notes_flow(v, W, v->note_rows, buf, cap, pos, NULL);
         /* never silent: the types the full table folds, and the latency it lost */
         if (v->nfold)
             pos = appendf(buf, cap, pos, "  %s+%d%s types folded into (other) (the table holds %d)%s\n", R, v->nfold,
@@ -4230,6 +4459,14 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
                                          R, lost, X);
         else               pos = appendf(buf, cap, pos, "\n%sRECENT%s%s%s%s%s%s%s\n", B, X, R, lost, X,
                                          D, v->act_on ? "" : "  problems only", X);
+        if (!v->nrec && v->keep_ms) {    /* AGE: empty because it was cleaned, not because nothing ran */
+            char kl[96];
+            uint64_t ks = v->keep_ms / 1000u;
+            if (ks % 3600u == 0) snprintf(kl, sizeof kl, "  nothing in the last %llu h (tui.recent_keep_s)", (unsigned long long)(ks / 3600u));
+            else if (ks % 60u == 0) snprintf(kl, sizeof kl, "  nothing in the last %llu min (tui.recent_keep_s)", (unsigned long long)(ks / 60u));
+            else snprintf(kl, sizeof kl, "  nothing in the last %llu s (tui.recent_keep_s)", (unsigned long long)ks);
+            pos = appendf(buf, cap, pos, "%s%.*s%s\n", D, (int)u8_fit(kl, W - 1), kl, X);
+        }
         for (i = v->nrec - 1; i >= 0; --i) {   /* oldest at the top */
             const tui_event *re = &v->recs[i];
             char nm[TUI_NAME_CAP * 2], why[sizeof re->why + TUI_TAIL_KEEP + 16];
@@ -4316,6 +4553,69 @@ static void src_read(gptps_tui *t, tui_view *v)
     }
 }
 
+/* WAITS (1.17). rmu held, mu NOT held: ask the engine what its waiting work waits for - one
+ * gptps_engine_counts, and one gptps_item_state for the newest waiting item of each TASKS row
+ * the terminal can list (at most TUI_LOOKS), each O(1). Before the copy-out, because an engine
+ * call takes the engine's lock and that never happens under mu; timed, and held to 1/TUI_DUTY
+ * of the time like every other look (one held back shows the last answers). GAUGE and up for
+ * the counts, TASKS and up for the reasons; not with a source, whose engine this may not be.
+ *   Most answers change with an event, which makes a frame anyway. Those that do not (a
+ * budget freed, a hold put on or lifted by the host, a body that returned GPTPS_PENDING after
+ * its STARTED) are found by asking again in pane_refresh_ms while something waits. While
+ * something only runs, each quiet wait is as long as the quiet before it (2 s, 4 s, 8 s ...):
+ * a body that turns pending is found, and an hour's run costs about ten looks. */
+static void look_engine(gptps_tui *t, tui_view *v, uint64_t now)
+{
+    gptps_engine_totals c;
+    uint64_t t0, t1, evs, every;
+    uint32_t quiet;
+    int i, n = 0, gone = 0, blind;
+    mu_lock(&t->mu);
+    v->look_at = 0;
+    v->look_on = t->tier >= TUI_T_GAUGE && v->src == 0;
+    evs = t->q + t->s + t->fail + t->retr + t->snz + t->term;   /* moves with every event of an item's life */
+    if (evs != v->look_evs) v->look_chg = (uint32_t)now;
+    blind = t->look_blind;
+    /* no item alive: nothing waits, and the engine is not asked - it may be gone, in a last
+     * frame made between gptps_shutdown and gptps_tui_close (1.16 made that one too) */
+    if (!v->look_on || (t->q <= t->term && !blind)) { v->nlook = 0; v->w_held = v->w_ext = v->w_delayed = 0; mu_unlock(&t->mu); return; }
+    t0 = tui_now_us();
+    if (v->look_next_us && t0 < v->look_next_us) {
+        v->look_at = evs != v->look_evs ? now + (v->look_next_us - t0 + 999u) / 1000u : v->look_due > now ? v->look_due : v->look_due ? now + 1u : 0;
+        mu_unlock(&t->mu);
+        return;
+    }
+    for (i = 1; t->tasks && i < t->ntasks && i <= v->R && n < TUI_LOOKS; ++i)
+        if (t->tasks[i].wait_h) { v->look[n].h = t->tasks[i].wait_h; v->look[n].row = i; v->look[n++].why = 0; }
+    every = t->cfg.pane_refresh_ms > 0 ? (uint64_t)t->cfg.pane_refresh_ms : 2000u;
+    mu_unlock(&t->mu);
+    memset(&c, 0, sizeof c);
+    c.struct_size = sizeof c;
+    if (gptps_engine_counts(t->e, &c) != GPTPS_OK) memset(&c, 0, sizeof c);   /* a forked child */
+    v->w_held = c.paused; v->w_ext = c.pending; v->w_delayed = c.delayed;
+    for (i = 0; c.queued && i < n; ++i) {
+        gptps_item_phase ph; gptps_wait_reason why;
+        if (gptps_item_state(t->e, v->look[i].h, &ph, &why) == GPTPS_OK) v->look[i].why = (int)why;
+        else { v->look[i].why = -1; gone = 1; }
+    }
+    v->nlook = n;
+    t1 = tui_now_us();
+    v->look_next_us = t1 + (t1 > t0 ? t1 - t0 : 1u) * (TUI_DUTY - 1u);
+    if (c.queued || c.pending) v->look_at = now + every;
+    else if (c.running) { quiet = (uint32_t)now - v->look_chg; v->look_at = now + (quiet > every ? quiet : every); }
+    if (blind && !c.queued && !c.running) look_seen(t);
+    v->look_due = v->look_at; v->look_evs = evs;
+    if (!gone) return;
+    mu_lock(&t->mu);                     /* ended: not asked about again */
+    for (i = 0; i < n; ++i)
+        if (v->look[i].why < 0) {
+            v->look[i].why = 0;
+            if (t->tasks && v->look[i].row < t->ntasks && t->tasks[v->look[i].row].wait_h == v->look[i].h)
+                t->tasks[v->look[i].row].wait_h = 0;
+        }
+    mu_unlock(&t->mu);
+}
+
 /* rmu held, the pane is the dashboard: take its view (allocating it first, unlocked). 0
  * with no memory for it (counted; WARNed once). */
 static int view_frame(gptps_tui *t, uint64_t now, int loop, uint64_t *warn_plost)
@@ -4333,6 +4633,7 @@ static int view_frame(gptps_tui *t, uint64_t now, int loop, uint64_t *warn_plost
     t->view->W = draw_width(t);
     t->view->R = R;
     src_read(t, t->view);
+    look_engine(t, t->view, now);
     view_take(t, t->view, now, loop, warn_plost);
     if (t->view->src_warn) {             /* never silent; at most once a minute, outside mu */
         char msg[384], sn[sizeof t->view->src_name * 2];   /* the host's name, cleaned as on the frame */
@@ -4709,10 +5010,24 @@ static int tasks_press(gptps_tui *t, int key)
              * if idle. If still busy we leave it PAUSED to drain on its own (no UI
              * block) - the operator deletes again once it's idle. */
             gptps_status st;
+            int held = 0;
+            {
+                tui_pcache *c = pc_lock(t);
+                size_t i;
+                for (i = 0; c->pane == TUI_PANE_TASKS && i < c->n; ++i)
+                    if (strcmp(c->tasks[i].name, t->prompt_name) == 0) held = c->tasks[i].held;
+                pc_unlock(t);
+            }
             gptps_set_task_enabled(t->e, t->prompt_name, 0);
             st = gptps_unregister_task(t->e, t->prompt_name, GPTPS_REMOVE_REJECT_IF_BUSY);
             if (st == GPTPS_OK)          toast(t, "deleted %s", t->prompt_name);
-            else if (st == GPTPS_E_BUSY) toast(t, "%s paused; in-flight work will finish \xc2\xb7 delete again when idle", t->prompt_name);
+            else if (st == GPTPS_E_BUSY && held) {
+                /* held work never drains: lift the hold, as the core's GPTPS_REMOVE_DRAIN does -
+                 * left on, this key could be pressed for ever */
+                st = gptps_set_task_dispatch_paused(t->e, t->prompt_name, 0);
+                if (st == GPTPS_OK) toast(t, "%s paused and released; its queued work runs now \xc2\xb7 delete again when idle", t->prompt_name);
+                else                toast(t, "delete %s: %s", t->prompt_name, gptps_strerror(st));
+            } else if (st == GPTPS_E_BUSY) toast(t, "%s paused; in-flight work will finish \xc2\xb7 delete again when idle", t->prompt_name);
             else                         toast(t, "delete %s: %s", t->prompt_name, gptps_strerror(st));
             if (t->task_sel > 0) t->task_sel--;
         } else if (key == 'x' || key == 'X') {           /* force: drop queued + cancel in-flight (brief block) */
@@ -4766,7 +5081,18 @@ static int tasks_press(gptps_tui *t, int key)
             if (have) {
                 char nm[128]; int en = info.enabled; copy_name(nm, sizeof nm, info.name);
                 gptps_set_task_enabled(t->e, nm, !en);
-                toast(t, en ? "paused %s" : "resumed %s", nm);
+                toast(t, en ? "paused %s" : info.held ? "%s takes submits again, but is still held: none start (h releases)"
+                                                      : "resumed %s", nm);
+                pc_stale(t);
+            }
+            return 4;
+        case 'h': case 'H':                                /* hold / release its dispatch */
+            if (have) {
+                char nm[128]; gptps_status st; copy_name(nm, sizeof nm, info.name);
+                st = gptps_set_task_dispatch_paused(t->e, nm, !info.held);
+                if (st != GPTPS_OK)  toast(t, "%s %s: %s", info.held ? "release" : "hold", nm, gptps_strerror(st));
+                else if (!info.held) toast(t, "held %s: its queued work waits until h releases it", nm);
+                else                 toast(t, info.enabled ? "released %s" : "released %s; still paused: submits refused (a resumes)", nm);
                 pc_stale(t);
             }
             return 4;
@@ -4877,7 +5203,7 @@ int gptps_tui_press(gptps_tui *t, int key)
     void *plc = NULL;
     size_t pn = 0, want = 0;
     int i, tries;
-    gptps_submit_options ko;
+    gptps_submit_ext ko;
     int has_ko = 0;
     if (!t) return 0;
     tui_arm(t, TUI_NOW_MS(), 1);                        /* a key is a view (ARM): 'm' steps from what runs armed */
@@ -4921,9 +5247,9 @@ int gptps_tui_press(gptps_tui *t, int key)
     }
     if (tries == 3) { free(plc); return 0; }                    /* replaced each time: not this press */
     mu_unlock(&t->mu);                 /* submit OUTSIDE the lock: QUEUED fires our observer */
-    if (name) {                        /* a due time counts from this press */
+    if (name) {                        /* a due time, and a NOT_BEFORE start, count from this press */
         gptps_handle h;
-        gptps_status st = gptps_submit_ex(t->e, name, pn ? plc : NULL, pn, has_ko ? &ko : NULL, &h);
+        gptps_status st = gptps_submit_ex(t->e, name, pn ? plc : NULL, pn, has_ko ? &ko.base : NULL, &h);
         free(plc);
         if (st != GPTPS_OK) {          /* paused, unknown, full, denied, shutting down: say so */
             toast(t, "NOT submitted %s: %s", lb[0] ? lb : name, gptps_strerror(st));
@@ -4979,7 +5305,7 @@ gptps_status gptps_tui_add_task_ex(gptps_tui *t, const char *task_name, const ch
 {
     void *cp = NULL, *old_pl = NULL;
     tui_ui *grown = NULL, *old_ui = NULL;
-    gptps_submit_options o;
+    gptps_submit_ext o;
     gptps_status st = GPTPS_OK;
     uint64_t h;
     int grown_for = -1;
@@ -4993,7 +5319,12 @@ gptps_status gptps_tui_add_task_ex(gptps_tui *t, const char *task_name, const ch
         memset(&o, 0, sizeof o);
         n = opts->struct_size < sizeof o ? opts->struct_size : sizeof o;
         memcpy(&o, opts, n);
-        o.struct_size = sizeof o;
+        /* 1.10 to 1.16 kept a gptps_submit_options, so a gptps_submit_ext lost its start and
+         * its tag without a word. A flag whose field the caller's struct does not cover is
+         * ignored, as gptps_submit_ex ignores it. */
+        if (n < offsetof(gptps_submit_ext, not_before_in_ms) + sizeof o.not_before_in_ms) o.base.flags &= ~GPTPS_SUBMIT_NOT_BEFORE;
+        if (n < offsetof(gptps_submit_ext, tag) + sizeof o.tag) o.base.flags &= ~GPTPS_SUBMIT_TAG;
+        o.base.struct_size = sizeof o;
     }
     if (len) { cp = malloc(len); if (!cp) return GPTPS_E_NOMEM; memcpy(cp, payload, len); }
     h = name_hash(task_name);
@@ -5611,33 +5942,44 @@ static int paint_due(int first, int kp, int mode, int dirty, uint64_t vis, uint6
  * ACTIVITY by them, PROBLEMS to half of that (its share of RECENT when both are full) - in
  * place, its records kept (ring_carry). Only the live loop does this (gptps_tui_render and
  * gptps_tui_snapshot never resize), never shrinks, and stops trying for good when the
- * budget (tui.budget_kb) or memory refuses. Before, both stayed at 8 lines however tall. */
+ * budget (tui.budget_kb) or memory refuses. Before, both stayed at 8 lines however tall.
+ * PROBLEMS takes its share whenever it needs it, blank rows or not (1.17): ACTIVITY fills
+ * first on a busy engine and used to take every blank row, after which PROBLEMS stayed at 8
+ * and lost what came in a burst, on a screen with room for 30. And it takes it once it holds
+ * anything, not once it is full: a burst that fills it can also overflow it in one frame. */
+static gptps_status rec_grow_to(gptps_tui *t, int pa, int aa)
+{
+    char what[400];
+    return tui_reconfig(t, -1, 0, pa, aa, TUI_RC_QUIET | TUI_RC_CARRY, what, sizeof what);
+}
 static void rec_grow(gptps_tui *t, const char *frame)
 {
-    int used = 0, spare, pa = -1, aa = -1;
+    int used = 0, spare, pa = -1, aa = -1, share, pheld, off = 0;
     const char *p;
-    char what[400];
     for (p = frame; *p; ++p) used += *p == '\n';
     spare = draw_rows(t) - 1 - used;     /* a frame takes at most rows - 1 lines (tui_layout) */
-    if (spare <= 0) return;
+    if (spare < 0) spare = 0;
     mu_lock(&t->mu);
-    if (t->act && t->act_auto && ring_held(t->a_seq, t->a_base, t->acap) >= (uint64_t)t->acap &&
-        t->acap < TUI_JOURNAL_CAP) {
-        aa = t->acap + spare > TUI_JOURNAL_CAP ? TUI_JOURNAL_CAP : t->acap + spare;
-        if (t->prob && t->prob_auto && ring_held(t->p_seq, t->p_base, t->pcap) >= (uint64_t)t->pcap &&
-            (aa + 1) / 2 > t->pcap) pa = (aa + 1) / 2;
-    } else if (!t->act && t->prob && t->prob_auto && ring_held(t->p_seq, t->p_base, t->pcap) >= (uint64_t)t->pcap &&
-               t->pcap < TUI_JOURNAL_CAP) {
+    pheld = t->prob && t->prob_auto ? (int)ring_held(t->p_seq, t->p_base, t->pcap) : 0;
+    if (t->act) {
+        if (spare && t->act_auto && ring_held(t->a_seq, t->a_base, t->acap) >= (uint64_t)t->acap && t->acap < TUI_JOURNAL_CAP)
+            aa = t->acap + spare > TUI_JOURNAL_CAP ? TUI_JOURNAL_CAP : t->acap + spare;
+        share = aa > 0 ? aa : t->acap;
+        if (share > draw_rows(t)) share = draw_rows(t);   /* a host's ACTIVITY may be far more than a screen */
+        share = (share + 1) / 2;
+        if (pheld && share > t->pcap) pa = share;
+    } else if (spare && pheld && pheld >= t->pcap && t->pcap < TUI_JOURNAL_CAP) {
         pa = t->pcap + spare > TUI_JOURNAL_CAP ? TUI_JOURNAL_CAP : t->pcap + spare;   /* PROBLEMS alone */
     }
     mu_unlock(&t->mu);
-    if (pa < 0 && aa < 0) return;
-    if (tui_reconfig(t, -1, 0, pa, aa, TUI_RC_QUIET | TUI_RC_CARRY, what, sizeof what) != GPTPS_OK) {
-        mu_lock(&t->mu);
-        if (pa >= 0) t->prob_auto = 0;
-        if (aa >= 0) t->act_auto = 0;
-        mu_unlock(&t->mu);
-    }
+    if ((pa < 0 && aa < 0) || rec_grow_to(t, pa, aa) == GPTPS_OK) return;
+    /* refused: the two together may be over the budget where one is not - PROBLEMS first */
+    if (pa >= 0 && (aa < 0 || rec_grow_to(t, pa, -1) != GPTPS_OK)) off |= 1;
+    if (aa >= 0 && (pa < 0 || rec_grow_to(t, -1, aa) != GPTPS_OK)) off |= 2;
+    mu_lock(&t->mu);
+    if (off & 1) t->prob_auto = 0;
+    if (off & 2) t->act_auto = 0;
+    mu_unlock(&t->mu);
 }
 
 /* The first frame's prefix: the alternate screen (1049: the shell's screen and its
@@ -5907,6 +6249,8 @@ static gptps_status ts_wr_arm(void *p, const char *v)
 }
 static size_t ts_rd_disarm(void *p, char *b, size_t c) { gptps_tui *t = (gptps_tui *)p; unsigned long long n; mu_lock(&t->mu); n = (unsigned long long)t->disarm_ms; mu_unlock(&t->mu); return (size_t)snprintf(b, c, "%llu", n); }
 static gptps_status ts_wr_disarm(void *p, const char *v) { return gptps_tui_set_disarm_ms((gptps_tui *)p, (uint32_t)strtoul(v, NULL, 10)); }
+static size_t ts_rd_keep(void *p, char *b, size_t c) { gptps_tui *t = (gptps_tui *)p; int n; mu_lock(&t->mu); n = t->cfg.recent_keep_s; mu_unlock(&t->mu); return (size_t)snprintf(b, c, "%d", n); }
+static gptps_status ts_wr_keep(void *p, const char *v) { return gptps_tui_set_recent_keep((gptps_tui *)p, (uint32_t)strtoul(v, NULL, 10)); }
 static size_t ts_rd_mode(void *p, char *b, size_t c) { gptps_tui *t = (gptps_tui *)p; int m; mu_lock(&t->mu); m = t->mode; mu_unlock(&t->mu); return (size_t)snprintf(b, c, "%s", mode_str(m)); }
 static gptps_status ts_wr_mode(void *p, const char *v) { int m = (strcmp(v, "realtime") == 0) ? GPTPS_TUI_CONTINUOUS : (strcmp(v, "on-demand") == 0) ? GPTPS_TUI_ON_DEMAND : GPTPS_TUI_PAUSED; return gptps_tui_set_mode((gptps_tui *)p, (gptps_tui_mode)m); }
 
@@ -5966,6 +6310,11 @@ static void tui_register_settings(gptps *e, gptps_tui *t)
         { "tui.disarm_ms",      GPTPS_SETTING_UINT, "with tui.arm=on_view: ms after the last view at which a "
                                                     "health call stops the layers above gauge",
                                                     NULL, ts_rd_disarm, ts_wr_disarm, 1, TUI_DISARM_MIN, TUI_DISARM_MAX },
+        /* 1.17 */
+        { "tui.recent_keep_s",  GPTPS_SETTING_UINT, "seconds a line stays in the RECENT log (both journals); "
+                                                    "older ones are cleaned from it, with no effect on the "
+                                                    "totals; 0 = no age limit: kept until newer ones push them out",
+                                                    NULL, ts_rd_keep, ts_wr_keep, 1, 0, TUI_KEEP_MAX },
         /* 1.13. Defined under gptps_settings_hold (below), so a settings file's tui keys are
          * applied together, in any order: a footprint checked against the file's budget */
         { "tui.budget_kb",      GPTPS_SETTING_UINT, "a memory budget for the dashboard, in KiB: a change whose "
@@ -6132,7 +6481,7 @@ static uint64_t foot_held(const gptps_tui *t)
          + (t->tab ? (uint64_t)(t->tab_mask + 1) * sizeof(tui_slot) : 0);
 }
 static uint64_t kib_up(uint64_t b) { return (b + 1023u) / 1024u; }
-/* "needs 110 KiB (111704 bytes: the dashboard 7184, TASKS 19720, ...), over tui.budget_kb 64 (65536
+/* "needs 110 KiB (112256 bytes: the dashboard 7736, TASKS 19720, ...), over tui.budget_kb 64 (65536
  * bytes): refused, nothing changed" */
 /* (each piece formatted into a buffer it provably fits - a 20-digit number, a name of at most
  * 16 bytes - and appended whole while it fits `cap`) */
@@ -6359,6 +6708,7 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
 
     mu_lock(&t->mu);
     otier = t->tier;
+    (void)rec_age(t, TUI_NOW_MS());      /* what is too old is not carried, nor counted lost by *_out */
     /* what a resize carries over (ring_carry): the old rings as they are now */
     o_pcap = t->pcap; o_phead = t->phead; o_pseen = t->p_seen; o_pheld = ring_held(t->p_seq, t->p_base, t->prob ? t->pcap : 0);
     o_acap = t->acap; o_ahead = t->ahead; o_aseen = t->a_seen; o_aheld = ring_held(t->a_seq, t->a_base, t->act ? t->acap : 0);
@@ -6367,6 +6717,7 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
     if (!want_tasks && t->tasks) {
         old.tasks = t->tasks; old.tidx = t->tidx; old.fold = t->fold;
         t->tasks = NULL; t->tidx = NULL; t->fold = NULL;
+        memset(t->prog, 0, sizeof t->prog);
         t->ntasks = t->tasks_cap = 0; t->nfold = t->fold_more = 0;
     }
     if (t->hist && (!want_hist || !t->tasks)) { old.hist = t->hist; t->hist = NULL; }   /* its rows went with them */
@@ -6374,7 +6725,7 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
     if (t->act && (!want_act || nw.act || (!t->act_nm && !t->tasks))) act_out(t, &old);   /* nothing to name by */
     if (!want_tab || w.tab) {
         old.tab = t->tab; t->tab = NULL;
-        t->tab_n = t->tab_done = 0; t->orph_n = t->orph_head = 0; t->g_pend = t->g_run = 0; t->trk_lb = 0;
+        t->tab_n = t->tab_done = 0; t->orph_n = t->orph_head = 0; t->g_pend = t->g_run = t->g_snz = 0; t->trk_lb = 0;
     }
     if (win != cur_win || w.tab) { t->lat_untracked = 0; t->lat_unmatched = 0; }   /* counted against the old table */
     t->lat_cap = win;
@@ -6417,6 +6768,7 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
     if (otier == TUI_T_OFF && tier != TUI_T_OFF) {
         t->rate_n = 1; t->rate_head = 1 % TUI_RATE_N;
         t->rate[0].ms = TUI_NOW_MS(); t->rate[0].fin = t->fin;
+        t->look_blind = 1;
     }
     if (w.prob && t->pcap != w.prob) {
         st = GPTPS_E_NOMEM; t->h_nomem++;
@@ -6455,6 +6807,7 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
     mu_unlock(&t->smu);
     tui_kick(t);                        /* a live loop shows the new tier */
     trk_resync(t, 1);                   /* a table built on an idle engine is exact at once */
+    if (otier == TUI_T_OFF && tier != TUI_T_OFF) look_seen(t);
     return st;
 }
 
@@ -6550,6 +6903,7 @@ gptps_tui *gptps_tui_install(gptps *e, const gptps_tui_config *cfg)
             { "budget_kb",       offsetof(gptps_tui_config, budget_kb),        0, TUI_BUDGET_KB_MAX },
             { "arm",             offsetof(gptps_tui_config, arm),              0, GPTPS_TUI_ARM_ON_VIEW },
             { "disarm_ms",       offsetof(gptps_tui_config, disarm_ms),        0, TUI_DISARM_MAX },
+            { "recent_keep_s",   offsetof(gptps_tui_config, recent_keep_s),    0, TUI_KEEP_MAX },
         };
         size_t k;
         for (k = 0; k < sizeof F / sizeof F[0]; ++k) {
@@ -6573,6 +6927,7 @@ gptps_tui *gptps_tui_install(gptps *e, const gptps_tui_config *cfg)
         t->budget = (uint64_t)t->cfg.budget_kb * 1024u;
         if (!t->cfg.arm)             t->cfg.arm = GPTPS_TUI_ARM_ALWAYS;
         if (!t->cfg.disarm_ms)       t->cfg.disarm_ms = (int)TUI_DISARM_DEF;
+        t->keep_ms = (uint64_t)t->cfg.recent_keep_s * 1000u;
         t->arm_mode = t->cfg.arm; t->disarm_ms = (uint64_t)t->cfg.disarm_ms;
         t->armed = t->arm_mode == GPTPS_TUI_ARM_ALWAYS;   /* ON_VIEW: totals and gauges until the first view */
     }
@@ -6663,6 +7018,7 @@ gptps_tui *gptps_tui_install(gptps *e, const gptps_tui_config *cfg)
     }
     mu_lock(&t->mu); t->observing = 1; mu_unlock(&t->mu);
     trk_resync(t, 1);              /* only now: an item queued before this is missed by the table */
+    look_seen(t);
     tui_register_settings(e, t);   /* expose tui.refresh_ms / kpi / mode / latency_window / recent / activity */
     /* (ARM: on_view from a settings file starts disarmed too - gptps_tui_set_arm, before a view) */
     tui_hint(t);                   /* HINT (1.13): FULL with no terminal to show it on - said once */
@@ -6797,6 +7153,7 @@ gptps_status gptps_tui_health(gptps_tui *t, gptps_tui_health_info *out)
     trk_resync(t, 1);                    /* before the lock: it asks the engine - every call: the
                                           * host's own question, at the host's own rate */
     mu_lock(&t->mu);
+    (void)rec_age(t, TUI_NOW_MS());      /* problems_held / activity_held: what a frame would show */
     {   /* what has left the journals unseen, and what has since the last frame */
         uint64_t lp = t->p_lost + ring_unseen_lost(t->p_seq, t->p_seen, t->prob ? t->pcap : 0);
         h.problems_not_shown = lp;
@@ -7002,6 +7359,14 @@ gptps_status gptps_tui_set_disarm_ms(gptps_tui *t, uint32_t ms)
     if (ms == 0) ms = TUI_DISARM_DEF;
     if (ms < (uint32_t)TUI_DISARM_MIN || ms > (uint32_t)TUI_DISARM_MAX) return GPTPS_E_INVAL;
     mu_lock(&t->mu); t->disarm_ms = ms; t->cfg.disarm_ms = (int)ms; tui_touch(t); mu_unlock(&t->mu);
+    tui_kick(t);
+    return GPTPS_OK;
+}
+
+gptps_status gptps_tui_set_recent_keep(gptps_tui *t, uint32_t seconds)
+{
+    if (!t || seconds > (uint32_t)TUI_KEEP_MAX) return GPTPS_E_INVAL;
+    mu_lock(&t->mu); t->keep_ms = (uint64_t)seconds * 1000u; t->cfg.recent_keep_s = (int)seconds; tui_touch(t); mu_unlock(&t->mu);
     tui_kick(t);
     return GPTPS_OK;
 }

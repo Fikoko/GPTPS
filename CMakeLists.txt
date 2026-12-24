@@ -1694,6 +1694,13 @@ if(UNIX)
     add_test(NAME tui_term COMMAND test_tui_term)
     set_tests_properties(tui_term PROPERTIES TIMEOUT 120)
 endif()
+# 1.17: progress and why work waits on the frame, the tasks pane's hold, a hotkey's tag and
+# start, RECENT's age limit
+add_executable(test_tui_waits tests/test_tui_waits.c)
+target_include_directories(test_tui_waits PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_tui_waits PRIVATE gptps)
+add_test(NAME tui_waits COMMAND test_tui_waits)
+set_tests_properties(tui_waits PROPERTIES TIMEOUT 120)
 # gptps_tui_source (1.12): the dashboard showing a host's numbers, read only at a frame
 add_executable(test_tui_source tests/test_tui_source.c)
 target_include_directories(test_tui_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
@@ -1749,14 +1756,24 @@ endif()
 # docs/CONFIG.md is generated from the settings registry (tools/gptps_config_reference.c);
 # this fails while the two disagree. It reads the shipped add-ons' keys too, so it
 # needs them built.
-if(TARGET gptps_tui AND TARGET gptps_gpu_quota AND TARGET gptps_statslog AND TARGET gptps_ratelimit AND TARGET gptps_keyed)
+if(TARGET gptps_tui AND TARGET gptps_gpu_quota AND TARGET gptps_statslog AND TARGET gptps_ratelimit AND TARGET gptps_keyed
+   AND TARGET gptps_watchdog AND TARGET gptps_timer AND TARGET gptps_dedup AND TARGET gptps_retry AND TARGET gptps_adapt)
 add_executable(gptps_config_reference tools/gptps_config_reference.c)
 target_include_directories(gptps_config_reference
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
-target_link_libraries(gptps_config_reference PRIVATE gptps_tui gptps_gpu_quota gptps_statslog gptps_ratelimit gptps_keyed)
+target_link_libraries(gptps_config_reference PRIVATE gptps_tui gptps_gpu_quota gptps_statslog gptps_ratelimit gptps_keyed
+    gptps_watchdog gptps_timer gptps_dedup gptps_retry gptps_adapt)
 add_test(NAME config_reference
          COMMAND gptps_config_reference --check ${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG.md)
 set_tests_properties(config_reference PROPERTIES TIMEOUT 30)
+# the settings of watchdog, timer, dedup, retry and adapt, together on one engine: each is
+# in the dashboard's settings pane, and is changed there by typing (includes the tui source)
+add_executable(test_addon_settings tests/test_addon_settings.c)
+target_include_directories(test_addon_settings
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_addon_settings PRIVATE gptps gptps_watchdog gptps_timer gptps_dedup gptps_retry gptps_adapt)
+add_test(NAME addon_settings COMMAND test_addon_settings)
+set_tests_properties(addon_settings PROPERTIES TIMEOUT 60)
 endif()
 
 # wait-free intake (addons/gptps_ring): deterministic single-thread checks (the test
@@ -1891,11 +1908,11 @@ add_test(NAME example_embedded COMMAND example_embedded)
 set_tests_properties(example_embedded PROPERTIES TIMEOUT 20)
 
 # live terminal dashboard demo (self-skips the live loop without a TTY)
-if(TARGET gptps_tui)
+if(TARGET gptps_tui AND TARGET gptps_stats AND TARGET gptps_statslog)
 add_executable(example_dashboard examples/dashboard.c)
 target_include_directories(example_dashboard
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
-target_link_libraries(example_dashboard PRIVATE gptps_tui)
+target_link_libraries(example_dashboard PRIVATE gptps_tui gptps_stats gptps_statslog)
 add_test(NAME example_dashboard COMMAND example_dashboard)
 set_tests_properties(example_dashboard PROPERTIES TIMEOUT 20)
 endif()
@@ -1985,6 +2002,73 @@ target_include_directories(example_ring_isr
 target_link_libraries(example_ring_isr PRIVATE gptps_ring)
 add_test(NAME example_ring_isr COMMAND example_ring_isr)
 set_tests_properties(example_ring_isr PROPERTIES TIMEOUT 20)
+endif()
+
+# tasks that wait without a thread (ABI 2.12): external completion and snooze; core only
+add_executable(example_async_reply examples/async_reply.c)
+target_include_directories(example_async_reply PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(example_async_reply PRIVATE gptps)
+add_test(NAME example_async_reply COMMAND example_async_reply)
+set_tests_properties(example_async_reply PROPERTIES TIMEOUT 20)
+
+# one sync at a time per customer, and no change missed: resubmit from FINISHED
+if(TARGET gptps_dedup)
+add_executable(example_coalesced_sync examples/coalesced_sync.c)
+target_include_directories(example_coalesced_sync
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_coalesced_sync PRIVATE gptps_dedup)
+add_test(NAME example_coalesced_sync COMMAND example_coalesced_sync)
+set_tests_properties(example_coalesced_sync PROPERTIES TIMEOUT 20)
+endif()
+
+# at most two jobs at once per tenant, and each device's commands in order
+if(TARGET gptps_keyed)
+add_executable(example_tenant_limits examples/tenant_limits.c)
+target_include_directories(example_tenant_limits
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_tenant_limits PRIVATE gptps_keyed)
+add_test(NAME example_tenant_limits COMMAND example_tenant_limits)
+set_tests_properties(example_tenant_limits PROPERTIES TIMEOUT 20)
+endif()
+
+# a job table with progress, and one call that cancels a batch by its tag
+if(TARGET gptps_ledger)
+add_executable(example_cancel_batch examples/cancel_batch.c)
+target_include_directories(example_cancel_batch
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_cancel_batch PRIVATE gptps_ledger)
+add_test(NAME example_cancel_batch COMMAND example_cancel_batch)
+set_tests_properties(example_cancel_batch PROPERTIES TIMEOUT 20)
+endif()
+
+# a rate limit in the code that the operator's TOML file overrides
+if(TARGET gptps_ratelimit)
+add_executable(example_api_rate_limit examples/api_rate_limit.c)
+target_include_directories(example_api_rate_limit
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_api_rate_limit PRIVATE gptps_ratelimit)
+add_test(NAME example_api_rate_limit COMMAND example_api_rate_limit)
+set_tests_properties(example_api_rate_limit PROPERTIES TIMEOUT 20)
+endif()
+
+# an interval schedule that skips a release its last run is still in, and a cron one
+if(TARGET gptps_timer)
+add_executable(example_recurring_jobs examples/recurring_jobs.c)
+target_include_directories(example_recurring_jobs
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_recurring_jobs PRIVATE gptps_timer)
+add_test(NAME example_recurring_jobs COMMAND example_recurring_jobs)
+set_tests_properties(example_recurring_jobs PROPERTIES TIMEOUT 20)
+endif()
+
+# a silent job is stopped, a slow one that reports progress is not
+if(TARGET gptps_watchdog)
+add_executable(example_stuck_job examples/stuck_job.c)
+target_include_directories(example_stuck_job
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_stuck_job PRIVATE gptps_watchdog)
+add_test(NAME example_stuck_job COMMAND example_stuck_job)
+set_tests_properties(example_stuck_job PROPERTIES TIMEOUT 20)
 endif()
 
 endif() # GPTPS_BUILD_EXAMPLES

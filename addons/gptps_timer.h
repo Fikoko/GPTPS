@@ -99,12 +99,33 @@
  *   GPTPS_TIMER_CRON_MAX bytes and is parsed in one pass; anything outside the subset
  *   is GPTPS_E_INVAL, never a crash (tests/fuzz has a harness).
  *
+ * SETTINGS
+ *   Create registers two settings, so a config file, a dashboard or gptps_settings_set
+ *   can change them while the engine runs:
+ *     timer.lead_ms           the config's lead_ms; 0 = at the release itself
+ *     timer.misfire_grace_ms  the grace of every schedule whose job left its
+ *                             misfire_grace_ms at 0 (default 1000); 0 = none. A schedule
+ *                             with a grace of its own, GPTPS_TIMER_ZERO included, keeps it.
+ *   (0 is plain zero here; it stands for the default only in the structs.) A new lead
+ *   holds from the next decision: a longer one can submit an occurrence at once, a
+ *   shorter one leaves it to later, and an occurrence already submitted ahead keeps its
+ *   start. Release times never move. A new grace is what the next late release is measured
+ *   by. The change costs O(S). A config file's value wins over the config's as the
+ *   settings are registered; after that the latest change does. With two timers on one
+ *   engine the first has the settings; the second runs on its config, and a WARN says so.
+ *   Not settings: max_schedules and max_payload bound what the host itself adds, and size
+ *   tables allocated once; the clocks are code. Nor is anything per schedule: a schedule
+ *   has an id, not a name - one task type may have many - so there is no key an
+ *   operator's file could name it by, and what it runs and when is the host's code.
+ *
  * LOCKING
  *   The timer's lock is a leaf: it is never held across a call into the engine, so
  *   add, remove, get_info and next_ms may be called from any thread, including event
  *   callbacks and task bodies, and never wait for a tick. Only gptps_timer_stop and
  *   gptps_timer_close wait (they join the thread): those belong to the host's own
- *   thread. The clock callbacks run under the lock; they must not call the timer.
+ *   thread. The clock callbacks run under the lock - and, from a settings change,
+ *   under the engine's settings lock too; they must call neither the timer nor the
+ *   settings API.
  *
  * Portable: public C99 API plus addon_compat.h's mutex/condvar and a thread. No core
  * change.
@@ -181,11 +202,13 @@ typedef struct {
     const gptps_submit_options *opts;
     gptps_timer_overlap  overlap;
     gptps_timer_misfire  misfire;
-    uint64_t             misfire_grace_ms;  /* 0 = 1000; GPTPS_TIMER_ZERO = none */
+    uint64_t             misfire_grace_ms;  /* 0 = the timer.misfire_grace_ms setting, 1000
+                                             * unless changed; GPTPS_TIMER_ZERO = none */
 } gptps_timer_job;
 
 /* Create a timer on an engine and register its observer: create it before submitting
- * work. config may be NULL for the defaults. NULL on bad arguments or out of memory. */
+ * work. config may be NULL for the defaults. NULL on bad arguments or out of memory.
+ * Registers the settings (SETTINGS). */
 gptps_timer *gptps_timer_create(gptps *e, const gptps_timer_config *config);
 
 /* Add an interval schedule: releases at add-time + first_in_ms + k*period_ms

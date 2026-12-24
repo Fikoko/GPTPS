@@ -106,7 +106,9 @@ typedef struct {
     uint64_t           tag;            /* GPTPS_SUBMIT_TAG's value; 0 when none */
     gptps_ledger_state state;
     gptps_status       last_status;    /* of the latest FINISHED / FAILED / SNOOZED or end */
-    uint32_t           attempt;        /* the latest attempt number an event carried */
+    uint32_t           attempt;        /* the attempt it has reached: 1 for the first, the
+                                        * next one's once a retry is announced. A requeue
+                                        * cycle's first run starts it at 1 again */
     uint32_t           runs;           /* STARTED events seen */
     uint32_t           snoozes;        /* SNOOZED events seen (snoozes and preempts) */
     uint64_t           queued_ms;      /* QUEUED's time; 0 when it has not arrived */

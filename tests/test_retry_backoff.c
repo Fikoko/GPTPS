@@ -22,12 +22,19 @@
  *     one run (GPTPS_E_DENIED), its retries unspent.
  *  7) Engine: the attempt-keyed "two quick retries, then never", and an exponential
  *     wait between runs that is at least what the rule says.
+ *  8) The settings: with none set nothing changes; checked, read back; each moves the
+ *     failures after it and no retry waiting already; they are the MATCH_ANY rule, for
+ *     every task and for one; a config file wins over the host's first word, not its
+ *     second; saved and opened again; two gptps_retry on one engine; set while a
+ *     THREADED engine retries by them.
  */
 #include "../addons/gptps_retry.c"
 #include <stdio.h>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
+
+#include "addon_settings.h"
 
 static gptps_retry *bare(void)
 {
@@ -389,6 +396,216 @@ static void engine_cases(void)
     gptps_retry_close(r);
 }
 
+/* ---- the settings --------------------------------------------------------------- */
+
+/* the wait a failure of `attempt` of `task` gets now */
+static uint32_t wait_for(gptps_retry *r, const char *task, uint32_t attempt, gptps_status st)
+{
+    static gptps_handle h = 900000;
+    failed(r, ++h, task, attempt, st, -1);
+    return wait_of(r, h);
+}
+
+/* A bounded engine takes no definition after its first submit: a set then is as good as
+ * ever, and says nothing of settings that are there already. */
+static void settings_bounded(void)
+{
+    gptps_config cfg;
+    gptps *e = NULL;
+    gptps_retry *r = NULL;
+    gptps_retry_rule x;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.struct_size = sizeof cfg; cfg.limits.struct_size = sizeof cfg.limits;
+    cfg.mode = GPTPS_RUN_MANUAL; cfg.limits.max_concurrent_tasks = 1;
+    cfg.limits.max_memory_bytes = 1u << 20; cfg.max_items = 4; cfg.max_payload_bytes = 16;
+    CHECK(gptps_open_ex(&cfg, &e) == GPTPS_OK);
+    if (!e) return;
+    reg(e, "t", 0, 3);
+    CHECK(gptps_retry_install(e, &r) == GPTPS_OK);
+    x = mk("t", GPTPS_RETRY_MATCH_ANY, 5);
+    CHECK(gptps_retry_set(r, &x) == GPTPS_OK);
+    CHECK(gptps_submit(e, "t", NULL, 0, NULL) == GPTPS_OK);
+    gptps_set_log_sink(as_sink, NULL);
+    as_warns = 0;
+    x.wait_ms = 6;
+    CHECK(gptps_retry_set(r, &x) == GPTPS_OK && as_warns == 0);
+    CHECK(as_is(e, "tasks.t.retry.wait_ms", "6"));
+    gptps_set_log_sink(NULL, NULL);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_retry_close(r);
+}
+
+static void settings_cases(void)
+{
+    static const char PATH[] = "test_retry_settings.toml", SAVED[] = "test_retry_saved.toml";
+    static const char *const LEAF[] = { "wait_ms", "multiplier_pct", "max_wait_ms", "jitter" };
+    static const char *const JITTER[] = { "none", "full", "equal" };
+    gptps *e = as_open(NULL, NULL, GPTPS_RUN_MANUAL, 1);
+    gptps_retry *r = NULL, *r2 = NULL;
+    gptps_retry_rule x;
+    uint32_t after, w;
+    uint64_t t0;
+    size_t i;
+    if (!e) return;
+    gptps_set_log_sink(as_sink, NULL);
+    as_warns = 0;
+    CHECK(as_absent(e, "retry.wait_ms"));
+    CHECK(gptps_retry_install(e, &r) == GPTPS_OK && as_warns == 0);
+    CHECK(as_listed(e, "retry.wait_ms", GPTPS_SETTING_INT, "0"));
+    CHECK(as_listed(e, "retry.multiplier_pct", GPTPS_SETTING_UINT, "100"));
+    CHECK(as_listed(e, "retry.max_wait_ms", GPTPS_SETTING_UINT, "0"));
+    CHECK(as_listed(e, "retry.jitter", GPTPS_SETTING_ENUM, "none"));
+    CHECK(r->nrules == 0 && wait_for(r, "t", 1, GPTPS_E_IO) == 0);      /* nothing set, nothing changed */
+    CHECK(as_refused(e, "retry.wait_ms", "-2") && as_refused(e, "retry.wait_ms", "4294967295"));
+    CHECK(as_refused(e, "retry.wait_ms", "never"));
+    CHECK(as_refused(e, "retry.multiplier_pct", "99") && as_refused(e, "retry.multiplier_pct", "4294967296"));
+    CHECK(as_refused(e, "retry.max_wait_ms", "-1") && as_refused(e, "retry.max_wait_ms", "4294967296"));
+    CHECK(as_refused(e, "retry.jitter", "some"));
+    CHECK(r->nrules == 0);
+
+    /* any order, each its own field; a wait of 0 still changes nothing */
+    CHECK(as_set(e, "retry.multiplier_pct", "300") && as_set(e, "retry.max_wait_ms", "700"));
+    CHECK(wait_for(r, "t", 3, GPTPS_E_IO) == 0);
+    CHECK(as_set(e, "retry.wait_ms", "100"));
+    CHECK(wait_for(r, "t", 1, GPTPS_E_IO) == 100 && wait_for(r, "t", 2, GPTPS_E_IO) == 300);
+    CHECK(wait_for(r, "t", 3, GPTPS_E_IO) == 700);                      /* capped */
+    CHECK(as_set(e, "retry.max_wait_ms", "0") && wait_for(r, "t", 3, GPTPS_E_IO) == 900);
+    CHECK(as_set(e, "retry.max_wait_ms", "4294967295"));
+    CHECK(as_set(e, "retry.wait_ms", "4294967294") && wait_for(r, "t", 9, GPTPS_E_IO) == 4294967294u);
+    CHECK(as_set(e, "retry.wait_ms", "1000") && as_set(e, "retry.multiplier_pct", "100"));
+    CHECK(as_set(e, "retry.jitter", "equal"));
+    for (i = 0; i < 50; ++i) { w = wait_for(r, "t", 1, GPTPS_E_IO); CHECK(w >= 500 && w <= 1000); }
+    CHECK(as_set(e, "retry.jitter", "full"));
+    for (i = 0, after = 0; i < 50; ++i) { w = wait_for(r, "t", 1, GPTPS_E_IO); CHECK(w <= 1000); if (w < 500) after = 1; }
+    CHECK(after == 1);
+    CHECK(as_set(e, "retry.jitter", "none"));
+
+    /* a retry waiting already keeps its wait; a refusal decided already stands */
+    failed(r, 1, "t", 1, GPTPS_E_IO, -1);
+    CHECK(admit(r, 1, 5000, &after) == GPTPS_DEFER && after == 1000);
+    failed(r, 2, "t", 1, GPTPS_E_IO, -1);                               /* decided, not yet asked about */
+    CHECK(as_set(e, "retry.wait_ms", "-1"));
+    failed(r, 3, "t", 1, GPTPS_E_IO, -1);
+    CHECK(admit(r, 1, 5400, &after) == GPTPS_DEFER && after == 600);
+    CHECK(admit(r, 2, 5000, &after) == GPTPS_DEFER && after == 1000);
+    CHECK(as_set(e, "retry.wait_ms", "0"));
+    CHECK(admit(r, 3, 5000, &after) == GPTPS_DENY);
+    CHECK(admit(r, 1, 6000, &after) == GPTPS_ADMIT);
+    terminal(r, 2);
+
+    /* it is the rule: gptps_retry_set of it moves the settings, and it yields as it does */
+    x = mk(NULL, GPTPS_RETRY_MATCH_ANY, 40); x.jitter = GPTPS_RETRY_JITTER_FULL;
+    CHECK(gptps_retry_set(r, &x) == GPTPS_OK);
+    CHECK(as_is(e, "retry.wait_ms", "40") && as_is(e, "retry.jitter", "full"));
+    CHECK(as_is(e, "retry.multiplier_pct", "100") && as_is(e, "retry.max_wait_ms", "0"));
+    CHECK(as_set(e, "retry.jitter", "none"));
+    CHECK(gptps_retry_on_status(r, NULL, GPTPS_E_INVAL, GPTPS_RETRY_NEVER) == GPTPS_OK);
+    x = mk("t", GPTPS_RETRY_MATCH_ANY, 9); x.from_attempt = 3;
+    CHECK(gptps_retry_set(r, &x) == GPTPS_OK);
+    CHECK(as_is(e, "retry.wait_ms", "40") && as_absent(e, "tasks.t.retry.wait_ms"));   /* neither is that rule */
+    CHECK(wait_for(r, "t", 1, GPTPS_E_INVAL) == GPTPS_RETRY_NEVER);
+    CHECK(wait_for(r, "t", 1, GPTPS_E_IO) == 40 && wait_for(r, "t", 3, GPTPS_E_IO) == 9);
+
+    /* one task's own */
+    reg(e, "t", 0, 3);
+    x = mk("t", GPTPS_RETRY_MATCH_ANY, GPTPS_RETRY_NEVER);
+    CHECK(gptps_retry_set(r, &x) == GPTPS_OK);
+    CHECK(as_listed(e, "tasks.t.retry.wait_ms", GPTPS_SETTING_INT, "-1"));
+    CHECK(as_listed(e, "tasks.t.retry.multiplier_pct", GPTPS_SETTING_UINT, "100"));
+    CHECK(as_listed(e, "tasks.t.retry.max_wait_ms", GPTPS_SETTING_UINT, "0"));
+    CHECK(as_listed(e, "tasks.t.retry.jitter", GPTPS_SETTING_ENUM, "none"));
+    CHECK(as_refused(e, "tasks.t.retry.wait_ms", "-2") && as_refused(e, "tasks.t.retry.multiplier_pct", "0"));
+    for (i = 0; i < 40; ++i) {                                          /* the rules move as they grow */
+        x = mk("u", GPTPS_RETRY_MATCH_EXIT, 1); x.exit_code = (uint32_t)i;
+        CHECK(gptps_retry_set(r, &x) == GPTPS_OK);
+    }
+    CHECK(as_set(e, "tasks.t.retry.wait_ms", "11") && as_set(e, "tasks.t.retry.multiplier_pct", "200"));
+    CHECK(wait_for(r, "t", 2, GPTPS_E_IO) == 22 && wait_for(r, "other", 2, GPTPS_E_IO) == 40);
+    CHECK(as_warns == 0);
+    CHECK(gptps_unregister_task(e, "t", GPTPS_REMOVE_CANCEL) == GPTPS_OK);
+    CHECK(as_absent(e, "tasks.t.retry.wait_ms") && as_absent(e, "tasks.t.retry.jitter"));
+    reg(e, "t", 0, 3);
+    x = mk("t", GPTPS_RETRY_MATCH_ANY, 5);
+    CHECK(gptps_retry_set(r, &x) == GPTPS_OK && as_is(e, "tasks.t.retry.wait_ms", "5"));
+
+    /* a second one on the engine: no settings, one WARN, and the first one's are not its */
+    CHECK(gptps_retry_install(e, &r2) == GPTPS_OK && as_warns == 1);
+    CHECK(strstr(as_last_warn, "retry.wait_ms") != NULL);
+    x = mk("v", GPTPS_RETRY_MATCH_ANY, 5);
+    CHECK(gptps_retry_set(r2, &x) == GPTPS_OK && as_absent(e, "tasks.v.retry.wait_ms"));
+    CHECK(as_set(e, "retry.wait_ms", "77"));
+    CHECK(wait_for(r2, "w", 1, GPTPS_E_IO) == 0 && wait_for(r, "w", 1, GPTPS_E_IO) == 77);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_retry_close(r2);
+    gptps_retry_close(r);
+
+    /* a config file, read before the add-on is there: it wins over the host's first word,
+     * field by field, and not over the second */
+    e = as_open(PATH, "[retry]\nwait_ms = 60\njitter = \"equal\"\n"
+                      "[tasks.t.retry]\nwait_ms = -1\nmax_wait_ms = 8\n", GPTPS_RUN_MANUAL, 1);
+    if (!e) return;
+    reg(e, "t", 0, 3);
+    CHECK(gptps_retry_install(e, &r) == GPTPS_OK);
+    CHECK(as_is(e, "retry.wait_ms", "60") && as_is(e, "retry.jitter", "equal"));
+    x = mk(NULL, GPTPS_RETRY_MATCH_ANY, 10); x.multiplier_pct = 150; x.max_wait_ms = 99;
+    CHECK(gptps_retry_set(r, &x) == GPTPS_OK);
+    CHECK(as_is(e, "retry.wait_ms", "60") && as_is(e, "retry.jitter", "equal"));
+    CHECK(as_is(e, "retry.multiplier_pct", "150") && as_is(e, "retry.max_wait_ms", "99"));
+    CHECK(gptps_retry_set(r, &x) == GPTPS_OK);
+    CHECK(as_is(e, "retry.wait_ms", "10") && as_is(e, "retry.jitter", "none"));
+    x = mk("t", GPTPS_RETRY_MATCH_ANY, 10); x.multiplier_pct = 150; x.max_wait_ms = 99;
+    CHECK(gptps_retry_set(r, &x) == GPTPS_OK);
+    CHECK(as_is(e, "tasks.t.retry.wait_ms", "-1") && as_is(e, "tasks.t.retry.max_wait_ms", "8"));
+    CHECK(as_is(e, "tasks.t.retry.multiplier_pct", "150"));
+    CHECK(gptps_config_check(e) == GPTPS_OK && as_warns == 0);
+    /* saved, and opened again */
+    CHECK(as_set(e, "retry.wait_ms", "-1") && as_set(e, "retry.multiplier_pct", "101"));
+    CHECK(as_set(e, "retry.max_wait_ms", "102") && as_set(e, "retry.jitter", "full"));
+    CHECK(as_set(e, "tasks.t.retry.wait_ms", "103") && as_set(e, "tasks.t.retry.jitter", "equal"));
+    CHECK(gptps_settings_save(e, SAVED) == GPTPS_OK);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_retry_close(r);
+    e = as_open(SAVED, NULL, GPTPS_RUN_MANUAL, 1);
+    if (!e) return;
+    reg(e, "t", 0, 3);
+    CHECK(gptps_retry_install(e, &r) == GPTPS_OK);
+    CHECK(as_is(e, "retry.wait_ms", "-1") && as_is(e, "retry.multiplier_pct", "101"));
+    CHECK(as_is(e, "retry.max_wait_ms", "102") && as_is(e, "retry.jitter", "full"));
+    x = mk("t", GPTPS_RETRY_MATCH_ANY, 1);
+    CHECK(gptps_retry_set(r, &x) == GPTPS_OK);
+    CHECK(as_is(e, "tasks.t.retry.wait_ms", "103") && as_is(e, "tasks.t.retry.jitter", "equal"));
+    CHECK(as_is(e, "tasks.t.retry.max_wait_ms", "8"));
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_retry_close(r);
+    remove(PATH); remove(SAVED);
+    gptps_set_log_sink(NULL, NULL);
+
+    /* set here while a THREADED engine fails, waits and retries by them */
+    e = as_open(NULL, NULL, GPTPS_RUN_THREADED, 4);
+    if (!e) return;
+    reg(e, "t", 0, 5);
+    CHECK(gptps_retry_install(e, &r) == GPTPS_OK);
+    for (i = 0; i < 200; ++i) CHECK(gptps_submit(e, "t", NULL, 0, NULL) == GPTPS_OK);
+    t0 = gptps_now_ms(NULL);
+    for (i = 0; gptps_now_ms(NULL) - t0 < 20000; ++i) {
+        char k[64], v[16];
+        gptps_engine_totals tot;
+        snprintf(v, sizeof v, "%u", (unsigned)(100 + i % 3));
+        CHECK(gptps_settings_set(e, "retry.wait_ms", i % 3 ? "1" : "0") == GPTPS_OK);
+        CHECK(gptps_settings_set(e, "retry.jitter", JITTER[i % 3]) == GPTPS_OK);
+        x = mk("t", GPTPS_RETRY_MATCH_ANY, (uint32_t)(i % 4));
+        if (i % 16 == 0) CHECK(gptps_retry_set(r, &x) == GPTPS_OK);
+        snprintf(k, sizeof k, "tasks.t.retry.%s", LEAF[1 + i % 2]);
+        CHECK(gptps_settings_set(e, k, v) == GPTPS_OK);
+        memset(&tot, 0, sizeof tot); tot.struct_size = sizeof tot;
+        CHECK(gptps_engine_counts(e, &tot) == GPTPS_OK);
+        if (tot.dead == 200) break;
+    }
+    CHECK(gptps_dead_letter_drain(e, on_dl, NULL) == 200);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_retry_close(r);
+}
+
 int main(void)
 {
     unit_backoff();
@@ -397,6 +614,8 @@ int main(void)
     unit_table();
     unit_args();
     engine_cases();
+    settings_cases();
+    settings_bounded();
     if (fails) { printf("%d retry-backoff check(s) FAILED\n", fails); return 1; }
     printf("retry backoff: all checks passed\n");
     return 0;

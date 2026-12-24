@@ -39,9 +39,11 @@
  * between admission and its start. The token is held for the item by handle (a
  * "charge") until it STARTS. If the item ends first (FINISHED, FAILED, DEAD_LETTERED,
  * DROPPED with no STARTED before it), the token goes back to its bucket - unless the
- * bucket has been within one token of full since it was taken: the refill, capped at
- * the burst, has then already given it back, and giving it back twice would let one
- * start more than the limit. Such a token is forfeited and counted (`forfeited`). If
+ * bucket has been full since it was taken: the refill, capped at the burst, has then
+ * already given it back, and giving it back twice would let one start more than the
+ * limit. Such a token is forfeited and counted (`forfeited`). When the bucket was within
+ * one token of full, the refill has returned a part of it, and the rest goes back; a
+ * token taken before the bucket was last there twice is forfeited, the safe side. If
  * the item comes back to admission first, the token goes back in the same way and the
  * item needs one for that moment: tokens are not saved up for items another constraint
  * holds back, so when it lets go - an outage ends, a quota opens - they start at the
@@ -217,7 +219,7 @@ typedef struct {
     uint64_t admitted;      /* admissions it gave a token to (a booked one when its slot comes) */
     uint64_t deferred;      /* GPTPS_DEFER answers for want of a token */
     uint64_t booked;        /* tokens booked for a deferred item (GPTPS_RATELIMIT_BOOK) */
-    uint64_t refunded;      /* tokens given back: their item did not start */
+    uint64_t refunded;      /* tokens given back, whole or in part: their item did not start */
     uint64_t forfeited;     /* held tokens not given back: under a later booking (COST),
                              * or already returned by the capped refill (EXACT) */
     uint64_t overflowed;    /* admissions that found no free bucket (BOUNDED) */

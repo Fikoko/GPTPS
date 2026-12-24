@@ -11,6 +11,8 @@
  *   - the backoff: a replacement is not up before its delay
  *   - a replacement whose setup fails (child_init_ex refusing) is discarded with an
  *     ERROR, counts as an attempt, and the slot ends up retired
+ *   - a spawner short of descriptors for a moment (Linux: its limit is lowered from here)
+ *     costs attempts, each logged and followed by the next, not the slot
  *   - close never waits on a respawn: not on a long backoff, and not on a
  *     replacement stuck in its setup (it is killed, and its exit is reported)
  *   - engine mode: the replacement runs a fresh engine with the task table
@@ -19,7 +21,11 @@
  *     each get their own reply (per-waiter wakeups, tail-appended matching)
  * POSIX only (fork + socketpair).
  */
-#define _POSIX_C_SOURCE 200809L
+#if defined(__linux__)
+#  define _GNU_SOURCE                  /* prlimit */
+#else
+#  define _POSIX_C_SOURCE 200809L
+#endif
 #include "gptps_xport.h"
 #include <time.h>
 #include <stdio.h>
@@ -31,6 +37,9 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#  include <sys/resource.h>
+#endif
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
@@ -370,6 +379,56 @@ int main(void)
         CHECK(submit_plain(xp, "pid") == GPTPS_E_IO);
         gptps_xport_close(xp);
     }
+
+#if defined(__linux__)
+    /* 7b. The spawner cannot make a link: no descriptor to be had while its limit is 0.
+     * One such answer used to retire the slot for good, without a word. */
+    {
+        gptps_xport *xp = open_handler(1, 1000, 5, 5);
+        struct rlimit none, was;
+        int32_t v[2];
+        uint64_t t0;
+        CHECK(xp); if (!xp) return 1;
+        log_clear();
+        CHECK(submit_plain(xp, "die") == GPTPS_E_IO);
+        CHECK(wait_for(xp, 1, 1, 5000));
+        CHECK(pid_of(xp, v) && v[1] != (int32_t)g_parent);        /* v[1]: the spawner */
+        if (v[1] != (int32_t)g_parent && prlimit((pid_t)v[1], RLIMIT_NOFILE, NULL, &was) == 0) {
+            none = was; none.rlim_cur = 0;
+            CHECK(prlimit((pid_t)v[1], RLIMIT_NOFILE, &none, NULL) == 0);
+            CHECK(submit_plain(xp, "die") == GPTPS_E_IO);
+            t0 = gptps_now_ms(NULL);
+            while (logged_times("no replacement for worker 0") < 3 && gptps_now_ms(NULL) - t0 < 10000u) nap(5);
+            CHECK(logged_times("no replacement for worker 0") >= 3);
+            CHECK(logged("attempt 2 of 1000, tried again after a backoff"));
+            CHECK(gptps_xport_live(xp) == 0);
+            CHECK(prlimit((pid_t)v[1], RLIMIT_NOFILE, &was, NULL) == 0);
+            CHECK(wait_for(xp, 1, 2, 10000));
+            CHECK(submit_plain(xp, "pid") == GPTPS_OK);
+        }
+        gptps_xport_close(xp);
+        /* and the attempts it costs are bounded by respawn_max, the last one said */
+        xp = open_handler(1, 4, 5, 5);
+        CHECK(xp); if (!xp) return 1;
+        log_clear();
+        CHECK(submit_plain(xp, "die") == GPTPS_E_IO);
+        CHECK(wait_for(xp, 1, 1, 5000));
+        CHECK(pid_of(xp, v));
+        if (v[1] != (int32_t)g_parent && prlimit((pid_t)v[1], RLIMIT_NOFILE, NULL, &was) == 0) {
+            none = was; none.rlim_cur = 0;
+            CHECK(prlimit((pid_t)v[1], RLIMIT_NOFILE, &none, NULL) == 0);
+            CHECK(submit_plain(xp, "die") == GPTPS_E_IO);
+            t0 = gptps_now_ms(NULL);
+            while (!logged("so the slot stays retired") && gptps_now_ms(NULL) - t0 < 10000u) nap(5);
+            CHECK(logged("attempt 4 of 4, so the slot stays retired"));
+            CHECK(prlimit((pid_t)v[1], RLIMIT_NOFILE, &was, NULL) == 0);
+            nap(50);
+            CHECK(logged_times("no replacement for worker 0") == 3);
+            CHECK(gptps_xport_live(xp) == 0 && gptps_xport_respawns(xp) == 1);
+        }
+        gptps_xport_close(xp);
+    }
+#endif
 
     /* 8. close kills a replacement stuck in its setup, and reports how it ended. */
     {

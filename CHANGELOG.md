@@ -7,6 +7,92 @@ the release version and is documented in `include/gptps.h`.
 
 ## [Unreleased]
 
+### Added
+
+- **The dashboard's RECENT can forget old lines.** `tui.recent_keep_s`
+  (`cfg.recent_keep_s`, `gptps_tui_set_recent_keep`) cleans lines older than that many
+  seconds from both journals. Totals and TASKS do not change, and an expired line is not
+  counted as lost. 0, the default, keeps lines until newer ones push them out.
+- **The dashboard shows progress and why work waits.** A `now:` line under TASKS gives
+  the latest `gptps_progress` of running work and why the item last queued, retried or
+  snoozed waits; a `waiting:` line counts held, snoozed or delayed, and externally
+  pending items. Both appear only when there is something to say.
+- **Hold and release a type from the tasks pane.** `h` holds a type's queued work or
+  releases it. Resuming a type that is still held says so. Deleting a held type lifts the
+  hold, so its queued jobs run; the confirmation says so before you agree.
+- **Five more add-ons are configurable from the dashboard and the config file.**
+  `gptps_watchdog`, `gptps_timer`, `gptps_dedup`, `gptps_retry` and `gptps_adapt` register
+  their settings (`[watchdog]`, `[timer]`, `[dedup]`, `[retry]`, `[adapt]`), all live, as
+  `gptps_statslog`, `gptps_ratelimit` and `gptps_keyed` do. With none set, nothing changes.
+- **Per-task watchdog and retry settings.** `tasks.<name>.watchdog.stale_ms` and
+  `tasks.<name>.retry.wait_ms`, `.multiplier_pct`, `.max_wait_ms` and `.jitter` exist once
+  the program has given that type an interval or a `GPTPS_RETRY_MATCH_ANY` rule.
+- **`gptps_keyed_redrive`: a dead-lettered strand item goes back into its key's line.**
+  `gptps_keyed_key_of_tag` now also tells the key of a dead-lettered strand item, kept in
+  the strand entry it used until every other one is taken. Re-driving with
+  `gptps_submit_ex` ran the item outside the line, beside the one its key had running.
+- **An example for each new add-on.** `examples/coalesced_sync.c` (dedup),
+  `tenant_limits.c` (keyed), `cancel_batch.c` (ledger), `api_rate_limit.c` (ratelimit),
+  `recurring_jobs.c` (timer) and `stuck_job.c` (watchdog) each solve one everyday
+  problem, build with the amalgamation and check their own result as a ctest.
+- **An example of waiting without a worker.** `examples/async_reply.c` ends attempts
+  from an I/O loop with `gptps_complete_later` / `gptps_complete`, limits the requests
+  in flight with a named resource, and waits for its inputs with `gptps_snooze`.
+
+### Changed
+
+- **The dashboard example keeps a statistics history.** On a terminal it writes to
+  `./gptps-demo-stats`, with rotation and clean-up editable live in the settings pane. It
+  also gains a job that reports progress and one that snoozes.
+- **Add-on settings in the sample config.** `gptps.example.toml` now explains, commented
+  out, the tables of the add-ons that have settings, `[statslog]` rotation and clean-up
+  included, and says that the program must open the add-on for them to count.
+- **`docs/CONFIG.md` lists the add-ons' per-task keys.** `tasks.<task>.ratelimit.rate` and
+  `.burst` were missing.
+- **A second instance of one of the five add-ons on an engine logs a WARN.** It runs on
+  its own config; the settings belong to the first.
+- **Two setters now register settings, so they need a live engine.** Do not call
+  `gptps_watchdog_set_task`, or `gptps_retry_set` with a per-task
+  `GPTPS_RETRY_MATCH_ANY` rule, after `gptps_shutdown` or from a hook that runs under the
+  engine lock. In 1.16.0 a call after shutdown did nothing; now it uses a freed engine.
+- **The host clocks of `gptps_timer` and `gptps_dedup` must not call the settings API.**
+  They can run while a setting of the add-on is being changed.
+- **The package check covers the new add-ons.** CI's out-of-tree consumer now links and
+  calls dedup, keyed, ledger, ratelimit, ring, timer and watchdog from the install tree,
+  through `find_package` and pkg-config, and checks that their files are installed.
+
+### Fixed
+
+- **PROBLEMS stayed at 8 lines on a tall terminal.** When ACTIVITY had already taken every
+  blank row, PROBLEMS never grew, and a burst of failures was reported as lost on a screen
+  with room for it. It now takes its half when it needs it.
+- **`gptps_tui_add_task_ex` dropped the tag and the start time** of a `gptps_submit_ext`.
+  A hotkey now submits with both.
+- **`gptps_keyed_submit` no longer returns `GPTPS_E_FULL` with nothing in line.** Keys
+  whose strand line had drained while a plain item still ran filled the key table; only
+  `max_strand` items in line refuse one now.
+- **`gptps_balance`: an item waiting out a `retry_backoff_seconds` gives up its place in
+  the shard.** A retry's or a requeue's backoff no longer keeps a worker idle while work
+  is queued. With a backoff of 0, the default, the item keeps its place as before, waits
+  added by `gptps_retry` included.
+- **A setting's write accessor that registers or reads a setting no longer hangs.**
+  `gptps_register_setting` and `gptps_settings_get` return `GPTPS_E_BUSY` there
+  (`GPTPS_E_DUP` when registering a key that exists) instead of waiting for themselves.
+- **`gptps_xport`: a brief shortage no longer retires a worker slot for good.** A
+  replacement that cannot be started for want of a process, descriptor or memory now
+  costs one attempt of `respawn_max`, is logged, and is tried again after the backoff.
+- **`gptps_ratelimit`: a cancelled item's token is no longer lost when the bucket was
+  nearly full.** What the refill has not already returned goes back; with a slow rate
+  that was almost a whole interval. `refunded` counts such partial refunds.
+- **`gptps_ledger`: `attempt` follows a requeued item.** It stuck at the highest attempt
+  of an earlier cycle; a late event still never moves a row backwards.
+- **A dead letter no longer carries an earlier attempt's CPU time.** A pending attempt
+  that failed by `gptps_complete` or by its deadline kept the previous one's measurements.
+- **`gptps_retry`: a data race is gone.** The count of waiting delays was read without
+  the lock; it is now an atomic load, as cheap as before.
+- **`gptps_adapt`: a percentage near 2^32 no longer overflows.** A `headroom_pct` or
+  `grow_pct` that large could wrap to a smaller suggestion, or divide by zero.
+
 ## [1.16.0] - 2026-12-24
 
 More control over each item, and seven new opt-in add-ons (core ABI 2.12). The core gains

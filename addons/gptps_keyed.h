@@ -59,7 +59,9 @@
  *  order above wins. A strand item carries the add-on's own tag (GPTPS_SUBMIT_TAG, with
  *  the top bit set) - that is how the add-on tells it apart at admission - so do not
  *  tag such an item yourself (GPTPS_E_INVAL), and do not give your own items tags with
- *  the top bit set while strands are in use.
+ *  the top bit set while strands are in use. A strand item that is dead-lettered is
+ *  submitted again with gptps_keyed_redrive, which gives it a new place in its key's
+ *  line; gptps_submit_ex would run it outside the line.
  *
  * WHAT IT COSTS. Each admission: the key function plus one or two hash lookups, O(1)
  * expected, under the add-on's lock. Each attempt's end: one lookup. A waiting item -
@@ -131,8 +133,9 @@ typedef struct {
     size_t             struct_size;  /* = sizeof(gptps_keyed_config) */
     uint32_t           limit;        /* attempts in flight per key; 0 = 1. The keyed.limit setting */
     uint32_t           recheck_ms;   /* a waiting item is asked again after this; 0 = 10. keyed.recheck_ms */
-    uint32_t           max_keys;     /* keys in flight with no strand line; 0 = 1024. Keys
-                                      * with a line are budgeted on top, by max_strand */
+    uint32_t           max_keys;     /* keys in flight with no strand line, past which a plain
+                                      * item on a new key waits; 0 = 1024. Keys with a line
+                                      * are budgeted on top, by max_strand */
     uint32_t           max_running;  /* counted attempts in flight; 0 = 4096. As many failed
                                       * items are remembered on top until asked again (LIMIT) */
     uint32_t           max_strand;   /* strand items not yet ended; 0 = 4096, at most 1 << 24 */
@@ -175,8 +178,33 @@ uint32_t gptps_keyed_running(gptps_keyed *k, uint64_t key);
 uint32_t gptps_keyed_strand_depth(gptps_keyed *k, uint64_t key);
 
 /* The key of a strand item from its tag (an event's or a dead letter's): 1 and *key
- * while the item has not ended, else 0. */
+ * while the item has not ended, or once it was dead-lettered, else 0. A dead-lettered
+ * item's key is kept in the strand entry it used, which is reused last, the oldest
+ * first: after D strand items were dead-lettered (re-driven since or not) and with S
+ * not yet ended, none is forgotten while D + S is at most max_strand. So give
+ * max_strand room for the engine's retained dead letters (limits.max_dead_letters, 1024
+ * by default) beside the strand items in line, or drain them often. */
 int gptps_keyed_key_of_tag(gptps_keyed *k, uint64_t tag, uint64_t *key);
+
+/* Submit a dead-lettered strand item again, as a new item at the END of its key's line:
+ * its payload and the options it had (dl->options; what is left of its start time),
+ * under its old key. For a gptps_dead_letter_drain callback:
+ *
+ *   static void on_dl(const gptps_dead_letter *dl, void *k)
+ *   {
+ *       if (gptps_keyed_redrive((gptps_keyed *)k, dl, NULL) == GPTPS_E_NOTFOUND)
+ *           ...                                  // not a strand item: gptps_submit_ex
+ *   }
+ *
+ * Do not re-drive a strand item with gptps_submit_ex and dl->options, as gptps.h shows
+ * for other work: that submits a plain item, in no line, which can run beside the one
+ * its key has running. The items that were behind it in line have moved on by now, so
+ * a host whose order must survive a failure gives those types retries, not a re-drive.
+ * To change an option first (drop a due time that has passed), pass an edited copy of
+ * *dl. GPTPS_E_NOTFOUND when dl->tag is no strand item's, or its key is forgotten (see
+ * gptps_keyed_key_of_tag); GPTPS_E_INVAL for a NULL `k` or `dl`, or a `dl` from an engine
+ * older than ABI 2.12; else as gptps_keyed_submit. */
+gptps_status gptps_keyed_redrive(gptps_keyed *k, const gptps_dead_letter *dl, gptps_handle *out_handle);
 
 /* Fill *out (set out->struct_size first; fields past it are left alone). */
 gptps_status gptps_keyed_get_stats(gptps_keyed *k, gptps_keyed_stats *out);

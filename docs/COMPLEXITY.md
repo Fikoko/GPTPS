@@ -187,7 +187,7 @@ install, or grows them only outside the event path, as its header states.
 | ledger: event, get | handle -> state | O(1) expected | O(1) | optimal |
 | ledger: find, cancel_where | predicate search | O(m) | Ω(m) for an arbitrary predicate | optimal |
 | watchdog: beat / tick | stop silent runs | beat O(1) expected; tick O(runs watched) | O(log runs) per tick with a deadline heap | constant-factor: runs watched are bounded by `capacity`, set at install |
-| timer: tick, add, remove | interval and cron releases | heap by next decision time: idle tick O(1), due O(log S_t), add and remove O(log S_t) for S_t schedules | the same | optimal |
+| timer: tick, add, remove | interval and cron releases | heap by next decision time: idle tick O(1), due O(log S_t), add and remove O(log S_t) for S_t schedules; a change of `timer.lead_ms` O(S_t) | the same | optimal |
 | ring: push | intake from an ISR or a real-time thread | wait-free: one acquire load, one copy, one release store; no lock, no allocation | O(1) wait-free | optimal (SPSC lanes; [no CAS](#the-hal-needs-no-compare-and-swap)) |
 | ring: drain | move records into the engine | O(records) submits, starting from a rotating lane | the same | optimal |
 | durable_queue: submit | journal, then make durable | Θ(b) write + one fsync shared by every writer waiting at that moment | Ω(b) + 1/g fsyncs per submit for a commit group of g | optimal ([group commit](#group-commit-and-un-fsyncd-markers)) |
@@ -223,7 +223,7 @@ install, or grows them only outside the event path, as its header states.
 | Dead-letter pane: re-submit all | re-run every held item | one compaction pass | O(h_d) for h_d held items | **fixed (2.12)**: it was a memmove per item, about 1.6 GB of moves at the 4096-item cap |
 | Terminal output | repaint only what changed | line-granularity diff | cell-granularity diff | constant-factor: lines are the unit that render and snapshot share |
 | Locking | let many workers emit events | one mutex per event | sharded counters merged at render time | accepted gap: 23-38 ns an event at `full` (addons/README.md, tui) |
-| Footprint | fixed memory | `sizeof(gptps_tui)` = 7184, view 13600, pinned by `tests/test_tui_budget.c` | the same | constant-factor |
+| Footprint | fixed memory | `sizeof(gptps_tui)` = 7736, view 16000, pinned by `tests/test_tui_budget.c` | the same | constant-factor |
 
 ## Optimal for a non-obvious reason
 

@@ -122,7 +122,7 @@ open the folder in Visual Studio or `cmake -S . -B build` with the default VS ge
 TTY; with no TTY it just prints a line and exits, which is how CI runs it headless):
 
 ```sh
-./build/example_dashboard    # keys: w/f submit · t tasks · l dead-letter · s settings · m KPI · p pause · ? help · q quit
+./build/example_dashboard    # keys: w/f/e/c submit · t tasks · l dead-letter · s settings · m KPI · p pause · ? help · q quit
 ```
 
 See [Live terminal dashboard](#live-terminal-dashboard) for what it shows and how to drive it.
@@ -139,6 +139,11 @@ ctest --test-dir build --output-on-failure   # full suite (should be 100%)
 More in [`examples/`](examples/): `external_program` (run any binary as a task),
 `wasm_program` (run a `.wasm` module via a wasm runtime CLI — see WebAssembly below), and
 [`edge_ai/`](examples/edge_ai/) (AI jobs sharing one board's memory, as on a Jetson, each started only when it fits).
+One problem each: `async_reply` (wait for a reply without holding a worker), `coalesced_sync`
+(many changes, one sync per customer), `tenant_limits` (a fair share per tenant, ordered
+commands per device), `cancel_batch` (a job table, cancel by batch), `api_rate_limit` (a rate
+the operator can change), `recurring_jobs` (interval and cron schedules), and `stuck_job`
+(stop a hung job, not a slow one).
 
 **4. Embed it in your own program.** Generate the amalgamation — two files for the core, plus
 a self-contained `.c`/`.h` pair for each add-on you ask for, and no build system — drop the
@@ -1120,7 +1125,8 @@ gptps/
 ├── templates/plugin/    ← a complete, copyable binary plug-in (built out-of-tree by CI)
 ├── examples/            ← runnable examples (demo, config_file, task_control, success_gate, item_ledger,
 │                          external_program, dashboard, embedded, wasm_program, bench_pool, bench_balance,
-│                          stats_log, edge_ai/)
+│                          stats_log, edge_ai/, async_reply, coalesced_sync, tenant_limits,
+│                          cancel_batch, api_rate_limit, recurring_jobs, stuck_job)
 ├── gptps.example.toml   ← annotated sample config file
 ├── docs/
 │   ├── ARCHITECTURE.md  how it works inside
@@ -1187,7 +1193,7 @@ and an amalgamation pair, so you can take a subset without cloning.
 
 At a glance: **76** public functions · **ABI 2.12** (append-only; 2.0 was the first
 and, by design, the last breaking change) · **22** add-on modules + 1 example binary
-plug-in · **176** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
+plug-in · **185** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
 matrix), every one required to pass - and a release tag publishes nothing until all of
 them have passed at that tag (`release.yml` runs `ci.yml` as its gate).
 

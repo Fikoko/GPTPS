@@ -16,7 +16,8 @@
  *     starting on a token from the past; an item that ends
  *     without starting gives its token back; one that started does not; one the
  *     capped refill already gave back (the bucket full since) is forfeited, not
- *     given back twice.
+ *     given back twice. One it gave a part of back gets the rest, once; and in
+ *     random mixes of held-back and cancelled items the starts keep to the rule.
  *  4) KEYS and RULES: per task, the default for a task with no rule, an unlimited
  *     default takes no bucket; per tag; KEY_FN with an exemption.
  *  5) BOUNDED: max_keys 2 - a third key is deferred until the soonest bucket fills
@@ -168,6 +169,43 @@ static uint64_t sim_run(sim *m, uint64_t limit_ms)
 static sim g_sim;
 static uint32_t g_rnd = 12345;
 static uint32_t rnd(uint32_t n) { g_rnd = g_rnd * 1103515245u + 12345u; return (g_rnd >> 16) % n; }
+
+/* 3) cancels among held items, both ways of waiting: replays the promise on the starts */
+static void fuzz_cancels(void)
+{
+    enum { N = 30 };
+    int k, i, n;
+    for (k = 0; k < 600; ++k) {
+        gptps_ratelimit *r = mk(GPTPS_RATELIMIT_KEY_GLOBAL, k % 2 ? GPTPS_RATELIMIT_BOOK : 0, 4, 64);
+        uint64_t now, due[N], hold[N], dead[N], tat = 0;
+        uint32_t count = 1 + rnd(3), period = 100 + rnd(900), burst = 1 + rnd(5), poll = 1 + rnd(300);
+        int done[N];
+        CHECK(gptps_ratelimit_set(r, NULL, count, period, burst) == GPTPS_OK);
+        n = 3 + (int)rnd(N - 2);
+        for (i = 0; i < n; ++i) {
+            due[i] = 1 + rnd(3000); hold[i] = rnd(2) ? rnd(4000) : 0;
+            dead[i] = rnd(3) ? 1 + rnd(5000) : 0; done[i] = 0;
+        }
+        for (now = 1; now < 6000; ++now)
+            for (i = 0; i < n; ++i) {
+                uint32_t a = 0;
+                if (done[i]) continue;
+                if (dead[i] && now >= dead[i]) { ev(r, GPTPS_EV_FAILED, (gptps_handle)i + 1); done[i] = 1; continue; }
+                if (due[i] > now) continue;
+                if (adm(r, "t", 0, (gptps_handle)i + 1, now, &a) == GPTPS_ADMIT && now >= hold[i]) {
+                    uint64_t u = now * count;
+                    started_at(r, (gptps_handle)i + 1, now);
+                    CHECK(tat <= u + (uint64_t)(burst - 1) * period);
+                    tat = (tat > u ? tat : u) + period;
+                    done[i] = 1;
+                    continue;
+                }
+                if (now < hold[i] && a < poll) a = poll;
+                due[i] = now + (a ? a : 1);
+            }
+        gptps_ratelimit_close(r);
+    }
+}
 
 static void held_back(void)
 {
@@ -345,6 +383,38 @@ int main(void)
     CHECK(adm(r, "t", 0, 115, 3100, NULL) == GPTPS_ADMIT);
     gptps_ratelimit_close(r);
 
+    /* a token the refill gave a part of back gets the rest back, not forfeited:
+     * 1 an hour, burst 3 - A at 0, B at 1 ms, when all but 1 ms of A's token is still
+     * out; A ends, and two more start at 2, not one. */
+    r = mk(GPTPS_RATELIMIT_KEY_GLOBAL, 0, 8, 64);
+    CHECK(gptps_ratelimit_set(r, NULL, 1, 3600000, 3) == GPTPS_OK);
+    CHECK(adm(r, "t", 0, 113, 0, NULL) == GPTPS_ADMIT);              /* A */
+    CHECK(adm(r, "t", 0, 114, 1, NULL) == GPTPS_ADMIT);              /* B */
+    ev(r, GPTPS_EV_FAILED, 113);
+    CHECK(run(r, "t", 0, 115, 2, NULL) == GPTPS_ADMIT);
+    CHECK(run(r, "t", 0, 116, 2, NULL) == GPTPS_ADMIT);              /* was deferred for an hour */
+    CHECK(adm(r, "t", 0, 117, 2, &after) == GPTPS_DEFER && after == 3599999);
+    memset(&s, 0, sizeof s); s.struct_size = sizeof s;
+    CHECK(gptps_ratelimit_get_stats(r, &s) == GPTPS_OK);
+    CHECK(s.refunded == 1 && s.forfeited == 0);
+    gptps_ratelimit_close(r);
+    /* that rest is there once: 1/s, burst 3 - A and B at 0, C at 1500, when half a token
+     * of theirs is out. The first to end gives the half back, the second nothing. */
+    r = mk(GPTPS_RATELIMIT_KEY_GLOBAL, 0, 8, 64);
+    CHECK(gptps_ratelimit_set(r, NULL, 1, 1000, 3) == GPTPS_OK);
+    CHECK(adm(r, "t", 0, 118, 0, NULL) == GPTPS_ADMIT);
+    CHECK(adm(r, "t", 0, 119, 0, NULL) == GPTPS_ADMIT);
+    CHECK(run(r, "t", 0, 120, 1500, NULL) == GPTPS_ADMIT);
+    ev(r, GPTPS_EV_FAILED, 118);
+    ev(r, GPTPS_EV_FAILED, 119);
+    CHECK(run(r, "t", 0, 121, 1500, NULL) == GPTPS_ADMIT);
+    CHECK(run(r, "t", 0, 122, 1500, NULL) == GPTPS_ADMIT);
+    CHECK(adm(r, "t", 0, 123, 1500, &after) == GPTPS_DEFER && after == 1000);
+    memset(&s, 0, sizeof s); s.struct_size = sizeof s;
+    CHECK(gptps_ratelimit_get_stats(r, &s) == GPTPS_OK);
+    CHECK(s.refunded == 1 && s.forfeited == 1);
+    gptps_ratelimit_close(r);
+
     /* the order of tokens is kept when one is given back between them: burst 2, A and B
      * taken at 0, A given back at 1000, two starts at 1000 (the first under the cap, so
      * B's token has been paid back by then), B ends at 2000 - one more start, not two */
@@ -501,6 +571,7 @@ int main(void)
     rate_render(0, 1000, buf, sizeof buf);  CHECK(strcmp(buf, "0") == 0);
 
     held_back();
+    fuzz_cancels();
 
     if (fails) { printf("%d check(s) failed\n", fails); return 1; }
     printf("ratelimit_unit: ok\n");

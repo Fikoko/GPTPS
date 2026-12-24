@@ -6,7 +6,8 @@
  *
  * The observer runs on whichever thread emits, with the engine lock released; the
  * constraint runs on the dispatcher with the engine lock held. Both take r->mu, a
- * LEAF: neither calls the engine while holding it.
+ * LEAF: neither calls the engine while holding it. So do the settings' accessors, under
+ * the engine's settings lock; a setting is therefore registered with r->mu released.
  *
  * A FAILED attempt's verdict is stored by handle until the item's next admission
  * consumes it. The order is guaranteed: an attempt's FAILED is emitted by the thread
@@ -27,6 +28,7 @@
 #include "addon_compat.h"   /* portable mutex */
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -58,12 +60,24 @@ typedef struct {
     uint32_t     prev, next;
 } verdict;
 
+/* What the four settings of one rule - MATCH_ANY from the first attempt, for `task` or
+ * for every task - point at. The rule itself is looked up each time: the array it is in
+ * moves when it grows. */
+typedef struct rset {
+    gptps_retry *r;
+    struct rset *next;
+    char         task[NAME_MAX_LEN + 1];   /* "" = every task type */
+} rset;
+
+enum { F_WAIT = 1u, F_MULT = 2u, F_MAX = 4u, F_JITTER = 8u };   /* a rule's fields */
+
 struct gptps_retry {
     apx_mutex mu;
     rule     *rules;
     size_t    nrules, caprules;
     verdict  *pend;           /* the pool, cappend slots */
-    size_t    npend, cappend;
+    uint32_t  npend;          /* written under mu, with APX_STORE_U32: retry_fn reads it without */
+    size_t    cappend;
     uint32_t  oldest, newest; /* the age list */
     uint32_t  freel;          /* the free list */
     uint32_t *idx;            /* open addressing by handle, linear probing: slot + 1, 0 = empty;
@@ -71,6 +85,13 @@ struct gptps_retry {
     uint64_t  rng;            /* splitmix64 state: any value, 0 included, is a valid one */
     uint64_t  refused, delayed, forgotten;
     int       forgot_said;    /* the one WARN about a forgotten verdict is out */
+    gptps    *e;              /* for the per-task settings */
+    rset      all;            /* the retry.* settings' target */
+    rset     *sets;           /* one per task type with settings; freed at close */
+    int       has_settings;   /* the retry.* settings are this one's; written once, at install */
+    int       installing;     /* a write now is a config file's */
+    unsigned  filed;          /* the every-task rule's fields (F_*) a config file set and the
+                               * host has not yet set over (put_rule) */
 };
 
 /* ---- the jitter PRNG ------------------------------------------------------------- */
@@ -210,7 +231,7 @@ static void drop_at(gptps_retry *r, size_t p)
     v->next = r->freel;
     v->prev = 0;
     r->freel = s1;
-    r->npend -= 1;
+    APX_STORE_U32(&r->npend, r->npend - 1u);
 }
 
 static void drop_handle(gptps_retry *r, gptps_handle h)
@@ -269,7 +290,7 @@ static int put_pend(gptps_retry *r, gptps_handle h, uint32_t wait_ms)
     v->prev = r->newest;
     if (r->newest) r->pend[r->newest - 1].next = s1; else r->oldest = s1;
     r->newest = s1;
-    r->npend += 1;
+    APX_STORE_U32(&r->npend, r->npend + 1u);
     idx_put(r, s1);
     if (forgot) r->forgotten += 1;
     return forgot;
@@ -323,7 +344,10 @@ static gptps_admit_decision retry_fn(const gptps_constraint_input *in, uint32_t 
     gptps_admit_decision d = GPTPS_ADMIT;
     uint64_t now;
     size_t p;
-    if (!r->npend) return GPTPS_ADMIT;   /* the common case; a stale read only delays a verdict a pass */
+    /* The common case, without the lock. It cannot miss this item's own verdict: that was
+     * stored before the item went back to the dispatcher (top of file), and is counted
+     * here until it is dropped. */
+    if (!APX_LOAD_U32(&r->npend)) return GPTPS_ADMIT;
     now = in->struct_size >= offsetof(gptps_constraint_input, now_ms) + sizeof in->now_ms
         ? in->now_ms : gptps_now_ms(NULL);
     apx_mutex_lock(&r->mu);
@@ -349,6 +373,226 @@ static gptps_admit_decision retry_fn(const gptps_constraint_input *in, uint32_t 
     return d;
 }
 
+/* The fields a rule is identified by, as its match reads them. */
+static int same_rule(const rule *x, const rule *y)
+{
+    if (x->any != y->any || x->match != y->match || x->from != y->from) return 0;
+    if (!x->any && strcmp(x->task, y->task) != 0) return 0;
+    if (x->match == GPTPS_RETRY_MATCH_EXIT) return x->code == y->code;
+    if (x->match == GPTPS_RETRY_MATCH_STATUS) return x->status == y->status;
+    return 1;
+}
+
+/* The rule that is nx's, replaced by it, or a new one. NULL when out of memory. The
+ * caller holds r->mu. */
+static rule *put_rule(gptps_retry *r, const rule *nx)
+{
+    size_t i;
+    for (i = 0; i < r->nrules; ++i) {
+        rule *x = &r->rules[i];
+        if (!same_rule(x, nx)) continue;
+        if (r->filed && x->any && x->match == GPTPS_RETRY_MATCH_ANY && x->from == 1) {
+            /* The host's first word on a rule the config file has already spoken on: the
+             * file's fields stand, as they do for every value a host passes when an
+             * add-on is set up. Its next word is a change like any other. */
+            rule f = *x;
+            *x = *nx;
+            if (r->filed & F_WAIT)   x->wait_ms  = f.wait_ms;
+            if (r->filed & F_MULT)   x->mult_pct = f.mult_pct;
+            if (r->filed & F_MAX)    x->max_ms   = f.max_ms;
+            if (r->filed & F_JITTER) x->jitter   = f.jitter;
+            r->filed = 0;
+        } else {
+            *x = *nx;                                     /* replaces */
+        }
+        return x;
+    }
+    if (r->nrules == r->caprules) {
+        size_t ncap = r->caprules ? r->caprules * 2 : 8;
+        rule *nr = (rule *)realloc(r->rules, ncap * sizeof *nr);
+        if (!nr) return NULL;
+        r->rules = nr; r->caprules = ncap;
+    }
+    r->rules[r->nrules] = *nx;
+    r->nrules += 1;
+    return &r->rules[r->nrules - 1];
+}
+
+/* ---- settings --------------------------------------------------------------------- */
+
+/* The rule t's settings are, or NULL while there is none - which acts, and reads, as one
+ * with every field 0. Under r->mu. */
+static rule *set_rule(const rset *t)
+{
+    size_t i;
+    rule k;
+    memset(&k, 0, sizeof k);
+    k.any = !t->task[0]; k.match = GPTPS_RETRY_MATCH_ANY; k.from = 1;
+    memcpy(k.task, t->task, sizeof k.task);
+    for (i = 0; i < t->r->nrules; ++i)
+        if (same_rule(&t->r->rules[i], &k)) return &t->r->rules[i];
+    return NULL;
+}
+
+/* One field written. A rule that did not exist is made with a wait of 0, which is "as the
+ * policy says": for every task, the lowest in WHICH RULE, that is what no rule is. */
+static gptps_status set_field(rset *t, unsigned f, uint32_t v)
+{
+    gptps_retry *r = t->r;
+    rule *x, k;
+    apx_mutex_lock(&r->mu);
+    x = set_rule(t);
+    if (!x) {
+        memset(&k, 0, sizeof k);
+        k.any = !t->task[0]; k.match = GPTPS_RETRY_MATCH_ANY; k.from = 1;
+        memcpy(k.task, t->task, sizeof k.task);
+        x = put_rule(r, &k);
+        if (!x) { apx_mutex_unlock(&r->mu); return GPTPS_E_NOMEM; }
+    }
+    switch (f) {
+        case F_WAIT: x->wait_ms  = v; break;
+        case F_MULT: x->mult_pct = v; break;
+        case F_MAX:  x->max_ms   = v; break;
+        default:     x->jitter   = (gptps_retry_jitter)v; break;
+    }
+    if (r->installing) r->filed |= f;
+    apx_mutex_unlock(&r->mu);
+    return GPTPS_OK;
+}
+static uint32_t get_field(rset *t, unsigned f)
+{
+    const rule *x;
+    uint32_t v = 0;
+    apx_mutex_lock(&t->r->mu);
+    if ((x = set_rule(t)) != NULL)
+        v = f == F_WAIT ? x->wait_ms : f == F_MULT ? x->mult_pct : f == F_MAX ? x->max_ms : (uint32_t)x->jitter;
+    apx_mutex_unlock(&t->r->mu);
+    return v;
+}
+
+/* The registry has checked the type and the range of what a write gets. */
+static size_t rd_wait(void *p, char *b, size_t c)
+{
+    uint32_t v = get_field((rset *)p, F_WAIT);
+    if (v == GPTPS_RETRY_NEVER) return (size_t)snprintf(b, c, "-1");
+    return (size_t)snprintf(b, c, "%lu", (unsigned long)v);
+}
+static gptps_status wr_wait(void *p, const char *v)
+{
+    long long n = strtoll(v, NULL, 10);
+    if (n < -1 || n > (long long)WAIT_TOP) return GPTPS_E_CONFIG;
+    return set_field((rset *)p, F_WAIT, n < 0 ? GPTPS_RETRY_NEVER : (uint32_t)n);
+}
+static size_t rd_mult(void *p, char *b, size_t c)
+{
+    uint32_t v = get_field((rset *)p, F_MULT);
+    return (size_t)snprintf(b, c, "%lu", (unsigned long)(v ? v : 100u));   /* 0 is read as 100 */
+}
+static gptps_status wr_mult(void *p, const char *v)
+{
+    unsigned long long n = strtoull(v, NULL, 10);
+    if (n < 100 || n > 0xFFFFFFFFu) return GPTPS_E_CONFIG;
+    return set_field((rset *)p, F_MULT, (uint32_t)n);
+}
+static size_t rd_max(void *p, char *b, size_t c)
+{
+    return (size_t)snprintf(b, c, "%lu", (unsigned long)get_field((rset *)p, F_MAX));
+}
+static gptps_status wr_max(void *p, const char *v)
+{
+    unsigned long long n = strtoull(v, NULL, 10);
+    if (n > 0xFFFFFFFFu) return GPTPS_E_CONFIG;
+    return set_field((rset *)p, F_MAX, (uint32_t)n);
+}
+static const char *const jitter_names[] = { "none", "full", "equal", NULL };   /* by gptps_retry_jitter */
+static size_t rd_jitter(void *p, char *b, size_t c)
+{
+    return (size_t)snprintf(b, c, "%s", jitter_names[get_field((rset *)p, F_JITTER)]);
+}
+static gptps_status wr_jitter(void *p, const char *v)
+{
+    uint32_t i;
+    for (i = 0; jitter_names[i]; ++i)
+        if (strcmp(v, jitter_names[i]) == 0) return set_field((rset *)p, F_JITTER, i);
+    return GPTPS_E_CONFIG;
+}
+
+/* Register the four settings of t's rule: "<prefix>.wait_ms" and so on. GPTPS_E_DUP, and
+ * nothing said, when the first is there already; any other failure is a WARN. */
+static gptps_status register_rule(gptps *e, rset *t, const char *prefix, const char *what)
+{
+    static const struct {
+        const char *leaf; gptps_setting_type type; double min, max; const char *desc;
+        size_t (*read)(void *, char *, size_t); gptps_status (*write)(void *, const char *);
+    } S[] = {
+        { "wait_ms", GPTPS_SETTING_INT, -1, 4294967294.0,
+          "the wait gptps_retry adds before the first retry of %s, in ms, on top of the task's "
+          "retry_backoff_seconds; applies to failures after a change. -1 = never retry; 0 = as the task's "
+          "policy says", rd_wait, wr_wait },
+        { "multiplier_pct", GPTPS_SETTING_UINT, 100, 4294967295.0,
+          "how that wait of %s grows with each further attempt, in percent: 200 doubles it, 100 keeps it",
+          rd_mult, wr_mult },
+        { "max_wait_ms", GPTPS_SETTING_UINT, 0, 4294967295.0,
+          "the longest that wait of %s may grow to, in ms, before jitter; 0 = no limit", rd_max, wr_max },
+        { "jitter", GPTPS_SETTING_ENUM, 0, 0,
+          "how that wait w of %s is spread: none; full - a draw from 0 to w; equal - from w/2 to w",
+          rd_jitter, wr_jitter },
+    };
+    char key[NAME_MAX_LEN + 64], desc[NAME_MAX_LEN + 320], msg[NAME_MAX_LEN + 256], cur[32];
+    gptps_setting_def d;
+    gptps_status hs, st, first = GPTPS_OK;
+    size_t i;
+    hs = gptps_settings_hold(e, 1);
+    for (i = 0; i < sizeof S / sizeof S[0]; ++i) {
+        snprintf(key, sizeof key, "%s.%s", prefix, S[i].leaf);
+        snprintf(desc, sizeof desc, S[i].desc, what);
+        memset(&d, 0, sizeof d); d.struct_size = sizeof d; d.target = t; d.hot = 1;
+        d.key = key; d.type = S[i].type; d.desc = desc;
+        d.has_range = S[i].type != GPTPS_SETTING_ENUM; d.min = S[i].min; d.max = S[i].max;
+        d.choices = S[i].type == GPTPS_SETTING_ENUM ? jitter_names : NULL;
+        d.read = S[i].read; d.write = S[i].write;
+        st = gptps_register_setting(e, &d);
+        /* A bounded engine past its first submit says BUSY to every definition, one of a
+         * setting it has included: that is a DUP too. */
+        if (i == 0 && st == GPTPS_E_BUSY && gptps_settings_get(e, key, cur, sizeof cur) == GPTPS_OK) st = GPTPS_E_DUP;
+        if (i == 0) first = st;
+        if (i == 0 && st == GPTPS_E_DUP) break;
+        if (st != GPTPS_OK) {
+            snprintf(msg, sizeof msg, "gptps_retry: setting %s was not registered (%s); the rules the host sets "
+                     "are in force", key, st == GPTPS_E_DUP ? "there is one already" : gptps_strerror(st));
+            gptps_log(NULL, GPTPS_LOG_WARN, msg);
+        }
+    }
+    if (hs == GPTPS_OK) (void)gptps_settings_hold(e, 0);   /* a config file's values apply */
+    return first;
+}
+
+/* The settings of `task`'s own MATCH_ANY rule, which the host has just set. There already
+ * after an earlier set; there again after the type was unregistered, which removed them. */
+static void register_task_rule(gptps_retry *r, const char *task)
+{
+    char prefix[NAME_MAX_LEN + 32], what[NAME_MAX_LEN + 16];
+    rset *t;
+    apx_mutex_lock(&r->mu);
+    for (t = r->sets; t && strcmp(t->task, task) != 0; t = t->next) {}
+    if (!t && (t = (rset *)calloc(1, sizeof *t)) != NULL) {
+        t->r = r;
+        memcpy(t->task, task, strlen(task) + 1);
+        t->next = r->sets;
+        r->sets = t;
+    }
+    apx_mutex_unlock(&r->mu);
+    if (!t) {
+        gptps_log(NULL, GPTPS_LOG_WARN, "gptps_retry: no memory for a task's retry settings; the rule is in force");
+        return;
+    }
+    snprintf(prefix, sizeof prefix, "tasks.%s.retry", task);
+    snprintf(what, sizeof what, "task %s", task);
+    (void)register_rule(r->e, t, prefix, what);
+}
+
+/* ---- the API ------------------------------------------------------------------------ */
+
 gptps_status gptps_retry_install(gptps *e, gptps_retry **out)
 {
     gptps_retry *r;
@@ -366,46 +610,25 @@ gptps_status gptps_retry_install(gptps *e, gptps_retry **out)
         gptps_retry_close(r);
         return st;
     }
+    /* Last, when nothing can fail any more: a setting cannot be taken back, so one that
+     * points at r must not outlive a failed install. */
+    r->e = e;
+    r->all.r = r;
+    apx_mutex_lock(&r->mu); r->installing = 1; apx_mutex_unlock(&r->mu);
+    st = register_rule(e, &r->all, "retry", "every task type without a rule of its own");
+    apx_mutex_lock(&r->mu); r->installing = 0; apx_mutex_unlock(&r->mu);
+    r->has_settings = st == GPTPS_OK;
+    if (st == GPTPS_E_DUP)
+        gptps_log(NULL, GPTPS_LOG_WARN, "gptps_retry: setting retry.wait_ms was not registered (there is one "
+                  "already); this gptps_retry runs on the rules the host sets, and has no settings");
     *out = r;
-    return GPTPS_OK;
-}
-
-/* The fields a rule is identified by, as its match reads them. */
-static int same_rule(const rule *x, const rule *y)
-{
-    if (x->any != y->any || x->match != y->match || x->from != y->from) return 0;
-    if (!x->any && strcmp(x->task, y->task) != 0) return 0;
-    if (x->match == GPTPS_RETRY_MATCH_EXIT) return x->code == y->code;
-    if (x->match == GPTPS_RETRY_MATCH_STATUS) return x->status == y->status;
-    return 1;
-}
-
-static gptps_status add_rule(gptps_retry *r, const rule *nx)
-{
-    size_t i;
-    apx_mutex_lock(&r->mu);
-    for (i = 0; i < r->nrules; ++i) {
-        if (same_rule(&r->rules[i], nx)) {
-            r->rules[i] = *nx;                            /* replaces */
-            apx_mutex_unlock(&r->mu);
-            return GPTPS_OK;
-        }
-    }
-    if (r->nrules == r->caprules) {
-        size_t ncap = r->caprules ? r->caprules * 2 : 8;
-        rule *nr = (rule *)realloc(r->rules, ncap * sizeof *nr);
-        if (!nr) { apx_mutex_unlock(&r->mu); return GPTPS_E_NOMEM; }
-        r->rules = nr; r->caprules = ncap;
-    }
-    r->rules[r->nrules] = *nx;
-    r->nrules += 1;
-    apx_mutex_unlock(&r->mu);
     return GPTPS_OK;
 }
 
 gptps_status gptps_retry_set(gptps_retry *r, const gptps_retry_rule *in)
 {
     rule nx;
+    int made;
     if (!r || !in || in->struct_size < offsetof(gptps_retry_rule, jitter) + sizeof in->jitter)
         return GPTPS_E_INVAL;
     if (in->task_name && strlen(in->task_name) > NAME_MAX_LEN) return GPTPS_E_INVAL;
@@ -432,7 +655,13 @@ gptps_status gptps_retry_set(gptps_retry *r, const gptps_retry_rule *in)
     nx.mult_pct = in->multiplier_pct;
     nx.max_ms = in->max_wait_ms;
     nx.jitter = in->jitter;
-    return add_rule(r, &nx);
+    apx_mutex_lock(&r->mu);
+    made = put_rule(r, &nx) != NULL;
+    apx_mutex_unlock(&r->mu);
+    if (!made) return GPTPS_E_NOMEM;
+    if (!nx.any && nx.match == GPTPS_RETRY_MATCH_ANY && nx.from == 1 && nx.task[0] && r->has_settings)
+        register_task_rule(r, nx.task);
+    return GPTPS_OK;
 }
 
 static gptps_status set_simple(gptps_retry *r, const char *task_name, gptps_retry_match match,
@@ -507,6 +736,7 @@ uint64_t gptps_retry_delayed(const gptps_retry *r)
 void gptps_retry_close(gptps_retry *r)
 {
     if (!r) return;
+    while (r->sets) { rset *t = r->sets; r->sets = t->next; free(t); }
     free(r->rules);
     free(r->pend);
     free(r->idx);

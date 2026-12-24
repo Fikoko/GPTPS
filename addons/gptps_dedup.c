@@ -9,9 +9,10 @@
  *   key chains    - hash buckets by key, for submit / lookup / forget / adopt;
  *   handle chains - hash buckets by handle, for the observer: a terminal event names
  *                   a handle, never a key;
- *   recent FIFO   - entries kept after their item ended, oldest first. With one TTL
- *                   and a clock that does not go back, oldest-ended is also
- *                   soonest-expiring, so expiry is a walk from the head that stops at
+ *   recent FIFO   - entries kept after their item ended, oldest first. They keep WHEN
+ *                   they ended, not when they expire: the one TTL is a live setting,
+ *                   and under any TTL, with a clock that does not go back,
+ *                   oldest-ended is soonest-expiring, so expiry is a walk from the head that stops at
  *                   the first live entry, and eviction under pressure takes the head;
  *   free list     - threaded through the key-chain link of unused entries.
  * An entry is SUBMITTING (reserved, its submit not yet returned), INFLIGHT (on a
@@ -37,6 +38,7 @@
 #include "addon_compat.h"   /* portable mutex + condvar */
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -54,7 +56,7 @@ enum { ST_FREE = 0, ST_SUBMITTING, ST_INFLIGHT, ST_RECENT };
 
 typedef struct {
     uint64_t         tag;      /* the key, for a tag key */
-    uint64_t         expire;   /* RECENT: when it leaves the window */
+    uint64_t         ended;    /* RECENT: when its item ended; it leaves the window ttl later */
     gptps_handle     h;        /* INFLIGHT / RECENT: the item's handle */
     uint32_t         hash;     /* of the key */
     uint32_t         knext;    /* key chain, or free list */
@@ -85,7 +87,7 @@ struct gptps_dedup {
     size_t        klen_max;
     uint32_t      free_head;
     uint32_t      fifo_head, fifo_tail;
-    uint64_t      ttl;
+    uint64_t      ttl;         /* settable while running, as flags: under mu */
     unsigned      flags;
     gptps_dedup_submit_fn submit;
     void         *submit_user;
@@ -205,8 +207,11 @@ static void ent_free(gptps_dedup *dd, uint32_t idx)
  * so this stops at the first live one: O(1) amortized, each entry expires once. */
 static void purge_expired(gptps_dedup *dd, uint64_t now)
 {
-    while (dd->fifo_head != DD_NIL && now >= dd->ent[dd->fifo_head].expire)
+    while (dd->fifo_head != DD_NIL) {
+        uint64_t t = dd->ent[dd->fifo_head].ended;
+        if (now < (t > UINT64_MAX - dd->ttl ? UINT64_MAX : t + dd->ttl)) return;
         ent_free(dd, dd->fifo_head);
+    }
 }
 
 /* A free entry, making room if there is none: the oldest recent entry goes first
@@ -260,8 +265,7 @@ static void end_entry(gptps_dedup *dd, uint32_t idx, gptps_event_kind kind,
     x->state = ST_RECENT;
     x->kind = kind;
     x->status = status;
-    x->expire = dd_now(dd);
-    x->expire = (x->expire > UINT64_MAX - dd->ttl) ? UINT64_MAX : x->expire + dd->ttl;
+    x->ended = dd_now(dd);
     x->next = DD_NIL;
     x->prev = dd->fifo_tail;
     if (dd->fifo_tail != DD_NIL) dd->ent[dd->fifo_tail].next = idx; else dd->fifo_head = idx;
@@ -328,6 +332,78 @@ void gptps_dedup_on_event(gptps_dedup *dd, const gptps_event *ev)
     apx_mutex_unlock(&dd->mu);
 }
 
+/* ---- settings ------------------------------------------------------------ */
+
+static size_t rd_ttl(void *p, char *b, size_t c)
+{
+    gptps_dedup *dd = (gptps_dedup *)p;
+    uint64_t v;
+    apx_mutex_lock(&dd->mu); v = dd->ttl; apx_mutex_unlock(&dd->mu);
+    return (size_t)snprintf(b, c, "%llu", (unsigned long long)v);
+}
+static gptps_status wr_ttl(void *p, const char *v)
+{
+    gptps_dedup *dd = (gptps_dedup *)p;
+    uint64_t n = strtoull(v, NULL, 10), now;      /* the registry checked it: a whole number that fits */
+    apx_mutex_lock(&dd->mu);
+    now = dd_now(dd);
+    purge_expired(dd, now);       /* by the old window: a longer one brings no expired key back */
+    dd->ttl = n;
+    purge_expired(dd, now);       /* and by the new: a shorter one lets go of its keys now */
+    apx_mutex_unlock(&dd->mu);
+    return GPTPS_OK;
+}
+static size_t rd_failed(void *p, char *b, size_t c)
+{
+    gptps_dedup *dd = (gptps_dedup *)p;
+    int on;
+    apx_mutex_lock(&dd->mu); on = (dd->flags & GPTPS_DEDUP_REMEMBER_FAILED) != 0; apx_mutex_unlock(&dd->mu);
+    return (size_t)snprintf(b, c, "%s", on ? "true" : "false");
+}
+static gptps_status wr_failed(void *p, const char *v)
+{
+    gptps_dedup *dd = (gptps_dedup *)p;
+    int on = strcmp(v, "true") == 0;
+    apx_mutex_lock(&dd->mu);
+    if (on) dd->flags |= GPTPS_DEDUP_REMEMBER_FAILED;
+    else    dd->flags &= ~(unsigned)GPTPS_DEDUP_REMEMBER_FAILED;
+    apx_mutex_unlock(&dd->mu);
+    return GPTPS_OK;
+}
+
+static void warn_setting(const char *key, gptps_status st, const char *rest)
+{
+    char msg[256];
+    snprintf(msg, sizeof msg, "gptps_dedup: setting %s was not registered (%s)%s", key,
+             st == GPTPS_E_DUP ? "there is one already" : gptps_strerror(st), rest);
+    gptps_log(NULL, GPTPS_LOG_WARN, msg);
+}
+
+static void register_settings(gptps_dedup *dd)
+{
+    gptps_setting_def d;
+    gptps_status hs, st;
+    memset(&d, 0, sizeof d); d.struct_size = sizeof d; d.target = dd; d.hot = 1;
+    hs = gptps_settings_hold(dd->e, 1);
+    d.key = "dedup.recent_ttl_ms"; d.type = GPTPS_SETTING_UINT;
+    d.desc = "how long gptps_dedup remembers a key after its item ends, in ms: the same key submitted again "
+             "within it does not run again; applies to the keys remembered now, too. 0 = not at all";
+    d.read = rd_ttl; d.write = wr_ttl;
+    st = gptps_register_setting(dd->e, &d);
+    if (st == GPTPS_E_DUP) {               /* another gptps_dedup has them both */
+        warn_setting(d.key, st, "; this gptps_dedup runs on its config, and has no settings");
+    } else {
+        if (st != GPTPS_OK) warn_setting(d.key, st, "; the add-on runs on its config");
+        d.key = "dedup.remember_failed"; d.type = GPTPS_SETTING_BOOL;
+        d.desc = "whether gptps_dedup remembers a key however its item ended (dead-lettered, dropped or "
+                 "cancelled too), or only after a success; applies to items that end after a change";
+        d.read = rd_failed; d.write = wr_failed;
+        st = gptps_register_setting(dd->e, &d);
+        if (st != GPTPS_OK) warn_setting(d.key, st, "; the add-on runs on its config");
+    }
+    if (hs == GPTPS_OK) (void)gptps_settings_hold(dd->e, 0);   /* a config file's values apply */
+}
+
 gptps_dedup *gptps_dedup_install(gptps *e, const gptps_dedup_config *cfg)
 {
     gptps_dedup *dd;
@@ -374,6 +450,7 @@ gptps_dedup *gptps_dedup_install(gptps *e, const gptps_dedup_config *cfg)
         apx_mutex_destroy(&dd->mu);
         goto fail;
     }
+    register_settings(dd);   /* last: a setting cannot be taken back, so nothing may fail after it */
     return dd;
 fail:
     free(dd->ent); free(dd->keys); free(dd->kb); free(dd->hb); free(dd);
@@ -402,11 +479,12 @@ static uint32_t find_settled(gptps_dedup *dd, int is_tag, const char *key, size_
 {
     uint64_t deadline = 0;
     gptps_handle asked = 0;    /* the engine still holds this one, or it was just freed */
-    int remembers = dd->ttl != 0 && (dd->flags & GPTPS_DEDUP_REMEMBER_FAILED);
     *busy = 0;
     for (;;) {
         uint32_t idx;
         uint64_t now;
+        /* each time round: mu was released, and both are live settings */
+        int remembers = dd->ttl != 0 && (dd->flags & GPTPS_DEDUP_REMEMBER_FAILED);
         purge_expired(dd, dd_now(dd));
         idx = find_key(dd, is_tag, key, klen, tag, hash);
         if (idx != DD_NIL && dd->ent[idx].state == ST_INFLIGHT && !remembers &&

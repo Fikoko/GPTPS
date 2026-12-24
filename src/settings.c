@@ -85,6 +85,9 @@ struct gptps_settings {
     gptps_setting_entry  **vec;      /* NULL: walk the list; else vcap >= n */
     size_t                 vcap;
     int                    vstale;   /* a removal since vec was filled */
+    gptps_mutex           *wm;       /* a leaf, inside m: guards the two below */
+    uint64_t               wtid;     /* the thread in a write accessor now (writes are one at a time) */
+    int                    won;
 };
 
 #define SIDX_MIN 64     /* a fresh index's slots: no rebuild for the first 32 settings */
@@ -259,8 +262,33 @@ gptps_settings *gptps_settings_create(void)
     gptps_settings *r = (gptps_settings *)gptps_calloc(1, sizeof *r);
     if (!r) return NULL;
     r->m = gptps_mutex_create();
-    if (!r->m) { gptps_free(r); return NULL; }
+    r->wm = gptps_mutex_create();
+    if (!r->m || !r->wm) {
+        if (r->m) gptps_mutex_destroy(r->m);
+        if (r->wm) gptps_mutex_destroy(r->wm);
+        gptps_free(r);
+        return NULL;
+    }
     return r;
+}
+
+static gptps_setting_entry *setting_find(gptps_settings *r, const char *key);
+/* Whether this thread is in a write accessor, and so holds the settings lock. */
+int gptps_settings_writing(gptps_settings *r)
+{
+    int yes;
+    gptps_mutex_lock(r->wm);
+    yes = r->won && r->wtid == gptps_hal_thread_id();
+    gptps_mutex_unlock(r->wm);
+    return yes;
+}
+/* For a thread that is: whether a setting has this key. */
+int gptps_settings_has_held(gptps_settings *r, const char *key) { return key && setting_find(r, key) != NULL; }
+static void writer_set(gptps_settings *r, int on)
+{
+    gptps_mutex_lock(r->wm);
+    r->won = on; r->wtid = gptps_hal_thread_id();
+    gptps_mutex_unlock(r->wm);
 }
 
 void gptps_settings_destroy(gptps_settings *r)
@@ -271,6 +299,7 @@ void gptps_settings_destroy(gptps_settings *r)
     while (e) { gptps_setting_entry *n = e->next; gptps_free(e); e = n; }
     { gptps_setting_watcher *w = r->watchers; while (w) { gptps_setting_watcher *n = w->next; gptps_free(w); w = n; } }
     gptps_free(r->kidx); gptps_free(r->oidx); gptps_free(r->vec);
+    gptps_mutex_destroy(r->wm);
     gptps_mutex_destroy(r->m);
     gptps_free(r);
 }
@@ -694,7 +723,7 @@ gptps_status gptps_settings_get_by(gptps_settings *r, const char *key, char *buf
 /* validate + apply one entry; caller holds r->m. *by_write: the write accessor
  * answered (the value passed the registry's own checks). *writing (may be NULL) is 1
  * exactly while the write accessor runs - not while the watchers run after it. */
-static gptps_status apply_entry(gptps_setting_entry *e, const char *value, char *why, size_t whylen,
+static gptps_status apply_entry(gptps_settings *r, gptps_setting_entry *e, const char *value, char *why, size_t whylen,
                                 int *by_write, int *writing)
 {
     gptps_status st;
@@ -704,7 +733,9 @@ static gptps_status apply_entry(gptps_setting_entry *e, const char *value, char 
     }
     *by_write = 1;
     if (writing) *writing = 1;
+    writer_set(r, 1);
     st = e->write(e->target, value);     /* write_fn takes the target's own lock */
+    writer_set(r, 0);
     if (writing) *writing = 0;
     if (st != GPTPS_OK && why && whylen) gptps_fmt_cut(why, whylen, "%s was refused (%s)", value, gptps_strerror(st));
     return st;
@@ -740,7 +771,7 @@ static gptps_status set_value(gptps_settings *r, const char *key, const char *va
         memcpy(typed, value, n); typed[n] = 0;
         value = typed;
     }
-    st = apply_entry(e, value, why, whylen, &wrote, writing);
+    st = apply_entry(r, e, value, why, whylen, &wrote, writing);
     if (by_write) *by_write = wrote;
     if (st == GPTPS_OK) { applied[0] = 0; e->read(e->target, applied, sizeof applied); ok = 1; e->dirty = live; }
     head = r->watchers;                 /* the list as it is now: watchers are prepended, and a */

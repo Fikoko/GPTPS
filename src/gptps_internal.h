@@ -401,6 +401,8 @@ gptps_status    gptps_settings_prepare(const gptps_setting_def *def, const void 
 void            gptps_settings_prep_free(gptps_setting_prep *p);
 void            gptps_settings_lock(gptps_settings *r);
 void            gptps_settings_unlock(gptps_settings *r);
+int             gptps_settings_writing(gptps_settings *r);   /* this thread is in a write accessor */
+int             gptps_settings_has_held(gptps_settings *r, const char *key);   /* ... then: has the key? */
 int             gptps_settings_publish_locked(gptps_settings *r, gptps_setting_prep *p);
 
 /* Out-of-process EXTERNAL PROGRAM executor (POSIX): fork + exec argv[0] under an

@@ -23,6 +23,11 @@
  *     top of max_keys: with max_keys 2 and two strand keys in line, two plain keys are
  *     still admitted at once (they used to be deferred as overflow until the strands
  *     drained), and a third waits.
+ *     Plain items that keep a key present after its strand line drained take nothing
+ *     from later strand submits: only max_strand items in line give GPTPS_E_FULL.
+ *     A dead-lettered strand item's key can still be told from its tag, and
+ *     gptps_keyed_redrive puts it back at the end of its key's line, options and all,
+ *     never beside the item running; its entry is reused after every other free one.
  *  6) With gptps_retry, in both install orders: an item waiting out a retry delay holds
  *     no count, so another of its key runs meanwhile (it used to wait out the whole
  *     delay with nothing running); the retry is counted again when it runs, a full key
@@ -600,6 +605,171 @@ static void test_strand_budget(void)
     gptps_keyed_close(k);
 }
 
+/* 5) lines that drained under a plain item of their key */
+static void test_strand_drained(void)
+{
+    gptps *e;
+    gptps_keyed *k;
+    gptps_keyed_stats st;
+    gptps_handle sh, h[8];
+    int i;
+    reset();
+    e = open_manual(16);
+    CHECK(e != NULL); if (!e) return;
+    reg(e, "p", pend_body, 0);
+    k = install(e, 2, 2, 2, NULL);                             /* 2 keys, 2 strand items */
+    if (!k) { gptps_shutdown(e); return; }
+    for (i = 0; i < 8; ++i) {
+        sh = 0;
+        CHECK(gptps_keyed_submit(k, 1 + (uint64_t)i, "p", NULL, 0, NULL, &sh) == GPTPS_OK);   /* 5th: FULL */
+        if (!sh) break;
+        h[i] = sub_tag(e, "p", 1 + (uint64_t)i, NULL, 0);      /* joins the key while it has a line */
+        STEP_UNTIL(e, LD(g_pend[sh]) == 1 && LD(g_pend[h[i]]) == 1);
+        complete(e, sh, GPTPS_OK);
+        STEP_UNTIL(e, LD(g_term[sh]) == 1);
+        memset(&st, 0, sizeof st); st.struct_size = sizeof st;
+        CHECK(gptps_keyed_get_stats(k, &st) == GPTPS_OK);
+        CHECK(st.strand_items == 0 && st.keys == (uint64_t)i + 1);
+    }
+    CHECK(i == 8);
+    while (i-- > 0) complete(e, h[i], GPTPS_OK);
+    STEP_UNTIL(e, LD(g_nterm) == 16);
+    CHECK(LD(g_nterm) == 16);
+    check_empty(k);
+    gptps_shutdown(e);
+    gptps_keyed_close(k);
+}
+
+/* 5) dead-lettered strand items */
+static int      g_bad = 1;            /* "bad" fails while set */
+static int      g_bad_ran, g_bad_pay; /* ... and what it was given when it did not */
+static int32_t  g_dl_prio;
+static uint64_t g_dl_tag[8], g_dl_key[8];
+static int      g_dl_known[8], g_ndl;
+static gptps_status g_redrive_st;
+static gptps_handle g_redriven;
+
+static gptps_status bad_body(gptps_ctx *c, void *u)
+{
+    size_t n = 0;
+    const void *p = gptps_payload(c, &n);
+    (void)u;
+    if (g_bad) return GPTPS_E_TASK;
+    g_bad_ran += 1;
+    g_bad_pay = n == 3 && memcmp(p, "abc", 3) == 0;
+    return GPTPS_OK;
+}
+
+static void note_dl(const gptps_dead_letter *dl, void *ud)
+{
+    gptps_keyed *k = (gptps_keyed *)ud;
+    if (g_ndl >= 8) return;
+    g_dl_tag[g_ndl] = dl->tag;
+    g_dl_known[g_ndl] = gptps_keyed_key_of_tag(k, dl->tag, &g_dl_key[g_ndl]);
+    g_ndl += 1;
+}
+
+static void redrive_dl(const gptps_dead_letter *dl, void *ud)
+{
+    note_dl(dl, ud);
+    g_dl_prio = dl->options.priority;
+    g_redrive_st = gptps_keyed_redrive((gptps_keyed *)ud, dl, &g_redriven);
+}
+
+static void test_redrive(void)
+{
+    gptps *e;
+    gptps_keyed *k;
+    gptps_submit_options o;
+    gptps_dead_letter dl;
+    gptps_handle h, run, live[4];
+    uint64_t key;
+    int i;
+
+    reset();
+    g_bad = 1; g_bad_ran = g_bad_pay = g_ndl = 0;
+    e = open_manual(8);
+    CHECK(e != NULL); if (!e) return;
+    reg(e, "bad", bad_body, 0);
+    reg(e, "p", pend_body, 0);
+    k = install(e, 2, 0, 4, NULL);
+    if (!k) { gptps_shutdown(e); return; }
+
+    /* key 50: a failure, and the next in line pending when the dead letter is drained */
+    memset(&o, 0, sizeof o);
+    o.struct_size = sizeof o; o.flags = GPTPS_SUBMIT_PRIORITY; o.priority = 7;
+    CHECK(gptps_keyed_submit(k, 50, "bad", "abc", 3, &o, &h) == GPTPS_OK);
+    CHECK(gptps_keyed_submit(k, 50, "p", NULL, 0, NULL, &run) == GPTPS_OK);
+    STEP_UNTIL(e, LD(g_pend[run]) == 1);
+    CHECK(LD(g_term[h]) == 1 && gptps_dead_letter_count(e) == 1);
+    g_bad = 0; g_redriven = 0;
+    CHECK(gptps_dead_letter_drain(e, redrive_dl, k) == 1);
+    CHECK(g_dl_known[0] && g_dl_key[0] == 50 && g_dl_prio == 7);
+    CHECK(g_redrive_st == GPTPS_OK && g_redriven > run);
+    CHECK(gptps_keyed_strand_depth(k, 50) == 2);
+    for (i = 0; i < 20; ++i) { step(e); sleep_ms(1); }
+    CHECK(g_bad_ran == 0 && gptps_keyed_running(k, 50) == 1);  /* behind the one running, not beside it */
+    complete(e, run, GPTPS_OK);
+    STEP_UNTIL(e, LD(g_term[g_redriven]) == 1);
+    CHECK(g_bad_ran == 1 && g_bad_pay == 1);
+
+    /* a finished item's tag tells nothing, and a plain item's dead letter is not ours */
+    memset(&dl, 0, sizeof dl);
+    dl.struct_size = sizeof dl; dl.task_name = "p"; dl.tag = 7;
+    CHECK(gptps_keyed_redrive(k, &dl, NULL) == GPTPS_E_NOTFOUND);
+    dl.struct_size = offsetof(gptps_dead_letter, tag);
+    CHECK(gptps_keyed_redrive(k, &dl, NULL) == GPTPS_E_INVAL);
+    CHECK(gptps_keyed_redrive(k, NULL, NULL) == GPTPS_E_INVAL);
+    CHECK(gptps_keyed_redrive(NULL, &dl, NULL) == GPTPS_E_INVAL);
+    check_empty(k);
+    gptps_shutdown(e);
+    gptps_keyed_close(k);
+
+    /* how long a key is kept: max_strand 4, two dead-lettered, then other traffic. Two in
+     * line at once, any number of times, reuse the other entries; a third takes the
+     * oldest dead letter's and a fourth the next. */
+    reset();
+    g_bad = 1; g_ndl = 0;
+    e = open_manual(8);
+    CHECK(e != NULL); if (!e) return;
+    reg(e, "bad", bad_body, 0);
+    reg(e, "p", pend_body, 0);
+    k = install(e, 2, 0, 4, NULL);
+    if (!k) { gptps_shutdown(e); return; }
+    for (i = 0; i < 2; ++i) {
+        CHECK(gptps_keyed_submit(k, 60 + (uint64_t)i, "bad", NULL, 0, NULL, &h) == GPTPS_OK);
+        STEP_UNTIL(e, LD(g_term[h]) == 1);
+    }
+    CHECK(gptps_dead_letter_drain(e, note_dl, k) == 2 && g_ndl == 2);
+    CHECK(g_dl_known[0] && g_dl_key[0] == 60 && g_dl_known[1] && g_dl_key[1] == 61);
+    for (i = 0; i < 20; ++i) {
+        CHECK(gptps_keyed_submit(k, 70, "p", NULL, 0, NULL, &live[0]) == GPTPS_OK);
+        CHECK(gptps_keyed_submit(k, 71, "p", NULL, 0, NULL, &live[1]) == GPTPS_OK);
+        STEP_UNTIL(e, LD(g_pend[live[0]]) == 1 && LD(g_pend[live[1]]) == 1);
+        complete(e, live[i & 1], GPTPS_OK); complete(e, live[!(i & 1)], GPTPS_OK);
+        STEP_UNTIL(e, LD(g_term[live[0]]) == 1 && LD(g_term[live[1]]) == 1);
+    }
+    CHECK(gptps_keyed_key_of_tag(k, g_dl_tag[0], &key) && key == 60);
+    CHECK(gptps_keyed_key_of_tag(k, g_dl_tag[1], &key) && key == 61);
+    for (i = 0; i < 4; ++i) {
+        CHECK(gptps_keyed_submit(k, 80 + (uint64_t)i, "p", NULL, 0, NULL, &live[i]) == GPTPS_OK);
+        CHECK(gptps_keyed_key_of_tag(k, g_dl_tag[0], NULL) == (i < 2));
+        CHECK(gptps_keyed_key_of_tag(k, g_dl_tag[1], NULL) == (i < 3));
+    }
+    CHECK(gptps_keyed_submit(k, 90, "p", NULL, 0, NULL, &h) == GPTPS_E_FULL);
+    STEP_UNTIL(e, pending_count(live, 4) == 4);
+    for (i = 0; i < 4; ++i) complete(e, live[i], GPTPS_OK);
+    STEP_UNTIL(e, LD(g_term[live[3]]) == 1);
+    /* the list survived being emptied: every entry is usable again */
+    for (i = 0; i < 4; ++i) CHECK(gptps_keyed_submit(k, 80, "p", NULL, 0, NULL, &live[i]) == GPTPS_OK);
+    CHECK(gptps_keyed_submit(k, 80, "p", NULL, 0, NULL, &h) == GPTPS_E_FULL);
+    for (i = 0; i < 4; ++i) CHECK(gptps_cancel(e, live[i]) == GPTPS_OK);
+    step(e);
+    check_empty(k);
+    gptps_shutdown(e);
+    gptps_keyed_close(k);
+}
+
 /* 6) keyed + retry. The delay is an hour: only a wait that is really released lets the
  * others run, and no slow runner can outlast it. A second rule, 30 ms, is waited out. */
 static gptps_status fail_first(gptps_ctx *c, void *u)
@@ -761,6 +931,8 @@ int main(void)
     test_strand_manual();
     test_overflow();
     test_strand_budget();
+    test_strand_drained();
+    test_redrive();
     test_retry_delay(0);
     test_retry_delay(1);
     test_threaded();

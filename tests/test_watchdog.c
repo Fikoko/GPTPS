@@ -17,6 +17,11 @@
  *      with interval 0 may be silent as long as it likes.
  *   6) the wall clock set back an hour (POSIX): the thread still cancels a silent run,
  *      since its timed wait is not on that clock.
+ *   7) the settings: listed, checked, read back; an interval holds for runs that start
+ *      after it was set and not for the ones under way, the action for the next run
+ *      found stale, the period at once; a config file wins over the host's config and its
+ *      first set_task, and a later set_task over the file; saved and opened again; two
+ *      watchdogs on one engine; set by one thread while others run and beat.
  *
  * The intervals are long next to the gaps between beats (and, in 1 and 3, next to the
  * time between a beat and the tick that reads it): a run's thread can be stopped by
@@ -51,6 +56,8 @@ static int stepped_clock_gettime(clockid_t clk, struct timespec *ts)
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
+
+#include "addon_settings.h"
 
 static void spin_ms(uint64_t ms) { uint64_t t = gptps_now_ms(NULL); while (gptps_now_ms(NULL) - t < ms) { } }
 
@@ -177,6 +184,212 @@ static gptps_watchdog_action spare_then_requeue(gptps_handle h, const char *task
     CHECK(strcmp(task, "pend") == 0 && idle_ms >= 200);
     g_cb_tag = tag;
     return g_calls++ == 0 ? GPTPS_WATCHDOG_SPARE : GPTPS_WATCHDOG_REQUEUE;
+}
+
+/* one pending run of `task`; watched or not? */
+static int run_is_watched(gptps *e, gptps_watchdog *wd, const char *task, uint64_t tag, gptps_handle *h)
+{
+    size_t n;
+    *h = submit_tag(e, task, tag);
+    CHECK(gptps_step(e, &n) == GPTPS_OK && n == 1);
+    return gptps_watchdog_beat_handle(wd, *h) == GPTPS_OK;
+}
+
+/* A bounded engine takes no definition after its first submit: a set_task then is as good
+ * as ever, and says nothing of a setting that is there already. */
+static gptps_status t_nothing(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS_OK; }
+static void case_settings_bounded(void)
+{
+    gptps_config cfg;
+    gptps *e = NULL;
+    gptps_watchdog *wd = NULL;
+    gptps_task_def d;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.struct_size = sizeof cfg; cfg.limits.struct_size = sizeof cfg.limits;
+    cfg.mode = GPTPS_RUN_MANUAL; cfg.limits.max_concurrent_tasks = 1;
+    cfg.limits.max_memory_bytes = 1u << 20; cfg.max_items = 4; cfg.max_payload_bytes = 16;
+    CHECK(gptps_open_ex(&cfg, &e) == GPTPS_OK);
+    if (!e) return;
+    memset(&d, 0, sizeof d);
+    d.struct_size = sizeof d; d.name = "x"; d.run = t_nothing;
+    d.default_cost.struct_size = sizeof d.default_cost;
+    d.default_policy.struct_size = sizeof d.default_policy;
+    CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+    CHECK(gptps_watchdog_install(e, NULL, &wd) == GPTPS_OK);
+    CHECK(gptps_watchdog_set_task(wd, "x", 100) == GPTPS_OK);
+    CHECK(gptps_submit(e, "x", NULL, 0, NULL) == GPTPS_OK);
+    gptps_set_log_sink(as_sink, NULL);
+    as_warns = 0;
+    CHECK(gptps_watchdog_set_task(wd, "x", 200) == GPTPS_OK && as_warns == 0);
+    CHECK(as_is(e, "tasks.x.watchdog.stale_ms", "200"));
+    CHECK(gptps_watchdog_set_task(wd, "late", 200) == GPTPS_OK && as_warns == 1);   /* this one has none */
+    gptps_set_log_sink(NULL, NULL);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_watchdog_close(wd);
+}
+
+static void case_settings(void)
+{
+    static const char PATH[] = "test_watchdog_settings.toml", SAVED[] = "test_watchdog_saved.toml";
+    static const char *const MS[] = { "100000", "200000" };
+    gptps *e;
+    gptps_watchdog *wd, *w2;
+    gptps_watchdog_config c;
+    gptps_watchdog_stats st;
+    gptps_handle h1, h2, h3, h4;
+    size_t acted;
+    uint64_t t0;
+    int i;
+
+    /* --- nothing set: the settings say what the config said, and it behaves the same --- */
+    e = open_engine(GPTPS_RUN_MANUAL, 4); if (!e) return;
+    gptps_set_log_sink(as_sink, NULL);
+    as_warns = 0;
+    CHECK(gptps_watchdog_install(e, NULL, &wd) == GPTPS_OK);
+    CHECK(as_warns == 0);
+    CHECK(as_listed(e, "watchdog.default_stale_ms", GPTPS_SETTING_UINT, "0"));
+    CHECK(as_listed(e, "watchdog.action", GPTPS_SETTING_ENUM, "cancel"));
+    CHECK(as_absent(e, "watchdog.period_ms"));               /* no thread, so no period */
+    CHECK(as_absent(e, "tasks.pend.watchdog.stale_ms"));     /* not until set_task names it */
+    CHECK(as_refused(e, "watchdog.default_stale_ms", "-1"));
+    CHECK(as_refused(e, "watchdog.default_stale_ms", "4294967296"));
+    CHECK(as_refused(e, "watchdog.default_stale_ms", "soon"));
+    CHECK(as_refused(e, "watchdog.action", "spare"));        /* on_stale's answer, not an action to set */
+
+    /* --- an interval holds for the runs that start after it --- */
+    CHECK(!run_is_watched(e, wd, "pend", 1, &h1));
+    CHECK(as_set(e, "watchdog.default_stale_ms", "4294967295"));
+    CHECK(as_set(e, "watchdog.default_stale_ms", "200"));
+    CHECK(gptps_watchdog_beat_handle(wd, h1) == GPTPS_E_NOTFOUND);   /* under way: stays unwatched */
+    CHECK(run_is_watched(e, wd, "pend", 1, &h2));
+    CHECK(as_set(e, "watchdog.default_stale_ms", "3600000"));        /* h2 keeps its 200 */
+    CHECK(run_is_watched(e, wd, "pend", 1, &h3));
+    CHECK(as_set(e, "watchdog.action", "requeue"));                  /* for the next one found stale */
+    spin_ms(250);
+    g_pend_runs = 0;                                                 /* the requeued h2 pends again */
+    CHECK(gptps_watchdog_tick(wd, &acted, NULL) == GPTPS_OK && acted == 1);
+    CHECK(g_preempt[slot_of(h2)] == 1 && g_end[slot_of(h2)] == 0);   /* requeued, not cancelled */
+    CHECK(g_end[slot_of(h3)] == 0 && g_preempt[slot_of(h3)] == 0);
+    CHECK(gptps_watchdog_stats_get(wd, &st) == GPTPS_OK && st.requeued == 1 && st.cancelled == 0);
+
+    /* --- a type of its own: 0 = never, -1 = the default again --- */
+    CHECK(gptps_watchdog_set_task(wd, "pend", 150) == GPTPS_OK);
+    CHECK(as_listed(e, "tasks.pend.watchdog.stale_ms", GPTPS_SETTING_INT, "150"));
+    CHECK(as_refused(e, "tasks.pend.watchdog.stale_ms", "-2"));
+    CHECK(as_refused(e, "tasks.pend.watchdog.stale_ms", "4294967295"));
+    CHECK(as_set(e, "tasks.pend.watchdog.stale_ms", "4294967294"));
+    CHECK(as_set(e, "tasks.pend.watchdog.stale_ms", "0"));
+    CHECK(gptps_cancel(e, h2) == GPTPS_OK);
+    CHECK(!run_is_watched(e, wd, "pend", 1, &h4));
+    CHECK(gptps_cancel(e, h4) == GPTPS_OK);
+    CHECK(as_set(e, "tasks.pend.watchdog.stale_ms", "-1"));
+    CHECK(run_is_watched(e, wd, "pend", 1, &h4));
+    CHECK(gptps_cancel(e, h4) == GPTPS_OK);
+    CHECK(gptps_watchdog_set_task(wd, "pend", 7) == GPTPS_OK && as_is(e, "tasks.pend.watchdog.stale_ms", "7"));
+    CHECK(gptps_watchdog_set_task(wd, "pend", GPTPS_WATCHDOG_INHERIT) == GPTPS_OK);
+    CHECK(as_is(e, "tasks.pend.watchdog.stale_ms", "-1"));
+    CHECK(as_warns == 0);
+
+    /* --- the setting goes with its type, and comes back with the next set_task --- */
+    CHECK(gptps_watchdog_set_task(wd, "ok", 9) == GPTPS_OK && as_is(e, "tasks.ok.watchdog.stale_ms", "9"));
+    CHECK(gptps_unregister_task(e, "ok", GPTPS_REMOVE_CANCEL) == GPTPS_OK);
+    CHECK(as_absent(e, "tasks.ok.watchdog.stale_ms"));
+    reg(e, "ok", ok_body);
+    CHECK(gptps_watchdog_set_task(wd, "ok", 11) == GPTPS_OK && as_is(e, "tasks.ok.watchdog.stale_ms", "11"));
+
+    /* --- a second watchdog on the engine: no settings, its own config, one WARN --- */
+    memset(&c, 0, sizeof c);
+    c.default_stale_ms = 5000;
+    CHECK(gptps_watchdog_install(e, &c, &w2) == GPTPS_OK && as_warns == 1);
+    CHECK(strstr(as_last_warn, "watchdog.default_stale_ms") != NULL);
+    CHECK(as_is(e, "watchdog.default_stale_ms", "3600000"));         /* the first one's */
+    CHECK(gptps_watchdog_set_task(w2, "hang", 5) == GPTPS_OK && as_absent(e, "tasks.hang.watchdog.stale_ms"));
+    CHECK(as_set(e, "watchdog.default_stale_ms", "0"));              /* moves the first only */
+    CHECK(!run_is_watched(e, wd, "pend", 1, &h4));
+    CHECK(gptps_watchdog_beat_handle(w2, h4) == GPTPS_OK);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_watchdog_close(w2);
+    gptps_watchdog_close(wd);
+
+    /* --- a config file, read before the add-on is there --- */
+    e = as_open(PATH, "[watchdog]\ndefault_stale_ms = 1234\naction = \"requeue\"\nperiod_ms = 50\n"
+                      "[tasks.pend.watchdog]\nstale_ms = 0\n", GPTPS_RUN_MANUAL, 4);
+    if (!e) return;
+    reg(e, "pend", pend_body);
+    memset(&c, 0, sizeof c);
+    c.default_stale_ms = 1; c.period_ms = 3600000;
+    CHECK(gptps_watchdog_install(e, &c, &wd) == GPTPS_OK);
+    CHECK(as_is(e, "watchdog.default_stale_ms", "1234"));    /* over the config's 1 */
+    CHECK(as_is(e, "watchdog.action", "requeue"));
+    CHECK(as_is(e, "watchdog.period_ms", "50"));
+    CHECK(gptps_watchdog_set_task(wd, "pend", 77) == GPTPS_OK);
+    CHECK(as_is(e, "tasks.pend.watchdog.stale_ms", "0"));    /* over the first set_task */
+    CHECK(gptps_config_check(e) == GPTPS_OK && as_warns == 0);
+    CHECK(gptps_watchdog_set_task(wd, "pend", 77) == GPTPS_OK);
+    CHECK(as_is(e, "tasks.pend.watchdog.stale_ms", "77"));   /* the latest change wins */
+    CHECK(as_refused(e, "watchdog.period_ms", "0"));         /* the thread is not the operator's to end */
+    /* save, and open again on what was saved */
+    CHECK(as_set(e, "watchdog.default_stale_ms", "4321"));
+    CHECK(as_set(e, "watchdog.action", "cancel"));
+    CHECK(as_set(e, "watchdog.period_ms", "60"));
+    CHECK(as_set(e, "tasks.pend.watchdog.stale_ms", "-1"));
+    CHECK(gptps_settings_save(e, SAVED) == GPTPS_OK);
+    gptps_watchdog_stop(wd);
+    CHECK(as_set(e, "watchdog.period_ms", "70"));            /* after stop: kept, and harmless */
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_watchdog_close(wd);
+    e = as_open(SAVED, NULL, GPTPS_RUN_MANUAL, 4);
+    if (!e) return;
+    reg(e, "pend", pend_body);
+    CHECK(gptps_watchdog_install(e, &c, &wd) == GPTPS_OK);
+    CHECK(gptps_watchdog_set_task(wd, "pend", 77) == GPTPS_OK);
+    CHECK(as_is(e, "watchdog.default_stale_ms", "4321") && as_is(e, "watchdog.action", "cancel"));
+    CHECK(as_is(e, "watchdog.period_ms", "60") && as_is(e, "tasks.pend.watchdog.stale_ms", "-1"));
+    gptps_watchdog_stop(wd);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_watchdog_close(wd);
+    remove(PATH); remove(SAVED);
+
+    /* --- the period, live: a thread an hour from its next look is woken by a new one --- */
+    e = open_engine(GPTPS_RUN_THREADED, 4); if (!e) return;
+    reg(e, "hang", hang_body); reg(e, "steady", steady_body);
+    memset(&c, 0, sizeof c);
+    c.default_stale_ms = 400; c.period_ms = 3600000;
+    CHECK(gptps_watchdog_install(e, &c, &g_wd) == GPTPS_OK);
+    wd = g_wd;
+    CHECK(as_listed(e, "watchdog.period_ms", GPTPS_SETTING_UINT, "3600000"));
+    CHECK(gptps_set_task_dispatch_paused(e, "hang", 1) == GPTPS_OK);
+    h1 = submit_tag(e, "hang", 0);
+    CHECK(gptps_set_task_dispatch_paused(e, "hang", 0) == GPTPS_OK);
+    spin_ms(1000);
+    /* Silent, and as a rule nobody has looked. Not checked: a condition wait may return
+     * early (hal_sim makes it), and the thread then looks, and rightly acts. */
+    CHECK(as_set(e, "watchdog.period_ms", "10"));
+    t0 = gptps_now_ms(NULL);
+    while (__atomic_load_n(&g_end[slot_of(h1)], __ATOMIC_SEQ_CST) == 0 && gptps_now_ms(NULL) - t0 < 8000) { }
+    CHECK(g_end[slot_of(h1)] == 1 && g_st[slot_of(h1)] == GPTPS_E_CANCELLED);
+    /* --- set from here while bodies beat, runs start and end, and the thread ticks --- */
+    CHECK(as_set(e, "watchdog.default_stale_ms", "100000"));
+    CHECK(gptps_set_task_dispatch_paused(e, "steady", 1) == GPTPS_OK);
+    h2 = submit_tag(e, "steady", 0);
+    h3 = submit_tag(e, "steady", 0);
+    CHECK(gptps_set_task_dispatch_paused(e, "steady", 0) == GPTPS_OK);
+    for (i = 0; (__atomic_load_n(&g_end[slot_of(h2)], __ATOMIC_SEQ_CST) == 0 ||
+                 __atomic_load_n(&g_end[slot_of(h3)], __ATOMIC_SEQ_CST) == 0) && i < 2000000; ++i) {
+        gptps_handle h;
+        CHECK(as_set(e, "watchdog.default_stale_ms", MS[i & 1]));
+        CHECK(as_set(e, "watchdog.action", i & 1 ? "requeue" : "cancel"));
+        CHECK(as_set(e, "watchdog.period_ms", i & 1 ? "1" : "2"));
+        CHECK(gptps_watchdog_set_task(wd, "steady", 100000u + (unsigned)(i & 1)) == GPTPS_OK);
+        CHECK(as_set(e, "tasks.steady.watchdog.stale_ms", MS[i & 1]));
+        if (i < 500) CHECK(gptps_submit(e, "ok", NULL, 0, &h) == GPTPS_OK);
+    }
+    CHECK(g_end[slot_of(h2)] == 1 && g_st[slot_of(h2)] == GPTPS_OK);
+    CHECK(g_end[slot_of(h3)] == 1 && g_st[slot_of(h3)] == GPTPS_OK);
+    gptps_watchdog_stop(wd);
+    CHECK(gptps_shutdown(e) == GPTPS_OK);
+    gptps_watchdog_close(wd);
+    gptps_set_log_sink(NULL, NULL);
 }
 
 int main(void)
@@ -356,6 +569,10 @@ int main(void)
         __atomic_store_n(&g_ahead_s, 0, __ATOMIC_SEQ_CST);
     }
 #endif
+
+    /* ===== 7) the settings ===== */
+    case_settings();
+    case_settings_bounded();
 
     if (fails) { printf("test_watchdog: %d failure(s)\n", fails); return 1; }
     printf("test_watchdog: OK\n");
