@@ -7,6 +7,14 @@ the release version and is documented in `include/gptps.h`.
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-25
+
+The 1.16 features made visible and adjustable. The dashboard shows progress and why work
+waits, holds and releases a task type, and can clean old lines from RECENT. Five more
+add-ons (`gptps_watchdog`, `gptps_timer`, `gptps_dedup`, `gptps_retry`, `gptps_adapt`)
+have live settings, and each add-on new in 1.16 has an example. The core ABI stays 2.12.
+Two setters and two clock hooks have a new rule for hosts: see Changed.
+
 ### Added
 
 - **The dashboard's RECENT can forget old lines.** `tui.recent_keep_s`
