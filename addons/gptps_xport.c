@@ -573,8 +573,9 @@ static void worker_engine_main(int fd, const gptps_xport_config *cfg)
  * SPAWNER (respawn only; runs in its own forked process, never returns)
  * ==========================================================================*/
 /* Requests, parent -> spawner: [u32 op][u32 pad][i64 pid].
- * SPAWN answers [i32 ok][u32 pad][i64 pid], with the parent's end of the new link
- * attached (SCM_RIGHTS) when ok. KILL has no answer: close() sends it and must not
+ * SPAWN answers [i32 ok][i32 err][i64 pid], with the parent's end of the new link
+ * attached (SCM_RIGHTS) when ok, and the errno that stopped it when not. KILL has no
+ * answer: close() sends it and must not
  * wait on it. When the parent's side closes, the spawner waits for its children and
  * sends the report: [u32 n][u32 more] then n x [i64 pid][i32 wait status][u32 pad]
  * - the children that did not exit cleanly, the first XP_SPAWN_REPORT of them, and
@@ -584,7 +585,7 @@ static void worker_engine_main(int fd, const gptps_xport_config *cfg)
 #define XP_SPAWN_REPORT 32u
 
 typedef struct { uint32_t op, pad; int64_t pid; } spawn_req;
-typedef struct { int32_t ok; uint32_t pad; int64_t pid; } spawn_ans;
+typedef struct { int32_t ok; int32_t err; int64_t pid; } spawn_ans;
 typedef struct { int64_t pid; int32_t st; uint32_t pad; } spawn_exit;
 
 static int send_fd(int s, const void *data, size_t len, int fd)
@@ -691,9 +692,14 @@ static void spawner_main(int cfd, const gptps_xport_config *cfg, int engine_mode
                 pid_t *nk = (pid_t *)realloc(z.kids, nc * sizeof *nk);
                 if (nk) { z.kids = nk; z.cap = nc; }
             }
-            if (z.n < z.cap && socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) {
+            if (z.n == z.cap) {
+                a.err = ENOMEM;
+            } else if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+                a.err = errno;
+            } else {
                 set_nosigpipe(sp[0]); set_nosigpipe(sp[1]);
                 pid = fork();
+                if (pid < 0) a.err = errno;
                 if (pid == 0) {
                     /* the replacement: keep only its end of the new link */
                     close(cfd); close(sp[0]);
@@ -931,22 +937,26 @@ static void fail_all(gptps_xport *xp, size_t idx)
 
 typedef struct { gptps_xport *xp; size_t idx; } reader_arg;
 
-/* Ask the spawner for a replacement worker. 0 with its link and pid, -1 when it
- * cannot (and then never will again: a spawner that failed once is not trusted). */
-static int spawner_spawn(gptps_xport *xp, int *fd, pid_t *pid)
+/* Ask the spawner for a replacement worker. 0 with its link and pid. 1 when it could
+ * not make one now - no process, descriptor or memory to be had, *err says which: a
+ * shortage that may pass, so worth another attempt. -1 when the spawner itself is gone,
+ * and then it never will again. */
+static int spawner_spawn(gptps_xport *xp, int *fd, pid_t *pid, int *err)
 {
     spawn_req q;
     spawn_ans a;
-    int ok = 0;
-    *fd = -1; *pid = -1;
+    int rc = -1;
+    *fd = -1; *pid = -1; *err = 0;
     memset(&q, 0, sizeof q);
     q.op = XP_OP_SPAWN;
     apx_mutex_lock(&xp->zmu);
     if (!xp->zdead) {
         if (sock_write_all(xp->zfd, &q, sizeof q) == 0 && recv_fd(xp->zfd, &a, sizeof a, fd) == 0) {
-            ok = a.ok && *fd >= 0;
-            if (ok) *pid = (pid_t)a.pid;
-            else if (*fd >= 0) { close(*fd); *fd = -1; }
+            rc = a.ok && *fd >= 0 ? 0 : 1;
+            if (a.ok) *pid = (pid_t)a.pid;
+            *err = a.ok ? EMFILE : a.err;       /* ok, but no link: this process had no
+                                                 * descriptor left to receive it in */
+            if (rc && *fd >= 0) { close(*fd); *fd = -1; }
         } else {
             xp->zdead = 1;
             gptps_log(NULL, GPTPS_LOG_WARN, "gptps_xport: the respawn process is gone; "
@@ -954,7 +964,7 @@ static int spawner_spawn(gptps_xport *xp, int *fd, pid_t *pid)
         }
     }
     apx_mutex_unlock(&xp->zmu);
-    return ok ? 0 : -1;
+    return rc;
 }
 
 static void spawner_kill(gptps_xport *xp, pid_t pid)
@@ -977,7 +987,7 @@ static int respawn(gptps_xport *xp, size_t idx)
     for (;;) {
         uint64_t delay, now, until;
         uint32_t k;
-        int nfd, closing, ok;
+        int nfd, closing, ok, rc, err;
         pid_t npid;
         char msg[512];
 
@@ -999,7 +1009,21 @@ static int respawn(gptps_xport *xp, size_t idx)
         if (closing) return 0;
 
         w->respawns += 1; w->streak += 1;
-        if (spawner_spawn(xp, &nfd, &npid) != 0) return 0;
+        rc = spawner_spawn(xp, &nfd, &npid, &err);
+        if (rc < 0) return 0;                    /* said so already */
+        if (rc > 0) {
+            /* A machine short of processes or descriptors for a moment - when a crash is
+             * likely, too - used to retire the slot here for good, without a word. */
+            if (npid > 0) spawner_kill(xp, npid);    /* it runs, but its link was lost */
+            snprintf(msg, sizeof msg, "gptps_xport: no replacement for worker %lu could be started "
+                     "(errno %d: no process, descriptor or memory to be had); attempt %lu of %lu, %s",
+                     (unsigned long)idx, err,
+                     (unsigned long)w->respawns, (unsigned long)xp->respawn_max,
+                     w->respawns < xp->respawn_max ? "tried again after a backoff"
+                                                   : "so the slot stays retired");
+            gptps_log(NULL, GPTPS_LOG_WARN, msg);
+            continue;                            /* an attempt spent; back off again */
+        }
 
         apx_mutex_lock(&w->pmu);
         closing = w->closing;

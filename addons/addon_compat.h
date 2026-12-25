@@ -17,6 +17,7 @@
 #ifndef GPTPS_ADDON_COMPAT_H
 #define GPTPS_ADDON_COMPAT_H
 
+#include <stdint.h>
 #include <stdio.h>
 
 /* a given add-on may use only some of these; mark them so -Wall stays quiet */
@@ -30,6 +31,23 @@
  * POSIX), so ftell/fseek on a long stop at 2 GiB - past it ftell reports -1, and an
  * offset kept in a long goes stale. Use apx_ftell / apx_fseek / apx_truncate. */
 typedef long long apx_off;
+
+/* One uint32_t that a thread reads without the lock its writers hold: a plain read is a
+ * data race however harmless a stale value would be. The builtins on GCC and Clang
+ * (mingw-w64 included), which are an ordinary load and store on the usual targets; on
+ * MSVC the Interlocked full barriers, as src/hal_win.c does (its volatile is not
+ * acquire/release on ARM64). */
+#if defined(__GNUC__) || defined(__clang__)
+#  define APX_LOAD_U32(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#  define APX_STORE_U32(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#elif defined(_MSC_VER)
+#  include <intrin.h>
+#  define APX_LOAD_U32(p)     ((uint32_t)_InterlockedCompareExchange((volatile long *)(p), 0, 0))
+#  define APX_STORE_U32(p, v) ((void)_InterlockedExchange((volatile long *)(p), (long)(v)))
+#else   /* a compiler with neither: a plain access, the weak guarantee src/hal_posix.c gives there */
+#  define APX_LOAD_U32(p)     (*(volatile uint32_t *)(p))
+#  define APX_STORE_U32(p, v) ((void)(*(volatile uint32_t *)(p) = (v)))
+#endif
 
 #if defined(_WIN32)
 #  include <windows.h>

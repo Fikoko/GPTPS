@@ -264,7 +264,9 @@ What it is and is not:
   15.6 ms), so short bodies read 0 there and long ones read in steps of a tick.
 - **A dead letter keeps them**, as a process job's: the last failed attempt's values
   are copied onto it - except in bounded mode, which allocates nothing after open, so
-  its dead letters carry none (the `FAILED` event still does).
+  its dead letters carry none (the `FAILED` event still does). An attempt that went
+  pending (`gptps_complete_later`) and failed measured nothing, so when it is the last
+  its dead letter carries none either, not an earlier attempt's.
 - **OOP and PROGRAM jobs are unaffected**: their `cpu.*` come from the process, always,
   as the table above says.
 

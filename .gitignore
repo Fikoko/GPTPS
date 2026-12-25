@@ -31,6 +31,7 @@ session_config.json
 deadletter.json
 *.log
 logs/
+gptps-demo-stats/
 
 # Generated protobuf (nanopb) sources land in the build tree, but guard anyway
 *.pb.c

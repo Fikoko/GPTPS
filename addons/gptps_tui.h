@@ -270,6 +270,17 @@ typedef struct {
     int         disarm_ms;     /* with ON_VIEW: how long after the last view the layers above GAUGE
                                 * stop (0 => 60000; 100..86400000; else install returns NULL, with an
                                 * ERROR). Also `tui.disarm_ms`, gptps_tui_set_disarm_ms */
+    /* ---- 1.17: read only when struct_size covers them (0 = the default each) ---- */
+    int         reserved2;     /* never read: it fills the 4 bytes of tail padding a 1.13 struct ends
+                                * in on 64-bit targets, as `reserved` does for a 1.10 one */
+    int         recent_keep_s; /* AGE: seconds a line stays in the RECENT log, both journals (0 => no
+                                * limit: kept until newer ones push it out, as before 1.17; at most
+                                * 31536000; else install returns NULL, with an ERROR). Older lines
+                                * leave the log at a frame - no cost on the event path; a loop in
+                                * REALTIME or ON_DEMAND makes a frame for it, within a second or two,
+                                * even when nothing happens - and are not counted as lost. The totals
+                                * and the TASKS rows keep counting them. Also `tui.recent_keep_s`,
+                                * gptps_tui_set_recent_keep */
 } gptps_tui_config;
 
 /* Install the dashboard on engine `e` (registers an observer). cfg NULL => all
@@ -282,6 +293,27 @@ typedef struct {
  * cfg.max_tasks is out of range. Without the memory for the TASKS table, the
  * recent-events log or the latency table it installs anyway, runs without that part
  * and logs a WARN.
+ *
+ * PROGRESS AND WAITS (1.17). Two more things a frame says, each only when there is something
+ * to say - an ordinary frame keeps its layout:
+ *  - under the totals, "waiting: 3 held, 2 snoozed, 1 external" (GAUGE and up): held back by
+ *    gptps_set_task_dispatch_paused, set aside by gptps_snooze or a preemption, and pending on
+ *    gptps_complete. Held and external are gptps_engine_counts'; snoozed is the handle table's
+ *    (LATENCY and up) - below it, once a snooze was seen, "N delayed" stands there instead:
+ *    the engine's count of what waits for a time, a retry's backoff and a start included.
+ *  - under the TASKS rows, "now: work 40/100 (40%), next waits (slot)" (TASKS and up): the last
+ *    gptps_progress of a running item of the type (one a type, for up to 16 types; without a
+ *    total "40 done"), and why the item of it last queued, retried or snoozed waits, while
+ *    that one does, as gptps_item_state answers:
+ *    slot, memory, resource, reserved (for a starving item ahead), held, deferred (a
+ *    constraint), start time, backoff, snoozed. Nothing is said of an item that is simply next
+ *    in line, of the types folded into '(other)', of work queued before the TASKS tier ran,
+ *    or while a source (gptps_tui_set_source) gives the rows.
+ * A short terminal drops both before it shortens TASKS and RECENT below a few lines. A
+ * PROGRESS event costs a name lookup and a store, and the core emits at most one per attempt
+ * each GPTPS_PROGRESS_MIN_MS; the engine is asked at a frame, never on the event path, in at
+ * most 65 O(1) calls, under the 1% rule of PANES (gptps_tui_run) - and not at all while no
+ * item the dashboard saw queued is alive.
  *
  * STORAGE. Each part belongs to a KPI tier and exists only at that tier and above (and
  * only while its pane is shown: show_tasks / show_recent < 0 drop it at every tier):
@@ -315,13 +347,13 @@ typedef struct {
  *     entries' array (8, then doubling, at most max_tasks; 0 before the first); payloads:
  *     the bytes of their payload copies. The struct sizes on x86-64 Linux (other targets
  *     differ a little - health has the exact figure on every one; tests/test_tui_budget.c
- *     holds these to the code): D = 7184 (the dashboard itself), U = 280 (an add_task
+ *     holds these to the code): D = 7736 (the dashboard itself), U = 296 (an add_task
  *     entry), R = 264 (a TASKS row), E = 304 (a PROBLEMS record), A = 24 (an ACTIVITY
  *     record), S = 32 (a handle-table slot; 28 on i386). At the defaults (FULL,
- *     max_tasks 64, 8 + 8 journal lines, window 1024): 7184 + 19720 + 2432 + 192 + 65536 +
- *     16640 = 111704 bytes, 110 KiB (rounded up).
+ *     max_tasks 64, 8 + 8 journal lines, window 1024): 7736 + 19720 + 2432 + 192 + 65536 +
+ *     16640 = 112256 bytes, 110 KiB (rounded up).
  *  2. The BUFFERS (health.runtime_bytes) a frame is made in, held while they are used and
- *     grown as a frame needs: the dashboard frame's copy-out (the view: 13600 B, plus 560 B
+ *     grown as a frame needs: the dashboard frame's copy-out (the view: 16000 B, plus 560 B
  *     a row of the terminal's height - 208 B more with a source - kept once made), the open
  *     tasks / settings / detail pane's cache (bytes_panes), gptps_tui_run's two frame
  *     buffers and its output buffer (16 KiB to 256 KiB each, while it runs) and
@@ -338,7 +370,7 @@ typedef struct {
  * changes nothing: install (NULL), gptps_tui_set_kpi, set_recent, set_latency_window,
  * add_task / add_task_ex (a new entry, a bigger payload), the 'm' key, a tui.kpi /
  * tui.recent / tui.activity / tui.latency_window write - each GPTPS_E_INVAL with one WARN
- * naming what it needs ("tui.kpi=full needs 110 KiB (111704 bytes: ...), over tui.budget_kb
+ * naming what it needs ("tui.kpi=full needs 110 KiB (112256 bytes: ...), over tui.budget_kb
  * 64 (65536 bytes): refused, nothing changed"), counted in health.budget_refusals and budget_need_bytes - and
  * so is a budget below the footprint already asked for. Never a silent clamp. A change that
  * does not grow the footprint is never refused. The BUFFERS are not refused - a frame is
@@ -349,7 +381,7 @@ typedef struct {
  * allocation that fails in the same pass is counted in alloc_failures too), a dashboard
  * frame with no room for its view says so, and gptps_tui_run / gptps_tui_snapshot without room for their first 16 KiB make no frame
  * (gptps_tui_run's output buffer, when it has no room, writes the frame whole, in pieces).
- * So leave room for them over the footprint: about 27 KiB for gptps_tui_render at 24 rows
+ * So leave room for them over the footprint: about 29 KiB for gptps_tui_render at 24 rows
  * (the view), 16 KiB more for gptps_tui_snapshot, 32 KiB more for gptps_tui_run (and its
  * output buffer, a little more than a frame), and more for a tall frame or an open pane.
  * With ADAPT (see gptps_tui_health): a STOP is a pressure condition (GPTPS_TUI_P_BUDGET) -
@@ -458,7 +490,9 @@ gptps_status gptps_tui_add_task(gptps_tui *t, const char *task_name, const char 
 /* gptps_tui_add_task whose hotkey submits with gptps_submit_ex's options (NULL:
  * identical to gptps_tui_add_task): a priority, a policy, a timeout, or a due time -
  * which counts from each press, so a "due in 5 s" key is due 5 s after it is pressed.
- * GPTPS_E_INVAL for an `opts` smaller than gptps_submit_ex accepts.
+ * A gptps_submit_ext passed as &x.base works as it does for gptps_submit_ex (1.17; before,
+ * these two were dropped without a word): its tag goes with every press, and its
+ * not_before_in_ms counts from each press. GPTPS_E_INVAL for an `opts` smaller than gptps_submit_ex accepts.
  * Re-running dead letters from the dead-letter view re-submits each with the options
  * it was first given (gptps_dead_letter.options), except a due time that has passed. */
 gptps_status gptps_tui_add_task_ex(gptps_tui *t, const char *task_name, const char *label,
@@ -500,6 +534,10 @@ size_t gptps_tui_render(gptps_tui *t, char *buf, size_t cap);
  * settings editor and '?' toggles the help overlay (returns 4, "UI"); in the help
  * overlay 'k'/'j' (the arrows) scroll it when the terminal is too short for all of it
  * (returns 2) and any other key returns to the dashboard; else 0. In the
+ * tasks pane 'a' pauses / resumes the selected type's submits (gptps_set_task_enabled) and 'h'
+ * holds / releases its queued work (gptps_set_task_dispatch_paused, 1.17); deleting one that
+ * is held and busy lifts the hold, as GPTPS_REMOVE_DRAIN does, so that it can drain: what was
+ * held back RUNS, and the question says so before 'y'. In the
  * tasks, settings and detail panes 'R' (or 'r') reads the engine again now (returns 4;
  * see PANES at gptps_tui_run) - in the dead-letter view 'r' still re-submits all. */
 int gptps_tui_press(gptps_tui *t, int key);
@@ -524,6 +562,10 @@ gptps_status gptps_tui_set_kpi(gptps_tui *t, gptps_tui_kpi level);
  * every tier and apply from the journal's tier up. Also `tui.recent` and `tui.activity`.
  * GPTPS_E_NOMEM (with a WARN) as gptps_tui_set_kpi. */
 gptps_status gptps_tui_set_recent(gptps_tui *t, int problems, int activity);
+/* How long a line stays in the RECENT log (1.17), in seconds: 0 => until newer ones push it
+ * out; past 31536000 (a year) => GPTPS_E_INVAL. Applies to what the journals hold now too.
+ * Also `tui.recent_keep_s`; see cfg.recent_keep_s. */
+gptps_status gptps_tui_set_recent_keep(gptps_tui *t, uint32_t seconds);
 /* Resize the latency (handle) table of the LATENCY and FULL tiers (0 => 1024, capped at 1<<20 with a WARN).
  * Size it to the in-flight DEPTH you expect; see cfg.latency_window. Drops the entries in
  * flight and the counts of what the old window lost; the gauges are a lower bound ('>=')
@@ -914,7 +956,10 @@ void gptps_tui_snapshot(gptps_tui *t);
  * ON_DEMAND make no wake, no frame and no write (1.10 woke every refresh_ms in every mode).
  * The deadlines: refresh_ms after the last frame when state changed since (the rate limit);
  * a toast's expiry (in every pane; PAUSED is frozen, so its toast stays until the next key); the clock's next visible tick (cfg.clock: once a minute
- * by default, never with OFF); done/s and peak settling after activity. CONTINUOUS looks
+ * by default, never with OFF); done/s and peak settling after activity; the oldest RECENT line
+ * reaching cfg.recent_keep_s (1.17); and while the engine holds waiting or external work, its
+ * state asked again every pane_refresh_ms (1.17: what an item waits for changes with no event;
+ * with only running work, after waits that double, since a body may turn external). CONTINUOUS looks
  * every refresh_ms and, when the dashboard's state, clock and toast are as painted, makes no
  * frame at all (frames_skipped: no render, no write - one size ioctl); the other panes read the
  * engine, so CONTINUOUS formats them every refresh_ms and writes only what changed. The wake

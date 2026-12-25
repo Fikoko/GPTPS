@@ -11,8 +11,8 @@
  * new range, and the document goes on describing the old one. This one is read off
  * the engine itself. It opens an engine, registers a task named "<task>" and
  * defines a resource named "<name>", so the keys those create come out with their
- * placeholders already in them, installs the shipped add-ons that have settings,
- * and prints every key the registry holds, with its type, range, default, when a
+ * placeholders already in them, installs the shipped add-ons that have settings -
+ * giving "<task>" a rule or an interval of its own where that adds keys - and prints every key the registry holds, with its type, range, default, when a
  * change applies, and its description. CTest runs --check (config_reference), so a
  * change to a key fails the build until the document is regenerated.
  *
@@ -26,6 +26,11 @@
 #include "gptps_statslog.h"
 #include "gptps_ratelimit.h"
 #include "gptps_keyed.h"
+#include "gptps_watchdog.h"
+#include "gptps_timer.h"
+#include "gptps_dedup.h"
+#include "gptps_retry.h"
+#include "gptps_adapt.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,10 +55,10 @@ static void put(out_t *o, const char *fmt, ...)
     }
 }
 
-/* Markdown table cell text: a | would end the cell. */
+/* Markdown table cell text: a | would end the cell, a < start a tag. */
 static void cell(out_t *o, const char *s)
 {
-    for (; *s; ++s) { if (*s == '|') put(o, "\\|"); else put(o, "%c", *s); }
+    for (; *s; ++s) { if (*s == '|' || *s == '<') put(o, "\\%c", *s); else put(o, "%c", *s); }
 }
 
 static gptps_status noop(gptps_ctx *c, void *u) { (void)c; (void)u; return GPTPS_OK; }
@@ -73,6 +78,14 @@ static const struct { const char *key, *shown; } DEFAULT_NOTE[] = {
     { "resources.<name>",            "the budget the resource is defined with" },
     { "gpu_quota.total_units",       "the units `gptps_gpu_quota_install` is given" },
     { "statslog.dir",                "the `dir` `gptps_statslog_open` is given (required)" },
+    { "watchdog.period_ms",          "the `period_ms` `gptps_watchdog_install` is given" },
+    { "tasks.<task>.ratelimit.rate",      "the rate of the `gptps_ratelimit_set` call" },
+    { "tasks.<task>.ratelimit.burst",     "the burst of the `gptps_ratelimit_set` call" },
+    { "tasks.<task>.watchdog.stale_ms",   "the interval of the `gptps_watchdog_set_task` call" },
+    { "tasks.<task>.retry.wait_ms",       "the rule's `wait_ms`" },
+    { "tasks.<task>.retry.multiplier_pct","the rule's `multiplier_pct`" },
+    { "tasks.<task>.retry.max_wait_ms",   "the rule's `max_wait_ms`" },
+    { "tasks.<task>.retry.jitter",        "the rule's `jitter`" },
 };
 
 /* What each table is for, ahead of its keys. */
@@ -103,6 +116,20 @@ static const struct { const char *section, *intro; } SECTIONS[] = {
       "What one run of the task costs of each named resource; admission waits until it fits." },
     { "stats",
       "Counters. They read through the settings API; `gptps_settings_save` never writes them." },
+    { "tasks.<task>.ratelimit",
+      "One task type's own rate limit, in place of `[ratelimit]`. The keys exist once the "
+      "program has called `gptps_ratelimit_set` for that type." },
+    { "watchdog",
+      "`period_ms` exists only when the program asked for the add-on's own thread." },
+    { "tasks.<task>.watchdog",
+      "One task type's own interval, in place of `watchdog.default_stale_ms`. The key exists "
+      "once the program has called `gptps_watchdog_set_task` for that type." },
+    { "retry",
+      "The wait before a retry, for failures no more specific rule of the program covers. It "
+      "only delays or refuses retries the task's `max_retries` allows; it adds none." },
+    { "tasks.<task>.retry",
+      "One task type's own wait, in place of `[retry]`. The keys exist once the program has "
+      "called `gptps_retry_set` with a `GPTPS_RETRY_MATCH_ANY` rule for that type." },
 };
 
 /* The keys the file reads that the registry does not hold. */
@@ -269,6 +296,13 @@ static void generate(out_t *o)
     gptps_statslog_config slc;
     gptps_ratelimit *rl = NULL;
     gptps_keyed *ky = NULL;
+    gptps_watchdog *wd = NULL;
+    gptps_watchdog_config wdc;
+    gptps_timer *tm;
+    gptps_dedup *dd;
+    gptps_retry *rt = NULL;
+    gptps_retry_rule rule;
+    gptps_adapt *ad;
     row_t *rows;
     size_t n, i, core, k;
 
@@ -290,7 +324,18 @@ static void generate(out_t *o)
     sl = st ? gptps_statslog_open(e, st, &slc) : NULL;
     if (gptps_ratelimit_install(e, NULL, &rl) != GPTPS_OK) rl = NULL;
     if (gptps_keyed_install(e, NULL, &ky) != GPTPS_OK) ky = NULL;
-    if (!tui || !gq || !sl || !rl || !ky) { fprintf(stderr, "cannot install the add-ons\n"); exit(2); }
+    if (rl && gptps_ratelimit_set(rl, "<task>", 0, 0, 0) != GPTPS_OK) rl = NULL;
+    memset(&wdc, 0, sizeof wdc);
+    wdc.period_ms = 1000;                             /* its thread, so period_ms is there */
+    if (gptps_watchdog_install(e, &wdc, &wd) != GPTPS_OK ||
+        gptps_watchdog_set_task(wd, "<task>", GPTPS_WATCHDOG_INHERIT) != GPTPS_OK) wd = NULL;
+    tm = gptps_timer_create(e, NULL);
+    dd = gptps_dedup_install(e, NULL);
+    memset(&rule, 0, sizeof rule);
+    rule.struct_size = sizeof rule; rule.task_name = "<task>"; rule.match = GPTPS_RETRY_MATCH_ANY;
+    if (gptps_retry_install(e, &rt) != GPTPS_OK || gptps_retry_set(rt, &rule) != GPTPS_OK) rt = NULL;
+    ad = gptps_adapt_open(e, NULL);
+    if (!tui || !gq || !sl || !rl || !ky || !wd || !tm || !dd || !rt || !ad) { fprintf(stderr, "cannot install the add-ons\n"); exit(2); }
 
     n = gptps_settings_count(e);
     rows = (row_t *)calloc(n ? n : 1, sizeof *rows);
@@ -303,7 +348,7 @@ static void generate(out_t *o)
         r->info.key = r->key;               /* the copy outlives the engine */
         r->addon = i >= core;
         /* the gpu quota's resource is one more <name>: its own keys are what it adds */
-        if (r->addon && (!strncmp(r->key, "resources.", 10) || !strncmp(r->key, "tasks.", 6))) continue;
+        if (r->addon && (!strncmp(r->key, "resources.", 10) || !strncmp(r->key, "tasks.<task>.resources.", 23))) continue;
         if (seen(rows, k, r->key)) continue;
         r->info.desc = dup(r->info.desc ? r->info.desc : "");
         ++k;
@@ -409,6 +454,7 @@ static void generate(out_t *o)
 
     for (i = 0; i < n; ++i) free((void *)rows[i].info.desc);
     free(rows);
+    gptps_watchdog_stop(wd);
     gptps_shutdown(e);
     gptps_gpu_quota_close(gq);
     gptps_tui_close(tui);
@@ -416,6 +462,11 @@ static void generate(out_t *o)
     gptps_stats_close(st);
     gptps_ratelimit_close(rl);
     gptps_keyed_close(ky);
+    gptps_watchdog_close(wd);
+    gptps_timer_close(tm);
+    gptps_dedup_close(dd);
+    gptps_retry_close(rt);
+    gptps_adapt_close(ad);
 }
 
 static char *read_all(const char *path, size_t *len)

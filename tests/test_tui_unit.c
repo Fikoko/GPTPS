@@ -1854,7 +1854,8 @@ TUI_STATIC_ASSERT(lp64_pane_refresh, offsetof(gptps_tui_config, pane_refresh_ms)
 TUI_STATIC_ASSERT(lp64_end111, offsetof(gptps_tui_config, adapt) == 104);   /* a 1.11 sizeof */
 TUI_STATIC_ASSERT(lp64_end112, offsetof(gptps_tui_config, budget_kb) == 112);   /* a 1.12 sizeof: no tail padding */
 TUI_STATIC_ASSERT(lp64_arm113, offsetof(gptps_tui_config, arm) == 116 && offsetof(gptps_tui_config, disarm_ms) == 120);
-TUI_STATIC_ASSERT(lp64_size113, sizeof(gptps_tui_config) == 128);   /* 1.13 so far: a later field fills its padding */
+TUI_STATIC_ASSERT(lp64_pad113, offsetof(gptps_tui_config, reserved2) == 124);        /* a 1.13 sizeof (128): its tail padding */
+TUI_STATIC_ASSERT(lp64_size117, offsetof(gptps_tui_config, recent_keep_s) == 128 && sizeof(gptps_tui_config) == 136);
 #endif
 static void test_config_abi(void)
 {

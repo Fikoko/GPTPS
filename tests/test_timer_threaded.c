@@ -19,6 +19,9 @@
  *     terminal event.
  *  4) the wall clock set back an hour (POSIX): an interval schedule keeps running, since
  *     the thread's timed wait is not on that clock.
+ *  5) the settings, set from another thread while the timer's runs: a longer lead brings
+ *     a schedule a minute off forward at once, parked for its release; and lead and grace
+ *     changed all along a 5 ms schedule neither stall it nor start a run early.
  * Timing bounds are loose on purpose: a loaded runner delays starts, which is allowed;
  * an early start never is.
  */
@@ -286,10 +289,65 @@ static void case_wall_back(void)
 }
 #endif
 
+static void case_settings_live(void)
+{
+    static const char *const V[] = { "0", "3", "700" };
+    gptps *e = open_threaded();
+    gptps_timer *tm;
+    gptps_timer_config c;
+    gptps_timer_job j;
+    gptps_timer_info in;
+    gptps_timer_id far_off, id;
+    gptps_item_phase ph;
+    gptps_wait_reason why;
+    uint64_t tw, t0;
+    int i, n;
+    CHECK(e != NULL);
+    if (!e) return;
+    memset(&c, 0, sizeof c); c.struct_size = sizeof c;
+    c.lead_ms = GPTPS_TIMER_ZERO;
+    tm = gptps_timer_create(e, &c);
+    CHECK(tm != NULL);
+    job_init(&j, GPTPS_TIMER_OVERLAP_ALLOW);
+    CHECK(gptps_timer_add_interval(tm, &j, 600000, 600000, &far_off) == GPTPS_OK);
+    CHECK(gptps_timer_start(tm) == GPTPS_OK);
+    memset(&in, 0, sizeof in); in.struct_size = sizeof in;
+    CHECK(gptps_settings_set(e, "timer.lead_ms", "3600000") == GPTPS_OK);
+    tw = gptps_now_ms(NULL);
+    do { CHECK(gptps_timer_get_info(tm, far_off, &in) == GPTPS_OK); sleep_ms(1); }
+    while (!in.fired && gptps_now_ms(NULL) - tw < WAIT_MAX_MS);
+    CHECK(in.fired == 1);
+    CHECK(gptps_item_state(e, in.last_handle, &ph, &why) == GPTPS_OK);
+    CHECK(ph == GPTPS_ITEM_DELAYED && why == GPTPS_WAIT_NOT_BEFORE);
+    CHECK(gptps_settings_set(e, "timer.lead_ms", "0") == GPTPS_OK);
+
+    n = __atomic_load_n(&g_n, __ATOMIC_SEQ_CST);
+    CHECK(n == 0);
+    CHECK(gptps_timer_add_interval(tm, &j, 5, 5, &id) == GPTPS_OK);
+    CHECK(gptps_timer_get_info(tm, id, &in) == GPTPS_OK);
+    t0 = in.next_mono_ms;               /* a release on the grid (every later one is t0 + 5k) */
+    CHECK(t0 != 0);
+    tw = gptps_now_ms(NULL);
+    for (i = 0; __atomic_load_n(&g_n, __ATOMIC_SEQ_CST) < 60 && gptps_now_ms(NULL) - tw < WAIT_MAX_MS; ++i) {
+        CHECK(gptps_settings_set(e, "timer.lead_ms", V[i % 3]) == GPTPS_OK);
+        CHECK(gptps_settings_set(e, "timer.misfire_grace_ms", V[(i + 1) % 3]) == GPTPS_OK);
+    }
+    CHECK(__atomic_load_n(&g_n, __ATOMIC_SEQ_CST) >= 60);
+    CHECK(gptps_timer_stop(tm, GPTPS_TIMER_STOP_CANCEL) == GPTPS_OK);
+    gptps_shutdown(e);
+    /* never early: the occurrence numbered s is of release s-1 or a later one */
+    n = __atomic_load_n(&g_n, __ATOMIC_SEQ_CST);
+    for (i = 0; i < n && i < RMAX; ++i)
+        CHECK(g_start[i] >= t0 + 5u * (uint64_t)(GPTPS_TIMER_TAG_SEQ(g_tag[i]) - 1));
+    CHECK(g_queued == g_terminal);
+    gptps_timer_close(tm);
+}
+
 int main(void)
 {
     case_interval();
     case_queue_one();
+    case_settings_live();
 #if !defined(_WIN32)
     case_wall_back();
 #endif

@@ -74,6 +74,31 @@
  * has no exit code; it has start.error, which gptps_retry_on_start_error gives a rule
  * of its own.
  *
+ * SETTINGS. The plainest rule - GPTPS_RETRY_MATCH_ANY from the first attempt - is also
+ * four settings, so a config file, a dashboard or gptps_settings_set can change it while
+ * the engine runs. Install registers them for the rule of every task type (task_name
+ * NULL), and the first gptps_retry_set of such a rule for a task type those of its own:
+ *   retry.wait_ms          tasks.<name>.retry.wait_ms          -1 = GPTPS_RETRY_NEVER, 0 =
+ *                                                              as the policy says
+ *   retry.multiplier_pct   tasks.<name>.retry.multiplier_pct   100 (constant) or more
+ *   retry.max_wait_ms      tasks.<name>.retry.max_wait_ms      0 = no cap
+ *   retry.jitter           tasks.<name>.retry.jitter           "none", "full", "equal"
+ * They are the rule, not a layer over it: gptps_retry_set of it changes them, and they
+ * stand in WHICH RULE where it does. retry.wait_ms 0, as with no rule set at all, changes
+ * nothing. A change applies to the failures after it: a retry waiting already keeps the
+ * wait it was given, a refused one stays refused.
+ *   A config file's value wins over the host's first gptps_retry_set of that rule, field
+ * by field; after that the latest change does. (Installed inside a gptps_settings_hold of
+ * the host's, the file's values are such a change, at the let-go.) A task's settings go
+ * away with its type (gptps_unregister_task); its rule stays, and a later gptps_retry_set
+ * of it registers them again. With two gptps_retry on one engine the first has the
+ * settings, per-task ones too; the second runs on the rules the host sets, and a WARN says
+ * so.
+ *   Not settings: rules by exit code, start error, status or a later from_attempt. What a
+ * code means is the program's contract with the host, and their number is open-ended -
+ * and since they win over a MATCH_ANY rule of the same task type or of every type, one the
+ * operator sets cannot undo a "this is final" set the same way. Nor is the PRNG's seed.
+ *
  * It decides only WHEN or WHETHER a retry the policy already allows happens: it
  * never adds one. A task with max_retries = 0 is never retried, whatever its failure;
  * give "retry much later" a max_retries of at least 1.
@@ -138,14 +163,18 @@ typedef struct {
     gptps_retry_jitter jitter;
 } gptps_retry_rule;
 
-/* Register the observer and the constraint on `e`. */
+/* Register the observer, the constraint and the settings (SETTINGS) on `e`. */
 gptps_status gptps_retry_install(gptps *e, gptps_retry **out);
 
 /* Add a rule, or replace the one with the same task_name, match, status or exit_code
  * (as the match reads), and from_attempt. GPTPS_E_INVAL for a NULL argument, a short
  * struct_size, an over-long name (over 128 bytes), an unknown match or jitter, a
  * multiplier of 1..99, or a MATCH_STATUS rule for GPTPS_OK or GPTPS_E_CANCELLED;
- * GPTPS_E_NOMEM when out of memory. */
+ * GPTPS_E_NOMEM when out of memory. A task type's first MATCH_ANY rule from attempt 1
+ * registers its settings (SETTINGS), so do not call it after gptps_shutdown, nor from a
+ * hook that runs under the engine lock (gptps.h, THREADING). If registering fails - it
+ * does in a setting's write accessor, when the type has none yet - the rule holds all
+ * the same and a WARN says so. */
 gptps_status gptps_retry_set(gptps_retry *r, const gptps_retry_rule *rule);
 
 /* What a retry does after an attempt that exited with `exit_code`, for the task type

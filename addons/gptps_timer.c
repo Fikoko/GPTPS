@@ -29,6 +29,7 @@
 #include "addon_compat.h"   /* portable mutex + condvar */
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -313,6 +314,7 @@ typedef struct {
     unsigned char        out_live;    /* occurrence out_seq has not ended */
     unsigned char        held;        /* QUEUE_ONE: a release is owed */
     unsigned char        never;       /* cron search failed: nothing more to do */
+    unsigned char        grace_dflt;  /* the job named no grace: the timer's is in force */
     char                 name[GPTPS_TASK_NAME_MAX + 1];
     void                *payload;
     size_t               len;
@@ -355,7 +357,7 @@ struct gptps_timer {
     popped    *scratch;        /* a tick's due schedules */
     gptps_handle *hbuf;        /* gptps_timer_stop's cancel list */
     size_t     cap, max_payload;
-    uint64_t   lead;
+    uint64_t   lead, grace;    /* settable while running: under mu */
     uint64_t (*mono_fn)(void *);
     int64_t  (*wall_fn)(void *);
     void      *clock_user;
@@ -538,6 +540,21 @@ static void wall_check(gptps_timer *tm, uint64_t now, int64_t wall)
     for (i = tm->hn / 2; i-- > 0; ) h_down(tm, i);
 }
 
+/* The lead changed: every key that counts it. A schedule a tick has popped is in no
+ * heap; that tick keys it, by the new lead, when it puts it back. */
+static void set_lead(gptps_timer *tm, uint64_t lead)
+{
+    uint64_t now = tm_mono(tm);
+    int64_t  wall = tm_wall(tm);
+    size_t   i;
+    /* A wall-clock step no look has seen is settled first: the keys below are mapped by
+     * the clocks as they are now, and would hide it. */
+    wall_check(tm, now, wall);
+    tm->lead = lead;
+    for (i = 0; i < tm->hn; ++i) tm->s[tm->heap[i]].key = key_of(tm, &tm->s[tm->heap[i]], now, wall);
+    for (i = tm->hn / 2; i-- > 0; ) h_down(tm, i);
+}
+
 static void slot_free(gptps_timer *tm, uint32_t slot)
 {
     sched *s = &tm->s[slot];
@@ -614,6 +631,77 @@ static void tm_obs(const gptps_event *ev, void *ud)
 
 /* ---- create / add / remove ---- */
 
+/* ---- settings ---- */
+
+/* Milliseconds up to TM_LIMIT_MS; the registry has checked the type and the range. */
+static size_t rd_lead(void *p, char *b, size_t c)
+{
+    gptps_timer *tm = (gptps_timer *)p;
+    uint64_t v;
+    apx_mutex_lock(&tm->mu); v = tm->lead; apx_mutex_unlock(&tm->mu);
+    return (size_t)snprintf(b, c, "%llu", (unsigned long long)v);
+}
+static gptps_status wr_lead(void *p, const char *v)
+{
+    gptps_timer *tm = (gptps_timer *)p;
+    uint64_t n = strtoull(v, NULL, 10);
+    if (n > TM_LIMIT_MS) return GPTPS_E_CONFIG;
+    apx_mutex_lock(&tm->mu);
+    set_lead(tm, n);
+    kick(tm);                        /* a longer lead can make a schedule due now */
+    apx_mutex_unlock(&tm->mu);
+    return GPTPS_OK;
+}
+static size_t rd_grace(void *p, char *b, size_t c)
+{
+    gptps_timer *tm = (gptps_timer *)p;
+    uint64_t v;
+    apx_mutex_lock(&tm->mu); v = tm->grace; apx_mutex_unlock(&tm->mu);
+    return (size_t)snprintf(b, c, "%llu", (unsigned long long)v);
+}
+static gptps_status wr_grace(void *p, const char *v)
+{
+    gptps_timer *tm = (gptps_timer *)p;
+    uint64_t n = strtoull(v, NULL, 10);
+    if (n > TM_LIMIT_MS) return GPTPS_E_CONFIG;
+    apx_mutex_lock(&tm->mu); tm->grace = n; apx_mutex_unlock(&tm->mu);   /* read when a release is due */
+    return GPTPS_OK;
+}
+
+static void warn_setting(const char *key, gptps_status st, const char *rest)
+{
+    char msg[256];
+    snprintf(msg, sizeof msg, "gptps_timer: setting %s was not registered (%s)%s", key,
+             st == GPTPS_E_DUP ? "there is one already" : gptps_strerror(st), rest);
+    gptps_log(NULL, GPTPS_LOG_WARN, msg);
+}
+
+static void register_settings(gptps_timer *tm)
+{
+    gptps_setting_def d;
+    gptps_status hs, st;
+    memset(&d, 0, sizeof d); d.struct_size = sizeof d; d.target = tm; d.hot = 1;
+    d.type = GPTPS_SETTING_UINT; d.has_range = 1; d.min = 0; d.max = (double)TM_LIMIT_MS;
+    hs = gptps_settings_hold(tm->e, 1);
+    d.key = "timer.lead_ms";
+    d.desc = "how long before its start time gptps_timer submits a scheduled run, in ms: it then waits in the "
+             "engine, holding no slot; a run submitted already keeps its start. 0 = at the start time itself";
+    d.read = rd_lead; d.write = wr_lead;
+    st = gptps_register_setting(tm->e, &d);
+    if (st == GPTPS_E_DUP) {               /* another gptps_timer has them both */
+        warn_setting(d.key, st, "; this gptps_timer runs on its config, and has no settings");
+    } else {
+        if (st != GPTPS_OK) warn_setting(d.key, st, "; the timer runs on its config");
+        d.key = "timer.misfire_grace_ms";
+        d.desc = "how late gptps_timer may get to a scheduled start before it counts as missed, in ms, for a "
+                 "schedule added with no grace of its own; 0 = none: any lateness counts";
+        d.read = rd_grace; d.write = wr_grace;
+        st = gptps_register_setting(tm->e, &d);
+        if (st != GPTPS_OK) warn_setting(d.key, st, "; the timer runs on the default, 1000");
+    }
+    if (hs == GPTPS_OK) (void)gptps_settings_hold(tm->e, 0);   /* a config file's values apply */
+}
+
 gptps_timer *gptps_timer_create(gptps *e, const gptps_timer_config *cfg)
 {
     gptps_timer *tm;
@@ -639,6 +727,7 @@ gptps_timer *gptps_timer_create(gptps *e, const gptps_timer_config *cfg)
     tm->cap = cap;
     tm->max_payload = maxp;
     tm->lead = lead;
+    tm->grace = TM_DEFAULT_GRACE;
     if (cfg) {
         tm->mono_fn = cfg->mono_ms;
         tm->wall_fn = cfg->wall_ms;
@@ -659,6 +748,7 @@ gptps_timer *gptps_timer_create(gptps *e, const gptps_timer_config *cfg)
         apx_mutex_destroy(&tm->mu);
         goto fail;
     }
+    register_settings(tm);   /* last: a setting cannot be taken back, so nothing may fail after it */
     return tm;
 fail:
     free(tm->s); free(tm->heap); free(tm->freel); free(tm->scratch); free(tm->hbuf);
@@ -707,8 +797,8 @@ static gptps_status add_common(gptps_timer *tm, const gptps_timer_job *job, int 
     s->len = job->len;
     s->overlap = (unsigned char)job->overlap;
     s->misfire = (unsigned char)job->misfire;
-    s->grace = job->misfire_grace_ms == 0 ? TM_DEFAULT_GRACE
-             : job->misfire_grace_ms == GPTPS_TIMER_ZERO ? 0 : job->misfire_grace_ms;
+    s->grace_dflt = job->misfire_grace_ms == 0;
+    s->grace = job->misfire_grace_ms == GPTPS_TIMER_ZERO ? 0 : job->misfire_grace_ms;
     if (job->opts) {
         size_t n = job->opts->struct_size < sizeof s->opts ? job->opts->struct_size : sizeof s->opts;
         memcpy(&s->opts, job->opts, n);
@@ -801,6 +891,7 @@ gptps_status gptps_timer_remove(gptps_timer *tm, gptps_timer_id id)
 static int plan(gptps_timer *tm, sched *s, uint64_t now, int64_t wall, uint64_t *nb, uint64_t *rel)
 {
     uint64_t r, count, late_first, late_last;
+    uint64_t grace = s->grace_dflt ? tm->grace : s->grace;
     int64_t  last = 0;                       /* cron: the latest release that is past */
     int      blocked = s->overlap != GPTPS_TIMER_OVERLAP_ALLOW && s->out_live;
     if (s->held && !s->out_live) {           /* QUEUE_ONE: the owed run, at once */
@@ -853,9 +944,9 @@ static int plan(gptps_timer *tm, sched *s, uint64_t now, int64_t wall, uint64_t 
         late_last = (now - r) % s->period;
         s->next_mono = sat_add(now - late_last, s->period);
     }
-    if (count > 1 || late_first > s->grace) {
+    if (count > 1 || late_first > grace) {
         s->misfires += 1;
-        if (s->misfire == GPTPS_TIMER_MISFIRE_SKIP && late_last > s->grace) {
+        if (s->misfire == GPTPS_TIMER_MISFIRE_SKIP && late_last > grace) {
             s->missed += count;
             return 0;
         }

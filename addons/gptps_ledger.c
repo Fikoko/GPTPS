@@ -218,7 +218,10 @@ static void apply(gptps_ledger *lg, row *r, const gptps_event *ev, int run_end)
         en->task[sizeof en->task - 1] = '\0';
     }
     if (EV_HAS(ev, tag) && ev->tag) en->tag = ev->tag;
-    if (ev->attempt > en->attempt) en->attempt = ev->attempt;
+    /* A run's STARTED says which attempt it is, and a handle's STARTEDs come in order: a
+     * requeued item's next cycle, or a service's next run, counts from 1 again. Any
+     * other event may be late (a QUEUED after STARTED), so it only raises the number. */
+    if (ev->kind == GPTPS_EV_STARTED || ev->attempt > en->attempt) en->attempt = ev->attempt;
 
     switch (ev->kind) {
     case GPTPS_EV_QUEUED:

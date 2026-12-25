@@ -14,6 +14,8 @@
  *  4) an idle body is charged next to nothing (a few ms, or one counter step if a
  *     tick landed in it): the engine's own work around run() is not the body's;
  *  5) a failure: the FAILED event and the retained dead letter carry it;
+ *     a pending attempt that fails (completed with an error, or past its deadline)
+ *     measured nothing, so its dead letter shows nothing - not the attempt before's;
  *  6) THREADED: the worker thread's own time is what is measured.
  */
 #include "gptps.h"
@@ -94,12 +96,25 @@ static gptps_status task_fail(gptps_ctx *c, void *u)
     return GPTPS_E_TASK;
 }
 
+/* burns and fails, then leaves its retry pending */
+static gptps_completion g_tok;
+static int              g_tries, g_pended;
+static gptps_status task_burn_pend(gptps_ctx *c, void *u)
+{
+    if (++g_tries == 1) return task_fail(c, u);
+    CHECK(gptps_complete_later(c, &g_tok) == GPTPS_OK);
+    ++g_pended;
+    return GPTPS_PENDING;
+}
+
+static size_t g_dl_n;
 static void on_dl(const gptps_dead_letter *dl, void *ud)
 {
     size_t i;
     (void)ud;
     ++g_dl_seen;
     if (dl->struct_size < offsetof(gptps_dead_letter, n_measures) + sizeof dl->n_measures) return;
+    g_dl_n = dl->n_measures;
     for (i = 0; i < dl->n_measures; ++i)
         if (dl->measures[i].name && strcmp(dl->measures[i].name, GPTPS_M_CPU_USER_MS) == 0) g_dl_has_cpu = 1;
 }
@@ -201,6 +216,38 @@ static void test_manual(void)
     g_dl_seen = 0; g_dl_has_cpu = 0;
     CHECK(gptps_dead_letter_drain(e, on_dl, NULL) == 1);
     CHECK(g_dl_seen == 1 && g_dl_has_cpu == (g_hal != NULL));
+
+    /* 5, a last attempt that pended: completed with an error, then timed out */
+    {
+        gptps_task_def d;
+        gptps_submit_options o;
+        int k, guard;
+        uint64_t t0;
+        memset(&d, 0, sizeof d);
+        d.struct_size = sizeof d; d.name = "burnpend"; d.run = task_burn_pend; d.exec = GPTPS_EXEC_INPROC;
+        d.default_cost.struct_size = sizeof d.default_cost;
+        d.default_policy.struct_size = sizeof d.default_policy;
+        d.default_policy.max_retries = 1;
+        CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+        for (k = 0; k < 2; ++k) {
+            memset(&o, 0, sizeof o);
+            o.struct_size = sizeof o;
+            if (k) { o.flags = GPTPS_SUBMIT_TIMEOUT_MS; o.timeout_ms = 1000; }
+            reset();
+            g_tries = g_pended = 0;
+            CHECK(gptps_submit_ex(e, "burnpend", NULL, 0, &o, NULL) == GPTPS_OK);
+            for (guard = 0; !g_pended && guard < 100; ++guard) CHECK(gptps_step(e, NULL) == GPTPS_OK);
+            CHECK(g_pended == 1);
+            CHECK(g_have_user == (g_hal != NULL));       /* attempt 1's FAILED had them */
+            if (!k) CHECK(gptps_complete(e, g_tok, GPTPS_E_IO, NULL, 0) == GPTPS_OK);
+            t0 = gptps_now_ms(NULL);
+            while (!g_terminals && gptps_now_ms(NULL) - t0 < 20000u) CHECK(gptps_step(e, NULL) == GPTPS_OK);
+            CHECK(g_terminals == 1 && !g_have_user && !g_have_sys);
+            g_dl_seen = 0; g_dl_has_cpu = 0; g_dl_n = 99;
+            CHECK(gptps_dead_letter_drain(e, on_dl, NULL) == 1);
+            CHECK(g_dl_seen == 1 && !g_dl_has_cpu && g_dl_n == 0);
+        }
+    }
 
     /* back off: nothing again */
     CHECK(gptps_settings_set(e, "measure.inproc_cpu", "false") == GPTPS_OK);

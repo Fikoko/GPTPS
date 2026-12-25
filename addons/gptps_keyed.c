@@ -29,6 +29,10 @@
  *           constraint and the observer find an item's entry in O(1) with no third
  *           hash table, and the sequence number makes a recycled index harmless: a
  *           late event for an ended item carries an old tag that no longer matches.
+ *           A dead-lettered item's entry goes to the END of the free list with its tag
+ *           and key still on it, every other one to the front: so its key can be told
+ *           from the dead letter's tag (gptps_keyed_redrive) until every other free
+ *           entry is in use and the oldest dead letter's is taken, at no extra memory.
  *
  * keys and held are open-addressed with linear probing at most half full, and
  * removal shifts the cluster back (no tombstones), so a lookup stays O(1) expected
@@ -83,6 +87,7 @@ typedef struct {
     uint64_t tag;              /* 0 = free */
     uint64_t key;
     uint32_t prev, next;       /* in its key's line; next doubles as the free list */
+    unsigned char dead;        /* on the free list, kept for its dead letter: tag and key still tell */
 } sent;
 
 struct gptps_keyed {
@@ -95,7 +100,7 @@ struct gptps_keyed {
 
     kslot     *keys;   size_t kmask, nkeys, max_keys, nline;   /* nline: keys with a strand line */
     hslot     *held;   size_t hmask, nheld, nagain, max_running;   /* nheld: counted; nagain: the others */
-    sent      *ent;    uint32_t nent, free_head; size_t max_strand, nstrand;
+    sent      *ent;    uint32_t nent, free_head, free_tail; size_t max_strand, nstrand;
     uint64_t   seq;
 
     uint64_t   admitted, deferred_limit, deferred_strand, overflow;
@@ -226,12 +231,13 @@ static sent *ent_of(gptps_keyed *k, uint64_t tag)
     uint64_t idx;
     if (!(tag & GPTPS_KEYED_TAG_BIT) || !k->nent) return NULL;
     idx = tag & IDX_MASK;
-    if (idx >= k->nent || k->ent[idx].tag != tag) return NULL;
+    if (idx >= k->nent || k->ent[idx].tag != tag || k->ent[idx].dead) return NULL;
     return &k->ent[idx];
 }
 
-/* Take the entry out of its key's line and free it; drops the key if that was all. */
-static void ent_unlink(gptps_keyed *k, sent *s)
+/* Take the entry out of its key's line and free it; drops the key if that was all.
+ * `dead`: its item was dead-lettered, so it is reused last (see `strand` at the top). */
+static void ent_unlink(gptps_keyed *k, sent *s, int dead)
 {
     uint32_t idx = (uint32_t)(s - k->ent);
     kslot *ks = key_find(k, s->key);
@@ -241,10 +247,18 @@ static void ent_unlink(gptps_keyed *k, sent *s)
         ks->depth -= 1;
         if (ks->head == NIL) k->nline -= 1;
     }
-    s->tag = 0;
     s->prev = NIL;
-    s->next = k->free_head;
-    k->free_head = idx;
+    s->dead = (unsigned char)dead;
+    if (dead) {
+        s->next = NIL;
+        if (k->free_tail != NIL) k->ent[k->free_tail].next = idx; else k->free_head = idx;
+        k->free_tail = idx;
+    } else {
+        s->tag = 0;
+        s->next = k->free_head;
+        if (k->free_head == NIL) k->free_tail = idx;
+        k->free_head = idx;
+    }
     k->nstrand -= 1;
     key_maybe_del(k, ks);
 }
@@ -389,7 +403,7 @@ static void keyed_obs(const gptps_event *ev, void *ud)
         }
     }
     if (is_terminal(ev) && (s = ent_of(k, tag)) != NULL)
-        ent_unlink(k, s);    /* the next of its key is the head from now on */
+        ent_unlink(k, s, ev->kind == GPTPS_EV_DEAD_LETTERED);   /* the next of its key is the head from now on */
     apx_mutex_unlock(&k->mu);
 }
 
@@ -513,9 +527,11 @@ gptps_status gptps_keyed_install(gptps *e, const gptps_keyed_config *cfg, gptps_
     k->max_keys    = c.max_keys    ? c.max_keys    : DEF_MAX_KEYS;
     k->max_running = c.max_running ? c.max_running : DEF_MAX_RUNNING;
     k->max_strand  = c.max_strand  ? c.max_strand  : DEF_MAX_STRAND;
-    /* Every strand entry keeps its key present, so the key table holds those keys as
-     * well as max_keys for counted attempts (see gptps_keyed_submit). */
-    k->kmask = table_cap(k->max_keys + k->max_strand) - 1;
+    /* A key is present for a strand line or for a count. Every strand entry keeps its key
+     * present, and so does every count - max_running of them, not max_keys: a plain item
+     * that joined a key with a line keeps it, without one, once the line has drained. So
+     * this many keys at most, and gptps_keyed_submit always finds room for one. */
+    k->kmask = table_cap(k->max_running + k->max_strand) - 1;
     k->hmask = table_cap(2 * k->max_running) - 1;    /* counted attempts, and failed ones to be asked again */
     k->keys  = (kslot *)calloc(k->kmask + 1, sizeof *k->keys);
     k->held  = (hslot *)calloc(k->hmask + 1, sizeof *k->held);
@@ -524,6 +540,7 @@ gptps_status gptps_keyed_install(gptps *e, const gptps_keyed_config *cfg, gptps_
     k->nent = (uint32_t)k->max_strand;
     for (i = 0; i < k->nent; ++i) { k->ent[i].prev = NIL; k->ent[i].next = i + 1 < k->nent ? i + 1 : NIL; }
     k->free_head = 0;
+    k->free_tail = k->nent - 1;
 
     st = gptps_register_observer(e, keyed_obs, k);
     if (st != GPTPS_OK) { gptps_keyed_close(k); return st; }
@@ -558,19 +575,21 @@ gptps_status gptps_keyed_submit(gptps_keyed *k, uint64_t key, const char *task_n
      * about it before gptps_submit_ex returns, and must find it in line by then. */
     apx_mutex_lock(&k->mu);
     /* A free entry means fewer than max_strand items are in line, so fewer than
-     * max_strand keys have one; the keys without one number at most max_keys (only a
-     * plain admission makes such a key, and only below max_keys). So this cap is
-     * never what refuses a strand item: max_strand alone is. */
-    if (k->free_head == NIL || (ks = key_get(k, key, k->max_keys + k->max_strand)) == NULL) {
+     * max_strand keys have one; the keys without one have a count each, so number at
+     * most max_running. So this cap is never what refuses a strand item: max_strand
+     * alone is. (It was max_keys + max_strand, and keys whose line had drained under a
+     * plain item filled it: GPTPS_E_FULL with nothing in line.) */
+    if (k->free_head == NIL || (ks = key_get(k, key, k->max_running + k->max_strand)) == NULL) {
         apx_mutex_unlock(&k->mu);
         return GPTPS_E_FULL;
     }
     idx = k->free_head;
     s = &k->ent[idx];
     k->free_head = s->next;
+    if (k->free_head == NIL) k->free_tail = NIL;
     k->seq = (k->seq + 1) & SEQ_MASK;
     tag = GPTPS_KEYED_TAG_BIT | (k->seq << IDX_BITS) | idx;
-    s->tag = tag; s->key = key; s->next = NIL; s->prev = ks->tail;
+    s->tag = tag; s->key = key; s->dead = 0; s->next = NIL; s->prev = ks->tail;
     if (ks->tail != NIL) k->ent[ks->tail].next = idx; else { ks->head = idx; k->nline += 1; }
     ks->tail = idx;
     ks->depth += 1;
@@ -583,7 +602,7 @@ gptps_status gptps_keyed_submit(gptps_keyed *k, uint64_t key, const char *task_n
     if (st != GPTPS_OK) {
         /* never in the engine, so no event will take it out of line: do it here */
         apx_mutex_lock(&k->mu);
-        if ((s = ent_of(k, tag)) != NULL) ent_unlink(k, s);
+        if ((s = ent_of(k, tag)) != NULL) ent_unlink(k, s, 0);
         apx_mutex_unlock(&k->mu);
     }
     return st;
@@ -613,13 +632,29 @@ uint32_t gptps_keyed_strand_depth(gptps_keyed *k, uint64_t key)
 
 int gptps_keyed_key_of_tag(gptps_keyed *k, uint64_t tag, uint64_t *key)
 {
-    sent *s;
-    int found = 0;
-    if (!k) return 0;
+    uint64_t idx = tag & IDX_MASK;
+    int found;
+    if (!k || !(tag & GPTPS_KEYED_TAG_BIT)) return 0;
     apx_mutex_lock(&k->mu);
-    if ((s = ent_of(k, tag)) != NULL) { found = 1; if (key) *key = s->key; }
+    /* a live entry, or one kept for its dead letter: any other has no tag */
+    found = idx < k->nent && k->ent[idx].tag == tag;
+    if (found && key) *key = k->ent[idx].key;
     apx_mutex_unlock(&k->mu);
     return found;
+}
+
+gptps_status gptps_keyed_redrive(gptps_keyed *k, const gptps_dead_letter *dl, gptps_handle *out_handle)
+{
+    gptps_submit_ext x;
+    uint64_t key;
+    if (!k || !dl || dl->struct_size < offsetof(gptps_dead_letter, tag) + sizeof dl->tag) return GPTPS_E_INVAL;
+    if (!gptps_keyed_key_of_tag(k, dl->tag, &key)) return GPTPS_E_NOTFOUND;
+    memset(&x, 0, sizeof x);
+    x.base = dl->options;
+    x.base.struct_size = sizeof x;
+    x.base.flags &= ~(unsigned)GPTPS_SUBMIT_TAG;      /* it gets a new one, with its new place in line */
+    x.not_before_in_ms = dl->not_before_in_ms;
+    return gptps_keyed_submit(k, key, dl->task_name, dl->payload, dl->payload_len, &x.base, out_handle);
 }
 
 gptps_status gptps_keyed_get_stats(gptps_keyed *k, gptps_keyed_stats *out)

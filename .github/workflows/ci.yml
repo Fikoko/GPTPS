@@ -154,6 +154,11 @@ jobs:
                    lib/pkgconfig/gptps.pc lib/pkgconfig/gptps-pool.pc; do
             test -f "stage/$f" || { echo "ERROR: install is missing $f"; exit 1; }
           done
+          for a in dedup keyed ledger ratelimit ring timer watchdog; do
+            for f in include/gptps/gptps_$a.h lib/libgptps_$a.a lib/pkgconfig/gptps-$a.pc; do
+              test -f "stage/$f" || { echo "ERROR: install is missing $f"; exit 1; }
+            done
+          done
           # The core calls dlopen; a static pkg-config link without -ldl fails on
           # glibc < 2.34, and nothing in-tree would ever notice.
           grep -q -- '-ldl' stage/lib/pkgconfig/gptps.pc \
@@ -174,7 +179,9 @@ jobs:
         run: |
           export PKG_CONFIG_PATH="$PWD/stage/lib/pkgconfig"
           cc -std=c99 tests/consumer/main.c \
-             $(pkg-config --cflags --libs --static gptps-durable_queue gptps-pool) \
+             $(pkg-config --cflags --libs --static gptps-durable_queue gptps-pool \
+               gptps-dedup gptps-keyed gptps-ledger gptps-ratelimit gptps-ring \
+               gptps-timer gptps-watchdog) \
              -o pkgconsumer
           ./pkgconsumer
 

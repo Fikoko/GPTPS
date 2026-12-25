@@ -70,12 +70,21 @@ typedef struct {
     char     name[RL_NAME];                   /* KEY_TASK */
 } rl_rule;
 
+/* Which tokens of a line may still be given back whole: those taken at `at` or later (0 =
+ * all). Those from `prev` on, `room` of an interval, in the line's units, between them;
+ * older ones not at all (see give_back). */
+typedef struct {
+    uint64_t at, prev;
+    uint32_t room;
+} rl_mark;
+
 typedef struct {
     uint64_t tat;         /* end of the line, bookings included, in units of 1/unit ms since r->t0 */
-    uint64_t seq, bk;     /* tokens taken on tat so far, and the latest no earlier one may be
-                           * given back over: a booking, or an admission the burst cap
-                           * clipped (see give_back). 0 = none */
-    uint64_t act, aseq, ak;   /* the same three for admissions alone: act <= tat */
+    uint64_t seq;         /* tokens taken on tat so far */
+    rl_mark  bk;          /* the latest no earlier one may be given back whole over: a booking,
+                           * or an admission the burst cap clipped */
+    uint64_t act, aseq;   /* the same for admissions alone: act <= tat */
+    rl_mark  ak;
     uint64_t run;         /* the same line replayed on the STARTED events: run <= act */
     uint64_t want;        /* the latest time (ms since t0) an item was told to come for a token */
     uint64_t key;
@@ -216,6 +225,15 @@ static void bidx_put(gptps_ratelimit *r, uint32_t slot)
     r->bidx[pos] = (int32_t)slot;
 }
 
+/* No token before `seq` goes back whole from now on, and only `room` in all goes back of
+ * those since the mark before (see give_back). */
+static void mark(rl_mark *m, uint64_t seq, uint64_t room)
+{
+    m->prev = m->at;
+    m->at = seq;
+    m->room = (uint32_t)room;                 /* less than an interval: 32 bits */
+}
+
 /* Bring a bucket to its rule's unit. A changed count changes the unit; what the
  * bucket had used up is kept, rounded UP to the new unit - the side that never
  * admits early. The other lines move with it. */
@@ -233,8 +251,11 @@ static void bucket_sync(rl_bucket *x, const rl_rule *rule)
         x->run = to_unit(x->run, x->unit, rule->count);
     } else {
         x->tat = x->act = x->run = 0;
-        x->seq = x->bk = x->aseq = x->ak = 0;
+        x->seq = x->aseq = 0;
+        memset(&x->bk, 0, sizeof x->bk);
+        memset(&x->ak, 0, sizeof x->ak);
     }
+    x->bk.room = x->ak.room = 0;              /* was in the old unit */
     x->unit = rule->count;
 }
 
@@ -242,8 +263,8 @@ static void bucket_sync(rl_bucket *x, const rl_rule *rule)
  * does: no token taken earlier may be given back over it. */
 static void bucket_level(rl_bucket *x)
 {
-    if (x->act < x->run) { x->act = x->run; x->ak = ++x->aseq; }
-    if (x->tat < x->act) { x->tat = x->act; x->bk = ++x->seq; }
+    if (x->act < x->run) { x->act = x->run; mark(&x->ak, ++x->aseq, 0); }
+    if (x->tat < x->act) { x->tat = x->act; mark(&x->bk, ++x->seq, 0); }
 }
 
 /* When the bucket is full again (ms since t0): from then on it holds nothing a fresh
@@ -360,6 +381,21 @@ static void charge_del(gptps_ratelimit *r, uint32_t i)
     r->nch -= 1;
 }
 
+/* How much of the `paid` that token `seq` moved its line by goes back over the mark. */
+static uint32_t may_return(rl_mark *m, uint64_t seq, uint32_t paid)
+{
+    if (seq < m->prev) return 0;
+    if (seq < m->at) {
+        if (paid > m->room) paid = m->room;
+        m->room -= paid;
+    } else if (seq == m->at) {
+        /* The mark was its own: an earlier one may still stand below, so it stays just
+         * before this token, and nothing older than the one before goes back whole. */
+        m->at -= 1;
+    }
+    return paid;
+}
+
 /* A held token whose item ended without starting goes back to its bucket - when
  * that is exact, i.e. when the bucket ends up as if the token had never been taken.
  * Taking one moved tat by exactly one interval, and so did every charge after it,
@@ -369,38 +405,37 @@ static void charge_del(gptps_ratelimit *r, uint32_t i)
  * start more than the limit: 1/s, burst 1, A admitted at 0 and held back, B admitted
  * and started at 1000, A cancelled at 1500 - and C started at 1500, two starts in
  * 500 ms. Such an admission marks the bucket (bk), as a BOOKING does, whose start time
- * was computed from a tat this token had already advanced. So a token taken before the
- * key's latest mark (bk > seq) is forfeited - kept, never over-admitted; at most the
- * part of one interval the cap did not already return is lost - and so is one whose
+ * was computed from a tat this token had already advanced. What the cap has not paid
+ * back of an earlier token is how far tat was ahead of `now` at that admission: that
+ * much (`room`) still goes back over the mark. All of it counts - with one start an hour
+ * and two admissions a millisecond apart, the whole hour but that millisecond, which
+ * was lost for want of it. Over a booking nothing does, nor over two marks (only the
+ * latest one's room is kept). So a token taken before the key's latest mark gives back
+ * a part or is forfeited - kept, never over-admitted - and so is one whose
  * bucket's unit has changed since. The order is by count, not by tat: giving one token
  * back moves the line under the later ones, and a tat noted before that looked later
  * than a mark set after it. A bucket recycled since was full, which a refund cannot
- * add to. Returns 1 when it went back whole, 0 when it was forfeited. */
+ * add to. Returns 1 when it went back, whole or in part, 0 when it was forfeited. */
 static int give_back(gptps_ratelimit *r, const rl_charge *c)
 {
     rl_bucket *x = &r->b[c->slot];
     const rl_rule *rule;
-    int whole = 1;
+    uint32_t part;
     if (!x->used || x->gen != c->gen) return 1;
     rule = rule_of(r, x->rule);
     if (!rule->count) return 1;                       /* unlimited now: nothing to give back to */
     /* Each line by its own mark: under a later booking the line of bookings keeps the
      * token, but the admissions, which no booking was computed from, get it back. */
-    if (c->aseq && x->unit == c->unit && x->ak <= c->aseq) {
-        x->act = x->act > c->apaid ? x->act - c->apaid : 0;
-        if (x->ak == c->aseq) x->ak -= 1;
+    if (x->unit != c->unit) return 0;
+    if (c->aseq) {
+        part = may_return(&x->ak, c->aseq, c->apaid);
+        x->act = x->act > part ? x->act - part : 0;
     }
-    if (x->unit != c->unit || x->bk > c->seq) {
-        whole = 0;
-    } else {
-        x->tat = x->tat > c->paid ? x->tat - c->paid : 0;
-        /* The mark was its own: an earlier one may still stand below, so it stays just
-         * before this token, and nothing older than the one before goes back over it. */
-        if (x->bk == c->seq) x->bk -= 1;
-    }
+    part = may_return(&x->bk, c->seq, c->paid);
+    x->tat = x->tat > part ? x->tat - part : 0;
     bucket_level(x);
     note_idle(r, x);
-    return whole;
+    return part != 0;
 }
 
 /* ---- the seams ---------------------------------------------------------- */
@@ -409,11 +444,11 @@ static int give_back(gptps_ratelimit *r, const rl_charge *c)
 static uint64_t admit_at(rl_bucket *x, const rl_rule *rule, uint64_t nowu)
 {
     int clipped = x->act < nowu + rule->period;
-    uint64_t seq;
+    uint64_t seq, room = x->act > nowu ? x->act - nowu : 0;
     x->act = (x->act > nowu ? x->act : nowu) + rule->period;
     x->aseq += 1;
     seq = x->aseq;
-    if (clipped) x->ak = seq;
+    if (clipped) mark(&x->ak, seq, room);
     bucket_level(x);
     return seq;
 }
@@ -523,7 +558,7 @@ static gptps_admit_decision rl_fn(const gptps_constraint_input *in, uint32_t *re
             if (wait >= rule->period) {
                 wait = x->tat - tau - nowu;
                 x->tat += rule->period;
-                x->bk = ++x->seq;
+                mark(&x->bk, ++x->seq, 0);
                 charge_hold(r, c, (uint32_t)slot, CH_BOOKED, 0);
             }
             c->due = rel + ceil_div(wait, rule->count);
@@ -536,9 +571,10 @@ static gptps_admit_decision rl_fn(const gptps_constraint_input *in, uint32_t *re
         /* Within an interval of now, a token given back from before this charge
          * would fall under the cap that max() applies here: mark it (give_back). */
         int clipped = x->tat < nowu + rule->period;
+        uint64_t room = x->tat > nowu ? x->tat - nowu : 0;
         x->tat = (x->tat > nowu ? x->tat : nowu) + rule->period;
         x->seq += 1;
-        if (clipped) x->bk = x->seq;
+        if (clipped) mark(&x->bk, x->seq, room);
         aseq = admit_at(x, rule, nowu);
         if (!held_back) r->admitted += 1;    /* else counted when it was first admitted */
         if (c || (c = charge_add(r, in->handle)) != NULL) {
@@ -558,7 +594,7 @@ static gptps_admit_decision rl_fn(const gptps_constraint_input *in, uint32_t *re
             /* take the token at the time it will exist, so this item, and only it,
              * comes back exactly then (COST in the header) */
             x->tat += rule->period;
-            x->bk = ++x->seq;
+            mark(&x->bk, ++x->seq, 0);
             charge_hold(r, c, (uint32_t)slot, CH_BOOKED, due);
             r->booked += 1;
         }
@@ -585,7 +621,7 @@ static void started(gptps_ratelimit *r, const rl_charge *c, uint64_t ts_ms)
     bucket_sync(x, rule);
     at = rel * rule->count;
     x->run = (x->run > at ? x->run : at) + rule->period;
-    if (rel > c->due) x->ak = ++x->aseq;
+    if (rel > c->due) mark(&x->ak, ++x->aseq, 0);
     bucket_level(x);
 }
 

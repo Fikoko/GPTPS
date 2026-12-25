@@ -16,7 +16,9 @@
  *   6) RECENT on a tall terminal (no pty: rec_grow itself): a default-size journal that
  *      is full grows to the rows the frame leaves blank, keeping its records; one whose
  *      size was set does not;
- *   7) and the live loop does grow it: a 60-row pty, more work submitted with its hotkey.
+ *   7) and the live loop does grow it: a 60-row pty, more work submitted with its hotkey;
+ *   8) (1.17) PROBLEMS still takes its half when ACTIVITY filled the screen first (no pty):
+ *      a burst then loses nothing it has room for; host-set sizes and the budget hold.
  *
  * The add-on is compiled in, as in test_tui_fit, so its statics are in reach.
  */
@@ -465,10 +467,98 @@ static void test_recent_grows(void)
     }
 }
 
+/* ---- 8) PROBLEMS gets its half after ACTIVITY took every blank row (1.17) --------- */
+static gptps_status refused(gptps_ctx *ctx, void *ud) { (void)ctx; (void)ud; return GPTPS_E_TASK; }
+
+static void run_bad(gptps *e, int n)              /* each: a FAILED and a DEAD, 2 problem events */
+{
+    size_t k; int i;
+    for (i = 0; i < n; ++i) CHECK(gptps_submit(e, "bad", NULL, 0, NULL) == GPTPS_OK);
+    while (gptps_step(e, &k) == GPTPS_OK && k) { }
+}
+static void live_frame(gptps_tui *t)              /* what the live loop does after each frame */
+{
+    static char frame[1 << 17];
+    gptps_tui_render(t, frame, sizeof frame);
+    rec_grow(t, frame);
+}
+static uint64_t problems_lost(gptps_tui *t)
+{
+    gptps_tui_health_info h;
+    memset(&h, 0, sizeof h); h.struct_size = sizeof h;
+    CHECK(gptps_tui_health(t, &h) == GPTPS_OK);
+    return h.problems_not_shown;
+}
+/* a 75-row dashboard whose ACTIVITY has filled the screen before anything failed */
+static gptps *open_filled(gptps_tui **out, int recent_lines, int budget_kb)
+{
+    gptps *e = open_manual();
+    gptps_task_def d;
+    gptps_tui_config c;
+    *out = NULL;
+    if (!e) { CHECK(!"engine"); return NULL; }
+    memset(&d, 0, sizeof d);
+    d.struct_size = sizeof d; d.name = "quick"; d.run = quick; d.exec = GPTPS_EXEC_INPROC;
+    d.default_cost.struct_size = sizeof d.default_cost; d.default_cost.mem_bytes = 1;
+    d.default_policy.struct_size = sizeof d.default_policy;
+    CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+    d.name = "bad"; d.run = refused;
+    CHECK(gptps_register_task(e, &d) == GPTPS_OK);
+    memset(&c, 0, sizeof c);
+    c.struct_size = sizeof c; c.color = 0; c.interactive = 0; c.recent_lines = recent_lines; c.budget_kb = budget_kb;
+    *out = gptps_tui_install(e, &c);
+    CHECK(*out != NULL);
+    if (!*out) { gptps_shutdown(e); return NULL; }
+    (*out)->rows = 75; (*out)->cols = 240;
+    run_quick(e, 10); live_frame(*out);
+    run_quick(e, 60); live_frame(*out); live_frame(*out);
+    return e;
+}
+static void test_problems_share(void)
+{
+    gptps_tui *t;
+    gptps *e = open_filled(&t, 0, 0);
+    int k, grown;
+    if (!e) return;
+    CHECK(t->acap > 50 && t->pcap == TUI_JOURNAL_DEF);        /* the blank rows are gone */
+    grown = t->acap;
+    run_bad(e, 1); live_frame(t);
+    CHECK(t->pcap == (t->acap + 1) / 2);                       /* its share, before it is full */
+    for (k = 0; k < 8; ++k) { run_bad(e, 1); live_frame(t); }
+    run_bad(e, 9); live_frame(t);                              /* 18 in one frame */
+    CHECK(problems_lost(t) == 0);
+    run_bad(e, 40); live_frame(t);                             /* 80 in one frame: what really went */
+    CHECK(problems_lost(t) == (uint64_t)(80 - t->pcap));
+    live_frame(t); live_frame(t);
+    CHECK(problems_lost(t) == (uint64_t)(80 - t->pcap));       /* and it stays that */
+    CHECK(t->acap >= grown && t->pcap <= (t->acap + 1) / 2);
+    gptps_shutdown(e); gptps_tui_close(t);
+
+    /* a size the host set stays */
+    e = open_filled(&t, 8, 0);
+    if (!e) return;
+    run_bad(e, 20); live_frame(t); live_frame(t);
+    CHECK(t->pcap == 8 && !t->prob_auto);
+    gptps_shutdown(e); gptps_tui_close(t);
+
+    /* within the budget: refused quietly, once, and the dashboard goes on */
+    e = open_filled(&t, 0, 112);
+    if (!e) return;
+    run_bad(e, 20); live_frame(t); live_frame(t);
+    {
+        gptps_tui_health_info h;
+        memset(&h, 0, sizeof h); h.struct_size = sizeof h;
+        CHECK(gptps_tui_health(t, &h) == GPTPS_OK && h.footprint_request_bytes <= 112u * 1024u);
+        CHECK(h.problems_held > 0);
+    }
+    gptps_shutdown(e); gptps_tui_close(t);
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
     test_recent_grows();
+    test_problems_share();
     test_quit();
     test_signal(1, SIGINT);
     test_signal(0, SIGTERM);

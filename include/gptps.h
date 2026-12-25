@@ -786,7 +786,9 @@ GPTPS_API void gptps_set_log_sink(gptps_log_sink_fn fn, void *user_data); /* NUL
  *  - Settings write callbacks take their own lock; the fixed lock order is
  *    settings-lock -> engine-lock -> add-on lock. A write callback runs HOLDING
  *    the settings lock, so it must not call the settings API - get, set, save,
- *    reload, define - on its engine: that would re-enter the lock.
+ *    reload, define - on its engine: that would re-enter the lock. (Release 1.17:
+ *    gptps_settings_get and gptps_register_setting are refused there with
+ *    GPTPS_E_BUSY; the others still wait for themselves.)
  *  - gptps_shutdown() and gptps_step() are the exceptions to "callbacks may
  *    re-enter": both return GPTPS_E_BUSY when called from a task body or a
  *    callback, since either would tear down / recurse into the caller's own
@@ -1997,7 +1999,9 @@ typedef struct {
     char                desc_copy[GPTPS_SETTINGS_VALUE_MAX];
 } gptps_setting_info;
 
-/* Register a setting into the engine's registry (GPTPS_E_DUP on a duplicate key). */
+/* Register a setting into the engine's registry (GPTPS_E_DUP on a duplicate key). From a
+ * setting's write accessor nothing can be registered: GPTPS_E_BUSY, or GPTPS_E_DUP for a
+ * key that exists (release 1.17; before, the call waited for itself for ever). */
 GPTPS_API gptps_status gptps_register_setting(gptps *e, const gptps_setting_def *def);
 
 /* ---- generic settings without write-your-own get/set glue --------------------
@@ -2075,7 +2079,8 @@ GPTPS_API gptps_status gptps_settings_get_info(gptps *e, size_t index, gptps_set
  * unknown key, GPTPS_E_CONFIG for an invalid value. get() takes the same buffer
  * contract as gptps_task_setting_str above, and for the same reason: size `buf`
  * at GPTPS_SETTINGS_VALUE_MAX and it can never come back short; a smaller one
- * truncates, stays NUL-terminated, and still returns GPTPS_OK. */
+ * truncates, stays NUL-terminated, and still returns GPTPS_OK. From a setting's write
+ * accessor get() is GPTPS_E_BUSY (release 1.17; before, it waited for itself for ever). */
 GPTPS_API gptps_status gptps_settings_get(gptps *e, const char *key, char *buf, size_t cap);
 GPTPS_API gptps_status gptps_settings_set(gptps *e, const char *key, const char *value);
 /* As gptps_settings_set, and when it refuses, `why` says why, for a UI to show:

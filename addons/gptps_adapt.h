@@ -42,6 +42,24 @@
  * measured another way (the job moved into cgroup mode, say) is counted in
  * `other_method` and not folded in.
  *
+ * SETTINGS. gptps_adapt_open registers the config's five knobs in the engine's settings
+ * registry, so a config file, a dashboard or gptps_settings_set can change them while
+ * the engine runs:
+ *   adapt.auto_apply     true / false
+ *   adapt.headroom_pct   1 or more; adapt.min_samples 1 or more; adapt.grow_pct 1 or more
+ *   adapt.floor_bytes    0 = no floor
+ * (0 stands for the default only in the config struct: a setting refuses it, but for the
+ * floor.) A change works every task's suggestion out again at once, from the evidence
+ * kept, so gptps_adapt_get and gptps_adapt_apply answer by the new values. It writes no
+ * declaration itself: with auto_apply on, a suggestion that differs from the declaration,
+ * and is not the one written last, is written at the task's next measured attempt.
+ * Turning auto_apply off leaves what was written in place. Work queued or running keeps
+ * the mem_bytes it was submitted with, as after any change of a declaration.
+ *   A config file's value wins over the config's as the settings are registered; after
+ * that the latest change does. With two gptps_adapt on one engine the first has the
+ * settings; the second runs on its config, and a WARN says so. There is no per-task
+ * form: a suggestion comes from the task's own evidence, by one rule for all.
+ *
  * WHAT IT CHANGES. Only the task type's default declaration. A task with a cost()
  * function declares per item from its payload, and that function wins over the
  * setting - adapt it yourself from the report, if at all.

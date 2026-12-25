@@ -74,9 +74,11 @@ typedef struct {
     size_t   struct_size;      /* = sizeof(gptps_balance_config) */
     uint32_t shard_depth;      /* how many items may occupy a shard at once (running +
                                 * waiting in ITS queue). A shard is offered work while
-                                * fewer do. An item that snoozed (gptps_snooze), or
+                                * fewer do. An item that snoozed (gptps_snooze), that
+                                * failed and waits out its retry_backoff_seconds, or
                                 * whose attempt is pending (gptps_complete_later),
-                                * does neither and gives its place up meanwhile; see
+                                * does neither and
+                                * gives its place up meanwhile; see
                                 * "Parked and pending items" below. 0 => 2x that shard's
                                 * limits.max_concurrent_tasks, as the setting reads at
                                 * open - after a live write, the value for the shard's
@@ -89,14 +91,17 @@ typedef struct {
 } gptps_balance_config;
 
 /* Parked and pending items. A shard then holds more than shard_depth: those occupying
- * it, and beside them any number asleep or waiting for a gptps_complete. Bound the
- * latter where the engine does - by memory or a named resource for pending attempts,
- * by the type's max_queued for sleeping ones. A shard that refuses an item with
+ * it, and beside them any number asleep, waiting out the backoff of a retry or a requeue,
+ * or waiting for a gptps_complete. Bound the latter where the engine does - by memory or
+ * a named resource for pending attempts, by the type's max_queued for the others. A
+ * shard that refuses an item with
  * GPTPS_E_FULL while it holds such items is full only for now: the item keeps its place
  * in the router's queue, and that shard is offered nothing until something happens to
  * an item it holds (one starts, ends or is cancelled). When sleepers wake, the shard
- * can be over its depth until it catches up. An item waiting out a retry backoff, or
- * preempted, keeps its place.
+ * can be over its depth until it catches up. A preempted item keeps its place, and so
+ * does a failed one with retry_backoff_seconds 0 (the default): its retry is due at once,
+ * or when a gptps_retry rule lets it go, which the router is not told. Give a type with
+ * long gptps_retry waits a backoff of a second or more, and its place is free meanwhile.
  *   No event says that an attempt went pending. The router sees it at the next event of
  * that shard (its next item starting is one) or at a submit. With a shard_depth of no
  * more than max_concurrent_tasks (no prefetch) there may be no next item: work already
