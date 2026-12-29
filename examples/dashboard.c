@@ -167,6 +167,8 @@ int main(void)
     gptps_handle h;
     int i, live = is_terminal(), logging = 0;
 
+    /* the library's own warnings: on the dashboard's status line, not across its frame */
+    gptps_set_log_sink(gptps_tui_log_sink, NULL);
     if (gptps_open(NULL, &engine) != GPTPS_OK) { fprintf(stderr, "open failed\n"); return 1; }
 
     memset(&cfg, 0, sizeof cfg);

@@ -2968,29 +2968,29 @@ static size_t render_tasks(gptps_tui *t, char *buf, size_t cap)
     const char *B = color ? "\x1b[1m" : "", *INV = color ? "\x1b[7m" : "", *D = color ? "\x1b[2m" : "",
                *R = color ? "\x1b[31m" : "", *G = color ? "\x1b[32m" : "", *Y = color ? "\x1b[33m" : "", *X = color ? "\x1b[0m" : "";
     char pn[sizeof t->prompt_name * 2], keys[200], hk[200];
-    int room, first, more, krows, W = draw_width(t) - 1, nw = 18, wexec = 1, wpri = 1, dsplit = 0;
+    int room, first, more, krows, W = draw_width(t) - 1, nw = 18, wexec = 1, wpri = 1;
     const tui_ctask *dk = NULL;           /* the task a delete prompt asks about, by its NAME */
     snprintf(keys, sizeof keys, "%s move\t%s inspect\t%s back\ta pause\th %s\tc clone\tn new\nd delete\tR re-read\tq quit",
              a_ud(t), a_rt(t), a_lt(t),
              t->task_sel >= 0 && (size_t)t->task_sel < n && c->tasks[t->task_sel].held ? "release" : "hold");
     keys_wrap(t, NULL, 0, 0, keys, &krows);
     if (t->prompt_kind == TUI_PK_CONFIRM_DELETE) {
-        char one[512];
         for (i = 0; i < n && !dk; ++i) if (strcmp(c->tasks[i].name, t->prompt_name) == 0) dk = &c->tasks[i];
+        /* The answers go in the legend's place: the final fit keeps "keys:" on a short terminal
+         * (1.18: for every type - a type not held had them beside the question, which is cut),
+         * and the pane's other keys only cancel here. */
         if (dk && dk->held) {
             /* [y] on a held type lifts the hold (tasks_press), so what was held back RUNS: said
-             * first, in the legend's place - the final fit keeps "keys:" on a short terminal, and
-             * the pane's other keys only cancel here */
+             * first */
             if (dk->queued) snprintf(hk, sizeof hk, "keys: [y] RUNS the %u queued (lifts the hold)  "
                                      "[x] cancel-force  [n] no", dk->queued);
             else snprintf(hk, sizeof hk, "keys: [y] remove (if busy, lifts the hold: anything queued RUNS)  "
                           "[x] cancel-force  [n] no");
-            wrap_text(NULL, 0, 0, draw_width(t), "", "", "", hk, &krows);
-        } else if (dk) {                  /* one row when it fits, else the question and the keys */
-            snprintf(one, sizeof one, "Delete '%s'?  %u queued, %u in-flight.  [y] remove (%s)  [x] cancel-force  [n] no",
-                     tui_cl(t->prompt_name, pn, sizeof pn), dk->queued, dk->running, "pause+drain");
-            dsplit = u8_cols(one) > W;
-        }
+        } else if (dk) {                  /* names the type: the question above may be cut */
+            tui_cl(t->prompt_name, pn, sizeof pn);
+            snprintf(hk, sizeof hk, "keys: [y] remove %.*s (pause+drain)  [x] cancel-force  [n] no", (int)u8_fit(pn, 24), pn);
+        } else snprintf(hk, sizeof hk, "keys: any key to dismiss");
+        wrap_text(NULL, 0, 0, draw_width(t), "", "", "", hk, &krows);
     }
     /* the columns, narrower with the width (1.15.1): the name from 18 down to 8, then exec
      * goes, then pri - a row used to be 58 columns whatever the terminal had */
@@ -2999,10 +2999,10 @@ static size_t render_tasks(gptps_tui *t, char *buf, size_t cap)
     if (!wexec && nw + 32 > W) { wpri = 0; nw = W - 27 > 8 ? (W - 27 < 18 ? W - 27 : 18) : 8; }
     /* Fitted to the terminal's height, around the selection, with "+N more" for the rest:
      * a list taller than the screen scrolled it on every paint. Rows: the title and its
-     * blank line, the column header, a prompt (2, or 3 when the delete question is split),
+     * blank line, the column header, a prompt (2),
      * the status, the age line, the legend (wrapped to the width) and its blank line, and
      * the frame's last newline. */
-    room = draw_rows(t) - 3 - (t->prompt_kind != TUI_PK_NONE ? 2 + dsplit : 0) -
+    room = draw_rows(t) - 3 - (t->prompt_kind != TUI_PK_NONE ? 2 : 0) -
            (status_live(t->status, t->status_ms, TUI_NOW_MS()) ? 1 : 0) - 1 - 1 - krows - 1;
     if (room < 1) room = 1;
     if ((int)n > room && room > 1) --room;           /* the "+N more" line */
@@ -3046,11 +3046,10 @@ static size_t render_tasks(gptps_tui *t, char *buf, size_t cap)
             pos = appendf(buf, cap, pos, "\n%sDelete HELD '%s'?%s  %u queued, %u in-flight.\n",
                           R, tui_cl(t->prompt_name, pn, sizeof pn), X, k->queued, k->running);
         else if (k)
-            pos = appendf(buf, cap, pos, "\n%sDelete '%s'?%s  %u queued, %u in-flight.%s%s[y]%s remove (%s)  %s[x]%s cancel-force  %s[n]%s no\n",
-                          R, tui_cl(t->prompt_name, pn, sizeof pn), X, k->queued, k->running, dsplit ? "\n" : "  ",
-                          B, X, "pause+drain", B, X, B, X);
+            pos = appendf(buf, cap, pos, "\n%sDelete '%s'?%s  %u queued, %u in-flight.\n",
+                          R, tui_cl(t->prompt_name, pn, sizeof pn), X, k->queued, k->running);
         else
-            pos = appendf(buf, cap, pos, "\n%s'%s' is gone.%s  any key to dismiss\n", R, tui_cl(t->prompt_name, pn, sizeof pn), X);
+            pos = appendf(buf, cap, pos, "\n%s'%s' is gone.%s\n", R, tui_cl(t->prompt_name, pn, sizeof pn), X);
     } else if (t->prompt_kind == TUI_PK_CLONE_NAME || t->prompt_kind == TUI_PK_NEW_NAME || t->prompt_kind == TUI_PK_NEW_ARGV) {
         char shown[GPTPS_SETTINGS_VALUE_MAX * 2];
         tui_clean(t->editbuf, (size_t)t->editlen, shown, sizeof shown, -1, NULL);
@@ -3064,7 +3063,8 @@ static size_t render_tasks(gptps_tui *t, char *buf, size_t cap)
     pos = status_line(t, buf, cap, pos, "", D, X);
     pos = pc_footer(t, buf, cap, pos, "core counts", D, X);
     pos = appendf(buf, cap, pos, "\n");
-    if (dk && dk->held) pos = wrap_text(buf, cap, pos, draw_width(t), "", R, X, hk, NULL);
+    if (t->prompt_kind == TUI_PK_CONFIRM_DELETE)
+        pos = wrap_text(buf, cap, pos, draw_width(t), "", dk && dk->held ? R : "", dk && dk->held ? X : "", hk, NULL);
     else pos = keys_wrap(t, buf, cap, pos, keys, NULL);
     return pos;                           /* unclamped: gptps_tui_render / tui_frame finish it */
 }
@@ -5982,6 +5982,92 @@ static void rec_grow(gptps_tui *t, const char *frame)
     mu_unlock(&t->mu);
 }
 
+/* ---- the log while the live loop has the screen (1.18, gptps_tui_log_sink) ----
+ * One live loop owns the store: the engine's log is the process's, and so is this. sink_mu
+ * is a LEAF - a WARN may come from any thread, with an engine lock or a dashboard's `mu`
+ * held - and is statically made, since the sink may be set before any dashboard exists.
+ * sink_pid is read without it: 0 while no loop runs, and a forked child (an OOP body that
+ * logs) sees another process's, so it takes no lock some other thread held at the fork. */
+#if defined(_WIN32)
+static SRWLOCK sink_mu = SRWLOCK_INIT;
+static void sink_lock(void)   { AcquireSRWLockExclusive(&sink_mu); }
+static void sink_unlock(void) { ReleaseSRWLockExclusive(&sink_mu); }
+static long sink_self(void)   { return 1; }
+#else
+static pthread_mutex_t sink_mu = PTHREAD_MUTEX_INITIALIZER;
+static void sink_lock(void)   { pthread_mutex_lock(&sink_mu); }
+static void sink_unlock(void) { pthread_mutex_unlock(&sink_mu); }
+static long sink_self(void)   { return (long)getpid(); }
+#endif
+enum { TUI_LOG_KEEP = 16, TUI_LOG_LEN = 512 };
+static volatile long sink_pid;
+static gptps_tui    *sink_tui;                         /* the loop that owns the store */
+static char          sink_msg[TUI_LOG_KEEP][TUI_LOG_LEN];
+static unsigned long sink_n, sink_seen;                 /* messages since the loop began; shown */
+static int           sink_direct;                      /* stderr is no terminal: written at once */
+
+static void sink_plain(const char *msg) { fprintf(stderr, "[gptps] %s\n", msg); }   /* as the core does */
+
+void gptps_tui_log_sink(gptps_log_level lvl, const char *msg, void *user_data)
+{
+    (void)lvl; (void)user_data;
+    if (!msg) return;
+    if (sc_get(&sink_pid) != sink_self()) { sink_plain(msg); return; }
+    sink_lock();
+    if (!sink_tui) { sink_unlock(); sink_plain(msg); return; }      /* it ended meanwhile */
+    snprintf(sink_msg[sink_n % TUI_LOG_KEEP], TUI_LOG_LEN, "%s", msg);
+    ++sink_n;
+    if (sink_direct) sink_plain(msg);
+    gptps_tui_wake(sink_tui);                                     /* takes no lock */
+    sink_unlock();
+}
+
+static void sink_begin(gptps_tui *t)
+{
+    sink_lock();
+    if (!sink_tui) {
+        sink_tui = t; sink_n = sink_seen = 0; sink_direct = !fd_is_tty(stderr);
+        sc_set(&sink_pid, sink_self());
+    }
+    sink_unlock();
+}
+
+/* The newest message not shown yet, as a toast - after the one on show has faded, so that
+ * a WARN does not take away the answer to a key. 1: there is a new toast to paint. */
+static int sink_show(gptps_tui *t)
+{
+    char m[TUI_LOG_LEN];
+    unsigned long fresh = 0;
+    if (status_live(t->status, t->status_ms, TUI_NOW_MS())) return 0;
+    sink_lock();
+    if (sink_tui == t && (fresh = sink_n - sink_seen) != 0) {
+        memcpy(m, sink_msg[(sink_n - 1) % TUI_LOG_KEEP], sizeof m);
+        sink_seen = sink_n;
+    }
+    sink_unlock();
+    if (!fresh) return 0;
+    if (fresh > 1) toast(t, "log (+%lu more): %s", fresh - 1, m);
+    else           toast(t, "log: %s", m);
+    return 1;
+}
+
+/* The terminal is the shell's again: what was kept goes to stderr after all. */
+static void sink_end(gptps_tui *t)
+{
+    unsigned long i;
+    sink_lock();
+    if (sink_tui == t) {
+        sc_set(&sink_pid, 0);
+        sink_tui = NULL;
+        if (!sink_direct) {
+            i = sink_n > TUI_LOG_KEEP ? sink_n - TUI_LOG_KEEP : 0;
+            if (i) fprintf(stderr, "[gptps] (%lu earlier messages came while the dashboard ran and were not kept)\n", i);
+            for (; i < sink_n; ++i) sink_plain(sink_msg[i % TUI_LOG_KEEP]);
+        }
+    }
+    sink_unlock();
+}
+
 /* The first frame's prefix: the alternate screen (1049: the shell's screen and its
  * scrollback are kept aside and come back at quit), the cursor hidden, the screen cleared.
  * On the main screen (1.15.1 and before) the frames went into the terminal's scrollback:
@@ -6046,6 +6132,7 @@ void gptps_tui_run(gptps_tui *t)
                   "an event); it wakes every refresh_ms to look for changes instead of only when there is one");
     }
     mu_lock(&t->mu); t->run_on = 1; mu_unlock(&t->mu);   /* ARM: a view while it runs, idle or not */
+    sink_begin(t);
     term_enable(t);
     sig_arm(t);                         /* a Ctrl-C gives the terminal back first */
     for (;;) {
@@ -6062,6 +6149,7 @@ void gptps_tui_run(gptps_tui *t)
         }
         now = TUI_NOW_MS();
         if (sc_get(&t->wake_req)) { sc_set(&t->wake_req, 0); resized |= 2; }   /* gptps_tui_wake: look again */
+        if (sink_show(t)) kp = 1;
         paint = first || kp || resized;
         if (!paint && md != GPTPS_TUI_PAUSED && now >= last + rms) {
             /* CONTINUOUS: the generation skip - the dashboard pane's state, clock and toast
@@ -6162,6 +6250,7 @@ void gptps_tui_run(gptps_tui *t)
         term_write(t->cfg.out, show, sizeof show - 1);
     }
     term_restore(t);
+    sink_end(t);
     if (have_wake) wake_close(t, rfd);
     mu_lock(&t->mu);
     t->frame_bytes = 0; t->waiting = 0;
