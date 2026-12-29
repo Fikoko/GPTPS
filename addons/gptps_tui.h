@@ -1060,6 +1060,23 @@ void gptps_tui_snapshot(gptps_tui *t);
  * call's duration only, by one live loop at a time. */
 void gptps_tui_run(gptps_tui *t);
 
+/* A log sink that keeps the library's WARNs off the live dashboard (1.18). By default they
+ * go to stderr, so on the same terminal they land in the middle of the frame. Set it once,
+ * before gptps_open:
+ *
+ *   gptps_set_log_sink(gptps_tui_log_sink, NULL);
+ *
+ * While gptps_tui_run runs, a message is shown as the dashboard's status line, for a few
+ * seconds and cut to the width; the last 16 (up to 511 bytes each) are written to stderr
+ * in full when the loop returns. When stderr is not a terminal (2>log) each is written
+ * there at once as well. With no live loop it does what the default does. It is for you
+ * to set, because the sink is the process's: the dashboard does not take it over by
+ * itself. Safe from any thread; one live loop at a time keeps the log (a second one's
+ * terminal is not protected). Not covered: what your program, or a job that inherits
+ * stderr, writes there itself. A process ended by a signal while the loop runs does not
+ * write the kept messages. */
+void gptps_tui_log_sink(gptps_log_level lvl, const char *msg, void *user_data);
+
 /* Restore the terminal and free. Call AFTER gptps_shutdown(e). */
 void gptps_tui_close(gptps_tui *t);
 

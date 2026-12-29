@@ -18,7 +18,9 @@
  *      size was set does not;
  *   7) and the live loop does grow it: a 60-row pty, more work submitted with its hotkey;
  *   8) (1.17) PROBLEMS still takes its half when ACTIVITY filled the screen first (no pty):
- *      a burst then loses nothing it has room for; host-set sizes and the budget hold.
+ *      a burst then loses nothing it has room for; host-set sizes and the budget hold;
+ *   9) (1.18) gptps_tui_log_sink: a WARN during the live loop is a status line and reaches
+ *      stderr after the terminal is given back - at once too when stderr is a file.
  *
  * The add-on is compiled in, as in test_tui_fit, so its statics are in reach.
  */
@@ -165,7 +167,16 @@ static pid_t fork_clean(void)
 }
 
 /* ---- the dashboard, as a child runs it ------------------------------------------- */
-static gptps_status quick(gptps_ctx *ctx, void *ud) { (void)ctx; (void)ud; return GPTPS_OK; }
+static int  g_warns;             /* case 9: a run of the task logs this many WARNs */
+static char g_errfile[64];       /* case 9: stderr goes to this file ("": to the terminal) */
+static gptps_status quick(gptps_ctx *ctx, void *ud)
+{
+    int i;
+    char m[64];
+    (void)ud;
+    for (i = 1; i <= g_warns; ++i) { snprintf(m, sizeof m, "disk nearly full %d.", i); gptps_log(ctx, GPTPS_LOG_WARN, m); }
+    return GPTPS_OK;
+}
 
 static volatile sig_atomic_t host_got;
 static void host_on_int(int s) { (void)s; host_got = 1; }
@@ -181,6 +192,11 @@ static void child_dashboard(int host_handler)
     gptps_handle h;
     int i;
     if (host_handler) signal(SIGINT, host_on_int);
+    if (g_errfile[0]) {              /* unbuffered, as stderr is under 2>file */
+        if (!freopen(g_errfile, "w", stderr)) _exit(93);
+        setvbuf(stderr, NULL, _IONBF, 0);
+    }
+    if (g_warns) gptps_set_log_sink(gptps_tui_log_sink, NULL);
     if (gptps_open(NULL, &e) != GPTPS_OK) _exit(91);
     memset(&d, 0, sizeof d);
     d.struct_size = sizeof d; d.name = "quick"; d.run = quick; d.exec = GPTPS_EXEC_INPROC;
@@ -193,8 +209,9 @@ static void child_dashboard(int host_handler)
     t = gptps_tui_install(e, &c);
     if (!t) _exit(92);
     gptps_tui_add_task(t, "quick", "Quick", 'w', NULL, 0);
-    for (i = 0; i < 4; ++i) gptps_submit(e, "quick", NULL, 0, &h);
+    if (!g_warns) for (i = 0; i < 4; ++i) gptps_submit(e, "quick", NULL, 0, &h);
     gptps_tui_run(t);
+    if (g_warns) gptps_log(NULL, GPTPS_LOG_WARN, "after the loop");
     {   /* after the run, on the main screen: what the ACTIVITY journal holds (case 7) */
         gptps_tui_health_info hi;
         memset(&hi, 0, sizeof hi); hi.struct_size = sizeof hi;
@@ -554,6 +571,50 @@ static void test_problems_share(void)
     gptps_shutdown(e); gptps_tui_close(t);
 }
 
+/* 9) `n` WARNs from a worker thread while the loop runs, then quit. */
+static void test_log_sink(int n, int to_file)
+{
+    term tm;
+    pid_t pid;
+    int st = 0, i;
+    const char *lv, *p;
+    char want[64], file[4096] = "";
+    g_warns = n;
+    if (to_file) snprintf(g_errfile, sizeof g_errfile, "test_tui_term_%ld.err", (long)getpid());
+    pid = start_dashboard(&tm, 0);
+    if (pid > 0) {
+        CHECK(write(tm.master, "w", 1) == 1);                    /* submit it: the hotkey */
+        snprintf(want, sizeof want, "disk nearly full %d.", n);
+        CHECK(term_pump(&tm, 5000, want, 0));                    /* the newest, on the dashboard */
+        if (n > 1) CHECK(term_pump(&tm, 1, "log (+", 0));
+        else       CHECK(term_pump(&tm, 1, "log: disk", 0));
+        CHECK(write(tm.master, "q", 1) == 1);
+        CHECK(wait_for(&tm, pid, 5000, &st) && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        check_given_back(&tm);
+        lv = last_of(&tm, LEAVE);
+        p = strstr(tm.out, "[gptps]");
+        if (to_file) {
+            FILE *f = fopen(g_errfile, "r");
+            CHECK(p == NULL && f != NULL);
+            if (f) { file[fread(file, 1, sizeof file - 1, f)] = 0; fclose(f); }
+            p = file;
+        } else CHECK(p != NULL && lv != NULL && p > lv);         /* never into the frame */
+        for (i = 1; p && i <= n; ++i) {                          /* each once, in order, the last 16 */
+            const char *q;
+            snprintf(want, sizeof want, "[gptps] disk nearly full %d.", i);
+            q = strstr(p, want);
+            if (!to_file && i <= n - 16) { CHECK(q == NULL); continue; }
+            CHECK(q != NULL);
+            if (q) { p = q + 1; CHECK(strstr(p, want) == NULL); }
+        }
+        if (!to_file && n > 16) CHECK(strstr(lv, "[gptps] (4 earlier messages") != NULL);
+        CHECK(p && strstr(p, "[gptps] after the loop") != NULL);  /* the default again */
+    }
+    term_close(&tm);
+    if (to_file) remove(g_errfile);
+    g_warns = 0; g_errfile[0] = 0;
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -565,6 +626,9 @@ int main(void)
     test_host_handler();
     test_suspend();
     test_live_grow();
+    test_log_sink(1, 0);
+    test_log_sink(20, 0);
+    test_log_sink(3, 1);
     if (fails) { printf("test_tui_term: %d FAILED\n", fails); return 1; }
     printf("test_tui_term: all passed\n");
     return 0;

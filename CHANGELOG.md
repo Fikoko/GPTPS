@@ -14,6 +14,16 @@ the release version and is documented in `include/gptps.h`.
   their limits. Otherwise it calls your `safe_state` function once and stops kicking, so
   the hardware resets the machine. It takes no engine lock, so a frozen engine cannot stop
   it. New example `safe_state`. No core change; the ABI stays 2.12.
+- **The library's warnings can stay off the live dashboard.** Call
+  `gptps_set_log_sink(gptps_tui_log_sink, NULL)` before `gptps_open`: while the dashboard
+  runs a warning is shown on its status line, and the last 16 are written to stderr when it
+  ends. Without the call they still go to stderr, across the frame.
+
+### Fixed
+
+- **The dashboard's delete question keeps its answers on a short terminal.** The keys
+  (`[y]`, `[x]`, `[n]`) and the type's name are now in the bottom line, which is never cut
+  off, as they already were for a held type.
 
 ## [1.17.0] - 2026-12-25
 

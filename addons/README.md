@@ -1532,6 +1532,12 @@ gptps_shutdown(engine);
 gptps_tui_close(ui);
 ```
 
+**Warnings off the frame** (1.18). The library writes its WARNs to stderr, which on the same
+terminal is the middle of the frame. `gptps_set_log_sink(gptps_tui_log_sink, NULL)`, once
+before `gptps_open`, shows them on the status line while the live loop runs and writes the
+last 16 to stderr when it returns. It covers the library's messages, not what your program or
+a job prints itself.
+
 See [`examples/dashboard.c`](../examples/dashboard.c) for a runnable demo.
 
 ## wasm_exec — run WebAssembly modules as tasks (bring-your-own-runtime)

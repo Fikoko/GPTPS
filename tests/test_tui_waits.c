@@ -321,6 +321,25 @@ static void test_hold(void)
     gptps_tui_press(t, 'a'); render(t); gptps_tui_press(t, 'a');
     CHECK(has(t, "resumed bb"));
 
+    /* 1.18: the question for a type not held names its answers, and the type, at every size */
+    gptps_tui_press(t, 'd');
+    CHECK(has(t, "Delete 'bb'?  0 queued, 0 in-flight.") && has(t, "keys: [y] remove bb (pause+drain)  [x] cancel-force  [n] no"));
+    {
+        int w, h;
+        for (w = 20; w <= 130; ++w)
+            for (h = 5; h <= 40; ++h) {
+                const char *k;
+                t->cols = w; t->rows = h;
+                render(t);
+                k = strstr(frame, "keys: [y] remove bb");
+                if (!k || (h >= 14 && (!strstr(k, "[x]") || !strstr(k, "[n]") || !strstr(frame, "Delete 'bb'?"))))
+                    { CHECK(!"the prompt says its answers"); printf("%dx%d\n%s\n", w, h, frame); }
+            }
+        t->cols = 100; t->rows = 50; render(t);
+    }
+    gptps_tui_press(t, 'n');
+    CHECK(has(t, "delete cancelled") && has(t, "d delete"));
+
     /* deleting it while held with work: the hold is lifted, the work runs, then it goes */
     CHECK(gptps_set_task_dispatch_paused(e, "bb", 1) == GPTPS_OK);
     gptps_submit(e, "bb", NULL, 0, NULL); gptps_submit(e, "bb", NULL, 0, NULL);
