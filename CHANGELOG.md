@@ -7,6 +7,12 @@ the release version and is documented in `include/gptps.h`.
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-29
+
+A new add-on, `gptps_failsafe`, feeds a hardware watchdog only while the critical work gets
+done, and calls your safe-state function once when it does not. Two dashboard fixes. No
+core change: the ABI stays 2.12, and nothing asks for a change in an existing host.
+
 ### Added
 
 - **`gptps_failsafe`, a new add-on for a hardware watchdog.** It kicks the hardware only
