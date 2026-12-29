@@ -1157,6 +1157,14 @@ add_test(NAME watchdog COMMAND test_watchdog)
 set_tests_properties(watchdog PROPERTIES TIMEOUT 60)
 endif()
 
+if(TARGET gptps_failsafe)
+add_executable(test_failsafe tests/test_failsafe.c) # hardware watchdog kicks and the safe state; compiles the add-on in
+target_include_directories(test_failsafe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(test_failsafe PRIVATE gptps)
+add_test(NAME failsafe COMMAND test_failsafe)
+set_tests_properties(failsafe PROPERTIES TIMEOUT 60)
+endif()
+
 # gptps_timer: interval and cron schedules. timer is deterministic (MANUAL engine, the
 # timer's injectable clocks); timer_perf is its complexity gate (an idle tick is O(1)
 # in the number of schedules); timer_threaded drives it with its own thread on the
@@ -2069,6 +2077,16 @@ target_include_directories(example_stuck_job
 target_link_libraries(example_stuck_job PRIVATE gptps_watchdog)
 add_test(NAME example_stuck_job COMMAND example_stuck_job)
 set_tests_properties(example_stuck_job PROPERTIES TIMEOUT 20)
+endif()
+
+# a (simulated) hardware watchdog kicked only while the control job finishes
+if(TARGET gptps_failsafe)
+add_executable(example_safe_state examples/safe_state.c)
+target_include_directories(example_safe_state
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/addons)
+target_link_libraries(example_safe_state PRIVATE gptps_failsafe)
+add_test(NAME example_safe_state COMMAND example_safe_state)
+set_tests_properties(example_safe_state PROPERTIES TIMEOUT 20)
 endif()
 
 endif() # GPTPS_BUILD_EXAMPLES

@@ -187,6 +187,7 @@ install, or grows them only outside the event path, as its header states.
 | ledger: event, get | handle -> state | O(1) expected | O(1) | optimal |
 | ledger: find, cancel_where | predicate search | O(m) | Ω(m) for an arbitrary predicate | optimal |
 | watchdog: beat / tick | stop silent runs | beat O(1) expected; tick O(runs watched) | O(log runs) per tick with a deadline heap | constant-factor: runs watched are bounded by `capacity`, set at install |
+| failsafe: beat / poll | kick while the critical work finishes | beat O(1); FINISHED and poll O(checks); no lock | O(1) per event with a name index | constant-factor: checks are bounded by `capacity`, set at install |
 | timer: tick, add, remove | interval and cron releases | heap by next decision time: idle tick O(1), due O(log S_t), add and remove O(log S_t) for S_t schedules; a change of `timer.lead_ms` O(S_t) | the same | optimal |
 | ring: push | intake from an ISR or a real-time thread | wait-free: one acquire load, one copy, one release store; no lock, no allocation | O(1) wait-free | optimal (SPSC lanes; [no CAS](#the-hal-needs-no-compare-and-swap)) |
 | ring: drain | move records into the engine | O(records) submits, starting from a rotating lane | the same | optimal |

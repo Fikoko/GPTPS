@@ -38,6 +38,7 @@ calling everything an add-on.
 | `balance` | *composition* | observer (on each shard) — routes above `pool` | all | `gptps::balance` | `gptps-balance` |
 | `dedup` | module | observer + settings | all | `gptps::dedup` | `gptps-dedup` |
 | `durable_queue` | module | observer | all | `gptps::durable_queue` | `gptps-durable_queue` |
+| `failsafe` | module | observer + its own thread (optional) | all | `gptps::failsafe` | `gptps-failsafe` |
 | `gpu_quota` | module | *(named resources)* | all | `gptps::gpu_quota` | `gptps-gpu_quota` |
 | `gpu_quota_plugin` | **plug-in** | *(named resources + settings)* | all | *(MODULE, `.so`)* | — |
 | `keyed` | module | constraint + observer + settings | all | `gptps::keyed` | `gptps-keyed` |
@@ -1606,6 +1607,45 @@ No core change. Tested by `test_watchdog` (MANUAL host ticks on pending attempts
 spare / requeue, capacity, and the THREADED ticking thread).
 
 Example: [`examples/stuck_job.c`](../examples/stuck_job.c) - a silent download is stopped, a slow import is not.
+
+## failsafe — a hardware watchdog that knows the work is done
+
+`gptps_failsafe.c` / `gptps_failsafe.h`. A hardware watchdog resets the machine unless
+software kicks it in time. This add-on kicks only while every check passes. At the first
+that does not it **trips**: it never kicks again and calls your `safe_state` function once
+(outputs off); the hardware then resets the machine. You supply `kick` and `safe_state`,
+usually a line or two each. (`watchdog` above is another thing: it stops one silent run
+and the program goes on.)
+
+- **Checks:** a task type must *finish* at least every `max_gap_ms`
+  (`gptps_failsafe_watch_task`; a run that fails does not count), a checkpoint must be
+  beaten that often (`gptps_failsafe_add_checkpoint` / `gptps_failsafe_beat`), and your
+  code may trip it (`gptps_failsafe_trip`). What you do not name is not checked. Holding or
+  pausing a watched type, from the dashboard too, trips.
+- **Independent of the engine:** once started it takes no lock and does not call the
+  engine, so an engine frozen in a hook still ends in `safe_state`.
+- **Driven by a thread or by you:** `period_ms > 0`, or `gptps_failsafe_poll` from one
+  thread. Polled by the loop that runs the bodies, a hung body means a reset without
+  `safe_state`.
+- **No settings, on purpose:** the limits cannot be changed once it has started.
+- **Limits:** it shares the program's memory, so it is no isolation; outputs must be safe
+  across a reset too. A building block, not a [safety certification](../docs/SAFETY.md).
+- **Ordering:** `gptps_failsafe_start()` after the tasks are registered,
+  `gptps_failsafe_stop()` before `gptps_shutdown()`, `gptps_failsafe_close()` after.
+
+```c
+gptps_failsafe_config c = {0};
+c.kick = kick; c.safe_state = outputs_off; c.period_ms = 100;
+gptps_failsafe_install(engine, &c, &fs);
+gptps_failsafe_watch_task(fs, "control", 250);      /* finishes every 250 ms or less */
+gptps_failsafe_start(fs);
+/* ... */
+gptps_failsafe_stop(fs); gptps_shutdown(engine); gptps_failsafe_close(fs);
+```
+
+No core change. Tested by `test_failsafe` with simulated hardware, not on a real board.
+
+Example: [`examples/safe_state.c`](../examples/safe_state.c) - a broken sensor switches a heater off.
 
 ## xport — scale OUT by composition (POSIX)
 

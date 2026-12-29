@@ -47,6 +47,7 @@ balance|gptps_balance.c|gptps_balance.h|late-binding load balancer above pool (n
 dedup|gptps_dedup.c|gptps_dedup.h|coalescing submit: one item per key, plus a recent window
 durable_queue|gptps_durable_queue.c|gptps_durable_queue.h|crash-durable submission journal
 gpu_quota|gptps_gpu_quota.c|gptps_gpu_quota.h|named-resource admission quota
+failsafe|gptps_failsafe.c|gptps_failsafe.h|kick a hardware watchdog only while critical work finishes; safe state once when not
 keyed|gptps_keyed.c|gptps_keyed.h|per-key concurrency limits and per-key ordered strands
 orch|gptps_orch.c|gptps_orch.h|run-after / fan-in orchestration
 pool|gptps_pool.c|gptps_pool.h|N-shard engine router (scale-up)

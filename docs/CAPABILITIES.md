@@ -116,6 +116,7 @@ are still open and are listed under [Not done](#not-done-and-why).
 | Queue-wait limit (schedule-to-start) | add-on `sched` | `gptps_sched_shed_late`, or a constraint comparing `deadline_ms` with `now_ms` |
 | Total budget across retries | recipe | [recipe](#a-total-time-budget-across-retries) |
 | Inactivity / heartbeat timeout | add-on `watchdog` | every `gptps_progress` report, and every `gptps_watchdog_beat`, is a beat; a run silent for its stale interval is cancelled or requeued |
+| Hardware watchdog and safe state | add-on `failsafe` | kicks the hardware only while watched types finish and checkpoints beat in time; otherwise one `safe_state` call and no more kicks |
 | Recurring: interval and cron | add-on `timer` | `gptps_timer_add_interval` (drift-free `t0 + k·P`), `gptps_timer_add_cron` (UTC plus a fixed offset), misfire and overlap policies, submitted ahead with `GPTPS_SUBMIT_NOT_BEFORE` |
 | Durable delayed start | add-on `durable_queue` | the start time is journaled on the wall clock; recovery waits for whatever remains of it |
 | Snooze / self-reschedule without spending an attempt | core (2.12) | the body returns `gptps_snooze(ctx, ms)` |

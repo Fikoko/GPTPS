@@ -222,6 +222,8 @@ jobs:
             dist/gptps_dedup.h
             dist/gptps_durable_queue.c
             dist/gptps_durable_queue.h
+            dist/gptps_failsafe.c
+            dist/gptps_failsafe.h
             dist/gptps_gpu_quota.c
             dist/gptps_gpu_quota.h
             dist/gptps_keyed.c
