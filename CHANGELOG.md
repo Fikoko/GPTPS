@@ -7,6 +7,14 @@ the release version and is documented in `include/gptps.h`.
 
 ## [Unreleased]
 
+### Added
+
+- **`gptps_failsafe`, a new add-on for a hardware watchdog.** It kicks the hardware only
+  while the task types you name finish, and the checkpoints you add are beaten, within
+  their limits. Otherwise it calls your `safe_state` function once and stops kicking, so
+  the hardware resets the machine. It takes no engine lock, so a frozen engine cannot stop
+  it. New example `safe_state`. No core change; the ABI stays 2.12.
+
 ## [1.17.0] - 2026-12-25
 
 The 1.16 features made visible and adjustable. The dashboard shows progress and why work

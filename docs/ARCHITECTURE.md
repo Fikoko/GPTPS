@@ -517,7 +517,8 @@ status or attempt: never, or after a wait that may grow exponentially with jitte
 concurrency limits and per-key ordered strands),
 `gptps_ledger.c` (observer seam → a bounded handle → state table: lookup, predicate
 search, bulk cancel), `gptps_watchdog.c` (observer seam + its own thread → runs that
-stop beating are cancelled or requeued), `gptps_ratelimit.c` (observer + constraint
+stop beating are cancelled or requeued), `gptps_failsafe.c` (observer seam + its own
+thread or host polls → a hardware watchdog is kicked only while critical work finishes), `gptps_ratelimit.c` (observer + constraint
 seams + settings → token-bucket rate limits per task, tag, key or engine),
 `gptps_timer.c` (observer seam + its own thread or host ticks + `GPTPS_SUBMIT_NOT_BEFORE` →
 interval and cron schedules), `gptps_ring.c` (no seam: lock-free single-producer lanes

@@ -142,8 +142,9 @@ More in [`examples/`](examples/): `external_program` (run any binary as a task),
 One problem each: `async_reply` (wait for a reply without holding a worker), `coalesced_sync`
 (many changes, one sync per customer), `tenant_limits` (a fair share per tenant, ordered
 commands per device), `cancel_batch` (a job table, cancel by batch), `api_rate_limit` (a rate
-the operator can change), `recurring_jobs` (interval and cron schedules), and `stuck_job`
-(stop a hung job, not a slow one).
+the operator can change), `recurring_jobs` (interval and cron schedules), `stuck_job`
+(stop a hung job, not a slow one), and `safe_state` (a hardware watchdog kicked only while
+the control job finishes).
 
 **4. Embed it in your own program.** Generate the amalgamation — two files for the core, plus
 a self-contained `.c`/`.h` pair for each add-on you ask for, and no build system — drop the
@@ -1114,6 +1115,7 @@ gptps/
 │   ├── gptps_ratelimit.c  token-bucket rate limits at admission, per task / tag / key / engine
 │   ├── gptps_ledger.c   bounded handle -> state table: lookup, predicate search, bulk cancel
 │   ├── gptps_watchdog.c heartbeats: cancel or requeue runs that stopped beating
+│   ├── gptps_failsafe.c  hardware watchdog: kick only while critical work finishes, else the safe state
 │   ├── gptps_await.c    blocking wait(handle);  gptps_orch.c  run-after / fan-in dependencies
 │   ├── gptps_dedup.c    one item per key: coalescing submit (string or tag key) + a recent window
 │   ├── gptps_durable_queue.c  crash-durable journal;  gptps_gpu_quota.c  named-resource quota
@@ -1126,7 +1128,7 @@ gptps/
 ├── examples/            ← runnable examples (demo, config_file, task_control, success_gate, item_ledger,
 │                          external_program, dashboard, embedded, wasm_program, bench_pool, bench_balance,
 │                          stats_log, edge_ai/, async_reply, coalesced_sync, tenant_limits,
-│                          cancel_batch, api_rate_limit, recurring_jobs, stuck_job)
+│                          cancel_batch, api_rate_limit, recurring_jobs, stuck_job, safe_state)
 ├── gptps.example.toml   ← annotated sample config file
 ├── docs/
 │   ├── ARCHITECTURE.md  how it works inside
@@ -1192,8 +1194,8 @@ Each add-on is its own installable library (`gptps::pool`, …) with a header, a
 and an amalgamation pair, so you can take a subset without cloning.
 
 At a glance: **76** public functions · **ABI 2.12** (append-only; 2.0 was the first
-and, by design, the last breaking change) · **22** add-on modules + 1 example binary
-plug-in · **185** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
+and, by design, the last breaking change) · **23** add-on modules + 1 example binary
+plug-in · **187** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
 matrix), every one required to pass - and a release tag publishes nothing until all of
 them have passed at that tag (`release.yml` runs `ci.yml` as its gate).
 
