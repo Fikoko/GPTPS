@@ -7,6 +7,11 @@ the release version and is documented in `include/gptps.h`.
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-30
+
+Dashboard fixes: a key press no longer erases the log. No core change: the ABI stays 2.12,
+and nothing asks for a change in an existing host.
+
 ### Fixed
 
 - **The dashboard's `m` key no longer erases RECENT and the TASKS counts.** It now changes

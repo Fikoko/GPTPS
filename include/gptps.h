@@ -139,8 +139,8 @@ extern "C" {
  * between minors is spent; ABI 2.0 (see above) was the last use of it. */
 #define GPTPS_VERSION_MAJOR 1
 #define GPTPS_VERSION_MINOR 18
-#define GPTPS_VERSION_PATCH 0
-#define GPTPS_VERSION_STRING "1.18.0"
+#define GPTPS_VERSION_PATCH 1
+#define GPTPS_VERSION_STRING "1.18.1"
 
 /* --- export / visibility ------------------------------------------------- */
 /* Default build is a STATIC library, so GPTPS_API is undecorated. Define
