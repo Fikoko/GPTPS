@@ -267,6 +267,41 @@ a shutdown ends, so a lower one spreads a burst over more passes, and more lock 
 trips; no outcome and no order changes. `freestanding/build.sh` builds the demo with a
 cap of 8 to keep that path exercised.
 
+## No file system
+
+A device that cannot open a config file takes the same settings as a C header. Tune on a
+PC - by hand, or with the dashboard, whose `w` key saves into the file - then:
+
+```sh
+gptps_config_header gptps.toml tuned.h     # built with the tests; tools/gptps_config_header.c
+```
+
+```c
+#include "tuned.h"
+
+gptps_config cfg;
+const char *key;
+gptps_tuned_config(&cfg);                  /* limits and bounded mode; clears cfg first */
+cfg.mode = GPTPS_RUN_MANUAL;
+gptps_open_ex(&cfg, &e);
+/* ... register every task, install every add-on ... */
+if (gptps_tuned_apply(e, &key) != GPTPS_OK) { /* key: the first one that failed */ }
+/* ... the first submit comes after this ... */
+```
+
+- The tool opens the file with a real engine first, so a file `gptps_open` would refuse
+  makes no header, and says why. The keys of an add-on or of your own settings are
+  checked on the device, by whoever defines them.
+- `gptps_tuned_apply` applies all it can and returns the first failure.
+  `GPTPS_E_NOTFOUND` is a key nothing on the device defines: a task that is not
+  registered, an add-on that is not installed.
+- It sets what is there when it is called: a task registered later keeps the values its
+  code gives it, where a file would still apply.
+- The `[tui]` keys are left out (`--keep-tui` keeps them), and a file with an `addons`
+  list is refused: those are shared libraries. `--name` changes `gptps_tuned`.
+- A limit left at 0 (auto) is worked out by the device's HAL. The PC is not the device:
+  set memory and worker limits for the device, and measure timeouts on it.
+
 ## Running it
 
 - **The stock backends.** CTest runs `hal_conformance` and `hal_conformance_dl` in

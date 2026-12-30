@@ -7,10 +7,20 @@ the release version and is documented in `include/gptps.h`.
 
 ## [Unreleased]
 
-## [1.18.1] - 2026-12-30
+## [1.19.0] - 2026-12-30
 
-Dashboard fixes: a key press no longer erases the log. No core change: the ABI stays 2.12,
-and nothing asks for a change in an existing host.
+Tune on a PC, ship to a device with no files: a new tool turns a config file into a C
+header. Also two dashboard fixes: a key press no longer erases the log. No core change:
+the ABI stays 2.12, and nothing asks for a change in an existing host. (1.18.1 was
+prepared but never published; its fixes are here.)
+
+### Added
+
+- **`tools/gptps_config_header`, a config file as a C header.** Tune with the dashboard and
+  save with `w`, run the tool on the file, and compile the header into the program of a
+  device that has no file system. The file is checked by a real engine first, so one
+  `gptps_open` would refuse makes no header. The dashboard's own `[tui]` keys are left out.
+  How to use it: [docs/HAL.md](docs/HAL.md#no-file-system).
 
 ### Fixed
 
