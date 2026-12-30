@@ -82,9 +82,12 @@ typedef struct gptps_tui gptps_tui;
  * Values are never renumbered (1.3.0 did once): the released DEFAULT..FULL keep theirs,
  * and the tiers 1.10 had no name for are appended. tui.kpi reads back the released name
  * where a tier has one ("minimal", "normal"); "count" and "activity" are accepted when
- * written. The 'm' key steps UP the ladder, MINIMAL -> GAUGE -> ... -> FULL, and wraps
- * to MINIMAL - never into OFF, so a stray keypress cannot blind the dashboard (from OFF
- * it goes to MINIMAL). */
+ * written. The 'm' key steps what the dashboard SHOWS up the ladder, MINIMAL -> GAUGE ->
+ * ... -> FULL, and wraps to MINIMAL - never into OFF, so a stray keypress cannot blind the
+ * dashboard (from OFF it goes to MINIMAL). Below the tier that runs it changes the view
+ * only (1.18.1; before, it freed the RECENT journals and the TASKS counts): the kpi: line
+ * says "kpi:minimal (collecting full)", and stepping back up shows everything again. Above
+ * it, it raises the tier. To collect less, set tui.kpi or call gptps_tui_set_kpi. */
 typedef enum {
     GPTPS_TUI_KPI_DEFAULT = 0, /* = FULL (sensible zero-init default) */
     /* Installed but OFF the event path: the observer returns before it takes the
@@ -529,7 +532,7 @@ size_t gptps_tui_render(gptps_tui *t, char *buf, size_t cap);
  * refuses the submit - the type is paused or unknown, the queue is full, a constraint
  * denies it - the toast says why and it returns 0); 'q'/ESC
  * requests quit (returns -1); 'k'/'j' scroll the log (returns 2); 'm' steps the
- * KPI tier up (FULL wraps to MINIMAL; never into OFF), 'u' restores the requested tier after a
+ * KPI tier shown up (FULL wraps to MINIMAL; never into OFF; it never collects less), 'u' restores the requested tier after a
  * degrade (see ADAPT at gptps_tui_health) and 'p' toggles pause (returns 3, "reconfigured"); 's' opens the
  * settings editor and '?' toggles the help overlay (returns 4, "UI"); in the help
  * overlay 'k'/'j' (the arrows) scroll it when the terminal is too short for all of it
@@ -842,8 +845,8 @@ gptps_status gptps_tui_health(gptps_tui *t, gptps_tui_health_info *out);
  * health.shed_pressure has the last step's). STICKY: nothing is restored when the pressure
  * goes. It is cleared only by an operator. The request is built again (and the pane interval
  * back to pane_refresh_ms) by gptps_tui_set_kpi (any level, the same one too), a tui.kpi
- * write, the 'u' key, gptps_tui_set_adapt or a tui.adapt write; the 'm' key clears it too,
- * but steps up one tier from what RUNS (FULL degraded to PROBLEMS, then 'm': TASKS). */
+ * write, the 'u' key, gptps_tui_set_adapt or a tui.adapt write; the 'm' key clears it too
+ * when it steps above what RUNS (FULL degraded to PROBLEMS, then 'm': TASKS). */
 gptps_status gptps_tui_set_adapt(gptps_tui *t, gptps_tui_adapt mode);   /* DEFAULT => REPORT; else
                                    * GPTPS_E_INVAL. Clears what DEGRADE shed (above) */
 /* The estimated-cost budget, in percent of one core: 1..100 (else GPTPS_E_INVAL). Also

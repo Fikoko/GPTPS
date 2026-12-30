@@ -778,10 +778,10 @@ that scrolled away between two frames.
 - **Live metrics:** throughput, pending and in-flight gauges (exact at `latency` and `full`, or `>=` while only a lower bound; marked `~`
   below), cumulative counts, failures kept apart from the lifecycle flood in the RECENT log (with an exact count of what scrolled away unseen), and a per-task
   table (runs / ok / fail / dead / drop / success-rate / average latency).
-- **Interactive:** hotkeys submit tasks; `k`/`j` scroll the event log; `m` dials the
-  dashboard's own CPU/RAM cost live, one tier up the ladder a press (minimal, gauge,
-  problems, tasks, normal, latency, full, then minimal again; `off` is set, never
-  stepped into); `u` undoes a degrade (below); `p` pauses; `s` opens the live
+- **Interactive:** hotkeys submit tasks; `k`/`j` scroll the event log; `m` steps how
+  much is shown, one tier up the ladder a press (minimal, gauge, problems, tasks, normal,
+  latency, full, then minimal again; never `off`) and keeps what was collected - the
+  `tui.kpi` setting dials the dashboard's own CPU/RAM cost; `u` undoes a degrade (below); `p` pauses; `s` opens the live
   **settings editor**, which explains the selected setting, says why it refuses a value,
   and saves your changes into the config file in place (`w`); `?` shows a help overlay of
   every key.

@@ -786,7 +786,7 @@ typedef struct { gptps_handle h; int row, why; } tui_look;
 typedef struct { uint64_t ms, fin; } tui_rs;   /* a done/s snapshot: when, and the finished count */
 typedef struct {
     /* header */
-    int      tier, kpi, mode, color, uni, W, R, clock, rate_state;   /* rate_state: 0 "-", 1 a rate, 2 "n/a" */
+    int      kpi, kpi_run, mode, color, uni, W, R, clock, rate_state;   /* rate_state: 0 "-", 1 a rate, 2 "n/a" */
     uint32_t refresh;
     uint64_t up_ms;
     double   rate;
@@ -808,7 +808,7 @@ typedef struct {
     tui_note notes[TUI_NOTES];
     /* RECENT */
     uint64_t keep_ms;
-    int      has_rec, act_on, scroll, nrec;
+    int      has_rec, act_on, scroll, nrec;   /* has_rec: 2 when its log started empty within the keep time */
     uint64_t frame_unseen, rec_t0;     /* rec_t0: install time, RECENT's 0 */
     int      toast_on;
     char     status[320];
@@ -950,7 +950,10 @@ struct gptps_tui {
     /* FULL: the percentile histograms, TUI_HIST_B buckets per TASKS row (NULL below) */
     uint64_t        *hist;
     uint64_t         cancel;        /* FAILED with GPTPS_E_CANCELLED (also in fail and term) */
-    int              tier;          /* TUI_T_*: the tier of `kpi` */
+    short            tier;          /* TUI_T_*: the tier of `kpi` */
+    short            shown;         /* 'm': the tier the dashboard SHOWS while below `tier` (0: all that runs);
+                                     * nothing is freed for it. tui.kpi / gptps_tui_set_kpi clear it */
+    uint32_t         rec_s;         /* when a RECENT journal last started empty: seconds after start_ms, + 1 (0: at install) */
     /* The handle table (LATENCY and up; NULL below): tab_mask + 1 slots, open addressing keyed by
      * the handle (murmur finalizer, linear probing, backward-shift delete), never more
      * than lat_cap live entries plus the markers the orphan FIFO bounds. tab_n slots are
@@ -2861,7 +2864,7 @@ static const tui_help TUI_HELP[] = {
     { 'K', "s", "open the settings editor" },
     { 'K', "t", "open the task manager" },
     { 'K', "l", "open the dead-letter view" },
-    { 'K', "m", "KPI tier up: minimal gauge problems tasks normal latency full, then minimal again (never off)" },
+    { 'K', "m", "KPI tier shown, one up: minimal gauge problems tasks normal latency full, then minimal (never off)" },
     { 'K', "u", "undo a degrade (tui.adapt=degrade): the requested KPI tier again" },
     { 'K', "p", "pause / resume live updates" },
     { 'K', "?", "toggle this help" },
@@ -3512,6 +3515,9 @@ static void tasks_columns(tui_view *v, int W)
     v->tcols = cols | lw << 16;
 }
 
+/* mu held: the tier the dashboard shows - what runs, or what 'm' stepped the view to below it */
+static int shown_tier(const gptps_tui *t) { return t->shown && t->shown < t->tier ? t->shown : t->tier; }
+
 /* rmu held: copy out under mu what the dashboard pane shows at `now` (see "render").
  * Layout first - which TASKS rows and RECENT records the terminal has room for - so that
  * only those are copied. `loop`: the live loop's frame, which clears `dirty`. *warn_plost:
@@ -3520,7 +3526,13 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
 {
     int R = v->R, W = v->W, i, k, n;
     uint64_t nx_rate = 0, nx_peak = 0, nx_clock, nx_adapt = 0, nx_src = 0, nx_arm = 0, nx_age;
+    int vt;                              /* the tier shown ('m'), and its parts: NULL above it */
+    const tui_event *p_prob; const tui_act *p_act; tui_task *p_tasks; const tui_slot *p_tab; const uint64_t *p_hist;
     mu_lock(&t->mu);
+    vt = shown_tier(t);
+    p_prob = vt >= TUI_T_PROBLEMS ? t->prob : NULL; p_tasks = vt >= TUI_T_TASKS ? t->tasks : NULL;
+    p_act = vt >= TUI_T_ACTIVITY ? t->act : NULL; p_tab = vt >= TUI_T_LATENCY ? t->tab : NULL;
+    p_hist = vt >= TUI_T_FULL ? t->hist : NULL;
     *warn_plost = 0;
     /* This frame shows the journals: what left them since the last one was not shown. */
     {
@@ -3553,7 +3565,7 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
         t->rate_n = 0; t->rate_head = 0;
         t->sp_peak = t->sp_prev = 0; t->sp_ms = now;
     }
-    v->tier = t->tier; v->kpi = t->kpi; v->mode = t->mode; v->refresh = t->cfg.refresh_ms;
+    v->kpi = TUI_LADDER[vt]; v->kpi_run = t->kpi; v->mode = t->mode; v->refresh = t->cfg.refresh_ms;
     v->color = t->cfg.color; v->uni = t->cfg.unicode; v->clock = t->clock;
     v->up_ms = now >= t->start_ms ? now - t->start_ms : 0;
     v->toast_on = status_live(t->status, t->status_ms, now);
@@ -3599,40 +3611,41 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
         v->alive = t->q > t->term ? t->q - t->term : 0;
         /* EXACT from the handle table (LATENCY+); '>=' while that is a lower bound (see
          * trk_lb); '~' from the counters, which cannot be exact (see `inflight`) */
-        v->gline = t->tier >= TUI_T_GAUGE;
+        v->gline = vt >= TUI_T_GAUGE;
         v->exact = t->tab != NULL; v->lb = t->trk_lb;
         v->inflt = v->exact ? t->g_run : t->inflight;
         v->pend = v->exact ? t->g_pend : (v->alive > v->inflt ? v->alive - v->inflt : 0);
-        v->peak = t->tier >= TUI_T_GAUGE ? peak_take(t, now, v->inflt, &nx_peak) : 0;
+        v->peak = vt >= TUI_T_GAUGE ? peak_take(t, now, v->inflt, &nx_peak) : 0;
     }
     v->miss = 0;
-    if (t->tier >= TUI_T_PROBLEMS && t->show_recent && t->prob_want && !t->prob) v->miss |= 1;
-    if (t->tier >= TUI_T_TASKS && t->show_tasks && !t->tasks)                    v->miss |= 2;
-    if (t->tier >= TUI_T_ACTIVITY && t->show_recent && t->act_want && !t->act)   v->miss |= 4;
-    if (t->tier >= TUI_T_LATENCY && !t->tab)                                     v->miss |= 8;
-    if (t->tier >= TUI_T_FULL && t->tasks && !t->hist)                           v->miss |= 16;
+    if (vt >= TUI_T_PROBLEMS && t->show_recent && t->prob_want && !p_prob) v->miss |= 1;
+    if (vt >= TUI_T_TASKS && t->show_tasks && !p_tasks)                    v->miss |= 2;
+    if (vt >= TUI_T_ACTIVITY && t->show_recent && t->act_want && !p_act)   v->miss |= 4;
+    if (vt >= TUI_T_LATENCY && !p_tab)                                     v->miss |= 8;
+    if (vt >= TUI_T_FULL && p_tasks && !p_hist)                            v->miss |= 16;
     v->l_folded = t->h_folded; v->l_untracked = t->h_untracked; v->l_plost = t->p_lost;
     v->l_trunc = t->h_trunc; v->l_nomem = t->h_nomem; v->fold_more = t->fold_more;
-    v->has_tasks = t->tasks != NULL; v->has_tab = t->tab != NULL;
+    v->has_tasks = p_tasks != NULL; v->has_tab = p_tab != NULL;
     /* the columns past the 80-wide row (77 + key), each only when the width has room for it:
      * max ms (9 columns, LATENCY and up) from 88, then the percentiles (21, FULL) */
-    v->mcols = t->tab != NULL && W >= 88;
-    v->pcols = t->hist && W >= (v->mcols ? 109 : 100);
+    v->mcols = p_tab != NULL && W >= 88;
+    v->pcols = p_hist && W >= (v->mcols ? 109 : 100);
     v->nfold = t->nfold; v->max_tasks = t->max_tasks; v->lat_cap = t->lat_cap;
     if (v->src == 1) {                   /* the TASKS rows are the source's: none of the own table's notes */
         v->has_tasks = t->show_tasks != 0; v->has_tab = 0; v->nfold = 0;
         v->mcols = v->src_lat && W >= 88; v->pcols = 0;
     }
     v->lat_untracked = t->lat_untracked; v->lat_unmatched = t->lat_unmatched;
-    v->has_rec = t->prob || t->act; v->act_on = t->act != NULL;
+    v->has_rec = p_prob || p_act; v->act_on = p_act != NULL;
     v->frame_unseen = t->frame_unseen;
+    if (v->has_rec && t->rec_s && (!t->keep_ms || now < t->start_ms + (uint64_t)t->rec_s * 1000u + t->keep_ms)) v->has_rec = 2;
     /* WAITS: the engine's counts are look_engine's; the notes, of the types this height can list */
     v->w_snz = v->look_on ? t->g_snz : 0;
     if (t->tab || !t->snz) v->w_delayed = 0;
     v->w_line = v->w_held || v->w_ext || v->w_snz || v->w_delayed;
     v->nnotes = v->notes_more = v->note_rows = 0;
-    for (i = 1, k = 0; v->look_on && t->tasks && v->src != 1 && i < t->ntasks && i <= R; ++i) {
-        const tui_task *tk = &t->tasks[i];
+    for (i = 1, k = 0; v->look_on && p_tasks && v->src != 1 && i < t->ntasks && i <= R; ++i) {
+        const tui_task *tk = &p_tasks[i];
         tui_note *o = &v->notes[v->nnotes];
         int why = 0;
         while (k < v->nlook && v->look[k].row < i) ++k;       /* both in row order */
@@ -3665,19 +3678,19 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
         if (srcrows) {
             want_rows = v->src_n > ((size_t)1 << 30) ? 1 << 30 : (int)v->src_n;
             tasks_hdr = 3;
-        } else if (t->tasks) {
-            tui_task *o = &t->tasks[0];
+        } else if (p_tasks) {
+            tui_task *o = &p_tasks[0];
             uint64_t oterm = o->finished + o->dead + o->dropped;
             other = t->nfold || o->started || o->failed || o->retried || oterm;   /* '(other)' once it counted something */
             want_rows = t->ntasks - 1 + other;
-            tasks_hdr = 3 + (t->nfold ? 1 : 0) + ((t->tab && (t->lat_untracked || t->lat_unmatched)) ? 1 : 0);
+            tasks_hdr = 3 + (t->nfold ? 1 : 0) + ((p_tab && (t->lat_untracked || t->lat_unmatched)) ? 1 : 0);
         }
         if (v->has_rec) {
             /* RECENT shows what the room has, up to every record both journals hold (1.15.0: at
              * most the larger journal's size, so on a tall terminal the successes pushed the
              * failures out of view) */
-            np = (int)ring_held(t->p_seq, t->p_base, t->prob ? t->pcap : 0);
-            na = (int)ring_held(t->a_seq, t->a_base, t->act ? t->acap : 0);
+            np = (int)ring_held(t->p_seq, t->p_base, p_prob ? t->pcap : 0);
+            na = (int)ring_held(t->a_seq, t->a_base, p_act ? t->acap : 0);
             want_rec = np + na;
         }
         /* A short terminal sheds, in this order: RECENT's lines past 3, TASKS rows past 3 ("+N
@@ -3705,7 +3718,7 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
         if (budget < 0) { v->lay |= LAY_NO_KPI; budget += 1; }
         if (budget < 0 && v->color) { v->lay |= LAY_NO_RULE; budget += 1; }
         if (tasks_hdr) budget -= tasks_hdr;
-        if (tasks_hdr && (srcrows || t->tasks)) {   /* TASKS first, leaving RECENT a few lines; "+N more" for the rest */
+        if (tasks_hdr && (srcrows || p_tasks)) {   /* TASKS first, leaving RECENT a few lines; "+N more" for the rest */
             int room = budget - rres, show;
             if (want_rows <= room) show = want_rows;
             else show = room - 1 > 0 ? room - 1 : 0;          /* one line says how many more */
@@ -3728,17 +3741,17 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
                 ++n;
             }
             for (i = 1, n = srcrows ? n : 0; !srcrows && i <= t->ntasks && n < show; ++i) {
-                tui_task *src = &t->tasks[i < t->ntasks ? i : 0];
+                tui_task *src = &p_tasks[i < t->ntasks ? i : 0];
                 const tui_ui *u = (src->ui >= 0 && src->ui < t->nui) ? &t->ui[src->ui] : NULL;
                 tui_vrow *o = &v->rows[n];
                 if (i == t->ntasks && !other) break;
                 copy_u8(o->label, sizeof o->label, u ? u->label : src->name);
                 o->hotkey = u ? u->hotkey : 0;
                 o->started = src->started; o->finished = src->finished; o->failed = src->failed;
-                o->dead = src->dead; o->dropped = src->dropped; o->lat_sum = src->lat_sum_ms; o->lat_max = src->lat_max_ms; o->lat_n = src->lat_n;
+                o->dead = src->dead; o->dropped = src->dropped; o->lat_sum = src->lat_sum_ms; o->lat_max = src->lat_max_ms; o->lat_n = p_tab ? src->lat_n : 0;
                 o->mem_peak = src->mem_peak; o->has_mem = src->mem_method[0] != 0;
                 if (v->pcols) {
-                    const uint64_t *hb = &t->hist[(size_t)(src - t->tasks) * TUI_HIST_B];
+                    const uint64_t *hb = &p_hist[(size_t)(src - p_tasks) * TUI_HIST_B];
                     hist_pct(hb, 50, o->pq[0], sizeof o->pq[0]); hist_pct(hb, 95, o->pq[1], sizeof o->pq[1]);
                     hist_pct(hb, 99, o->pq[2], sizeof o->pq[2]);
                 }
@@ -3767,18 +3780,18 @@ static void view_take(gptps_tui *t, tui_view *v, uint64_t now, int loop, uint64_
             for (k = 0, m = 0; k < t->scroll + shown && (ip < np || ia < na); ++k) {
                 int pi = ip < np ? (t->phead - 1 - ip + t->pcap * 2) % t->pcap : -1,
                     ai = ia < na ? (t->ahead - 1 - ia + t->acap * 2) % t->acap : -1;
-                int isp = pi >= 0 && (ai < 0 || t->prob[pi].ts >= t->act[ai].ts);
+                int isp = pi >= 0 && (ai < 0 || p_prob[pi].ts >= p_act[ai].ts);
                 if (isp) ++ip; else ++ia;
                 if (pres && !isp && ta >= shown - pres) { --k; continue; }   /* the room left is the problems' */
                 if (!isp) ++ta;
                 if (k < t->scroll || m >= shown) continue;
-                if (isp) v->recs[m] = t->prob[pi];
+                if (isp) v->recs[m] = p_prob[pi];
                 else {
-                    const tui_act *ra = &t->act[ai];
+                    const tui_act *ra = &p_act[ai];
                     tui_event *o = &v->recs[m];
                     o->ts = ra->ts; o->kind = ra->kind; o->handle = ra->handle; o->status = GPTPS_OK;
                     copy_u8(o->name, sizeof o->name,
-                            (ra->row >= 0 && t->tasks && ra->row < t->ntasks) ? t->tasks[ra->row].name
+                            (ra->row >= 0 && p_tasks && ra->row < t->ntasks) ? p_tasks[ra->row].name
                             : t->act_nm ? t->act_nm[ai] : "?");
                     o->why[0] = 0; o->tail_len = 0; o->tail_cut = 0;
                 }
@@ -4119,8 +4132,8 @@ static void tui_adapt(gptps_tui *t, uint64_t now)
                          (unsigned long long)(pane_to / 1000u), (unsigned)(pane_to / 100u % 10u));
             tui_logf(GPTPS_LOG_WARN, "gptps_tui: tui.adapt=degrade: pressure (%s) for %u windows in a row; shedding "
                      "%s%s - kpi %s requested, %s runs. Sticky: nothing comes back by itself; 'u', "
-                     "gptps_tui_set_kpi or a tui.kpi / tui.adapt write restores the request ('m' clears it too, "
-                     "stepping up from what runs)", wn, TUI_SHED_AFTER, sn, pn,
+                     "gptps_tui_set_kpi or a tui.kpi / tui.adapt write restores the request ('m' does too when "
+                     "it steps above what runs)", wn, TUI_SHED_AFTER, sn, pn,
                      kpi_str(a.kpi_req), kpi_str(TUI_LADDER[eff]));
         } else {
             char pn[160];
@@ -4328,7 +4341,9 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
         size_t kp = 0;
         int k, nm = 0;
         char sn[sizeof v->src_name * 2];
-        snprintf(kl, sizeof kl, "kpi:%s mode:%s refresh:%ums%s%s", kpi_str(v->kpi), mode_str(v->mode), v->refresh,
+        snprintf(kl, sizeof kl, "kpi:%s%s%s%s mode:%s refresh:%ums%s%s", kpi_str(v->kpi),
+                 v->kpi != v->kpi_run ? " (collecting " : "", v->kpi != v->kpi_run ? kpi_str(v->kpi_run) : "",
+                 v->kpi != v->kpi_run ? ")" : "", mode_str(v->mode), v->refresh,
                  v->src ? " source:" : "", v->src ? tui_cl(v->src_name, sn, sizeof sn) : "");
         if (!(v->lay & LAY_NO_KPI)) pos = appendf(buf, cap, pos, "%s%.*s%s\n", D, (int)u8_fit(kl, W - 1), kl, X);
         if (v->src == 2) {               /* never silent: what this frame shows instead */
@@ -4459,7 +4474,10 @@ static size_t dash_format(const gptps_tui *t, tui_view *v, char *buf, size_t cap
                                          R, lost, X);
         else               pos = appendf(buf, cap, pos, "\n%sRECENT%s%s%s%s%s%s%s\n", B, X, R, lost, X,
                                          D, v->act_on ? "" : "  problems only", X);
-        if (!v->nrec && v->keep_ms) {    /* AGE: empty because it was cleaned, not because nothing ran */
+        if (!v->nrec && v->has_rec == 2) {    /* empty because the journal is new: what ran before is not in it */
+            static const char *const nl = "  started empty when switched on or resized; nothing since";
+            pos = appendf(buf, cap, pos, "%s%.*s%s\n", D, (int)u8_fit(nl, W - 1), nl, X);
+        } else if (!v->nrec && v->keep_ms) {   /* AGE: empty because it was cleaned, not because nothing ran */
             char kl[96];
             uint64_t ks = v->keep_ms / 1000u;
             if (ks % 3600u == 0) snprintf(kl, sizeof kl, "  nothing in the last %llu h (tui.recent_keep_s)", (unsigned long long)(ks / 3600u));
@@ -4572,7 +4590,7 @@ static void look_engine(gptps_tui *t, tui_view *v, uint64_t now)
     int i, n = 0, gone = 0, blind;
     mu_lock(&t->mu);
     v->look_at = 0;
-    v->look_on = t->tier >= TUI_T_GAUGE && v->src == 0;
+    v->look_on = shown_tier(t) >= TUI_T_GAUGE && v->src == 0;
     evs = t->q + t->s + t->fail + t->retr + t->snz + t->term;   /* moves with every event of an item's life */
     if (evs != v->look_evs) v->look_chg = (uint32_t)now;
     blind = t->look_blind;
@@ -4585,7 +4603,7 @@ static void look_engine(gptps_tui *t, tui_view *v, uint64_t now)
         mu_unlock(&t->mu);
         return;
     }
-    for (i = 1; t->tasks && i < t->ntasks && i <= v->R && n < TUI_LOOKS; ++i)
+    for (i = 1; shown_tier(t) >= TUI_T_TASKS && t->tasks && i < t->ntasks && i <= v->R && n < TUI_LOOKS; ++i)
         if (t->tasks[i].wait_h) { v->look[n].h = t->tasks[i].wait_h; v->look[n].row = i; v->look[n++].why = 0; }
     every = t->cfg.pane_refresh_ms > 0 ? (uint64_t)t->cfg.pane_refresh_ms : 2000u;
     mu_unlock(&t->mu);
@@ -5259,10 +5277,20 @@ int gptps_tui_press(gptps_tui *t, int key)
         return 1;
     }
     free(plc);
-    if (key == 'm' || key == 'M') {                 /* cycle KPI level (configure cost live) */
-        /* one tier up the ladder, and from FULL back to MINIMAL: never into OFF */
-        int nk; mu_lock(&t->mu); nk = TUI_LADDER[t->tier >= TUI_T_FULL ? TUI_T_COUNT : t->tier + 1]; mu_unlock(&t->mu);
-        {
+    if (key == 'm' || key == 'M') {                 /* cycle the KPI level shown */
+        /* One tier up the ladder, and from FULL back to MINIMAL: never into OFF. A tier at or
+         * below what runs only changes what is SHOWN: a key never frees the journals or the
+         * TASKS counts (tui.kpi does). A tier above it has to be collected first. */
+        int nt, nk, run;
+        mu_lock(&t->mu);
+        nt = shown_tier(t);
+        nt = nt >= TUI_T_FULL ? TUI_T_COUNT : nt + 1;
+        nk = TUI_LADDER[nt]; run = t->tier;
+        if (nt <= run) { t->shown = (short)(nt < run ? nt : 0); tui_touch(t); }
+        mu_unlock(&t->mu);
+        if (nt < run) toast(t, "kpi -> %s (shown; %s is still collected)", kpi_str(nk), kpi_str(TUI_LADDER[run]));
+        else if (nt == run) toast(t, "kpi -> %s", kpi_str(nk));
+        else {
             gptps_status st = gptps_tui_set_kpi(t, (gptps_tui_kpi)nk);
             if (st == GPTPS_OK) toast(t, "kpi -> %s", kpi_str(nk));
             else if (st == GPTPS_E_INVAL) toast(t, "kpi stays: %s is over tui.budget_kb (see the log)", kpi_str(nk));
@@ -6829,6 +6857,7 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
     if (nw.prob) {
         int k = carry ? ring_carry(nw.prob, w.prob, old.prob, o_pcap, o_phead, o_pheld, sizeof(tui_event)) : 0;
         t->prob = nw.prob; t->pcap = w.prob; t->phead = k % w.prob; t->p_base = t->p_seq; nw.prob = NULL;
+        if (!k) t->rec_s = (uint32_t)((TUI_NOW_MS() - t->start_ms) / 1000u) + 1u;
         if (k) ring_kept(t->p_seq, o_pseen, k, &t->p_seen, &t->p_base, &t->p_lost, &t->drop_pend);
     }
     if (nw.act) {
@@ -6839,6 +6868,7 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
             k = ring_carry(nw.act, w.act, old.act, o_acap, o_ahead, o_aheld, sizeof(tui_act));
         if (k && o_anm && !ring_carry(nw.act_nm, w.act, old.act_nm, o_acap, o_ahead, o_aheld, TUI_ACT_NAME)) k = 0;
         t->act = nw.act; t->acap = w.act; t->ahead = k % w.act; t->a_base = t->a_seq; nw.act = NULL;
+        if (!k) t->rec_s = (uint32_t)((TUI_NOW_MS() - t->start_ms) / 1000u) + 1u;
         if (!t->tasks) { t->act_nm = nw.act_nm; nw.act_nm = NULL; }      /* else rows name them: not needed */
         if (k) ring_kept(t->a_seq, o_aseen, k, &t->a_seen, &t->a_base, &t->a_lost, &t->drop_pend);
     }
@@ -6885,7 +6915,7 @@ static gptps_status tui_reconfig(gptps_tui *t, int lvl, int win, int plines, int
                       pos ? " and " : "", (unsigned long)hist_bytes(w.max_tasks));
     }
     t->kpi = TUI_LADDER[tier];          /* what runs; kpi_req what was asked for */
-    t->tier = tier;
+    t->tier = (short)tier;
     tui_touch(t);
     /* Published LAST: tui_on_event reads this without the lock, so everything it
      * guards must already be consistent before the event path is allowed back in. */
@@ -7105,7 +7135,7 @@ gptps_tui *gptps_tui_install(gptps *e, const gptps_tui_config *cfg)
         tui_destroy(t);
         return NULL;
     }
-    mu_lock(&t->mu); t->observing = 1; mu_unlock(&t->mu);
+    mu_lock(&t->mu); t->observing = 1; t->rec_s = 0; mu_unlock(&t->mu);   /* the first journals: nothing ran before */
     trk_resync(t, 1);              /* only now: an item queued before this is missed by the table */
     look_seen(t);
     tui_register_settings(e, t);   /* expose tui.refresh_ms / kpi / mode / latency_window / recent / activity */
@@ -7192,6 +7222,11 @@ static gptps_status tui_set_kpi_q(gptps_tui *t, gptps_tui_kpi level, int quiet)
     st = tui_reconfig(t, (int)level, 0, -1, -1, TUI_RC_UNSHED | (quiet ? TUI_RC_QUIET : 0), what, sizeof what);
                                          /* build what the tier needs, free the rest;
                                           * the operator's word: nothing shed */
+    if (st != GPTPS_E_INVAL) {           /* taken: the dashboard shows what it collects again */
+        mu_lock(&t->mu);
+        if (t->shown) { t->shown = 0; tui_touch(t); }
+        mu_unlock(&t->mu);
+    }
     {
         char who[48], set[48];
         snprintf(who, sizeof who, "gptps_tui_set_kpi(%s)", kpi_str(level));

@@ -17,6 +17,8 @@
  *  5) RECENT's age limit: lines leave both journals in time, the totals and TASKS stay, none
  *     is counted lost - and what was overwritten unseen still is; 0 keeps them; health; a
  *     resize; the frame's own deadline; the setting saved, read back, refused out of range
+ *  9) (1.18.1) 'm' steps what is shown and keeps what was collected; an empty RECENT says when
+ *     its log started empty, not that nothing ran
  *  6) frames fit: progress and waits on many wide-named types, a grid of terminal sizes
  *  7) a last frame between gptps_shutdown and gptps_tui_close does not ask the engine; a body
  *     that turns pending long after its STARTED (no event) is still found
@@ -692,6 +694,64 @@ static void test_threads(void)
     gptps_tui_close(t);
 }
 
+/* 9) */
+static void test_m_key(void)
+{
+    static const char *const NM[] = { "minimal", "gauge", "problems", "tasks", "normal", "latency" };
+    gptps *e = open_manual(1, 1u << 20); gptps_tui *t;
+    static char before[sizeof frame];
+    uint64_t T0 = 9000000;
+    char want[64], v[32];
+    int i, w, h;
+    tui_fake_ms = T0;
+    t = install(e, GPTPS_TUI_KPI_FULL);
+    CHECK(gptps_settings_set(e, "tui.recent_keep_s", "600") == GPTPS_OK);
+    CHECK(has(t, "nothing in the last 10 min") && hasnt(t, "started empty"));
+    tui_fake_ms = T0 + 1000;
+    emit(t, GPTPS_EV_QUEUED, "good", 1, T0); emit(t, GPTPS_EV_STARTED, "good", 1, T0);
+    emit(t, GPTPS_EV_FINISHED, "good", 1, T0 + 40);
+    emit(t, GPTPS_EV_FAILED, "bad", 2, T0 + 50);
+    render(t); memcpy(before, frame, sizeof before);
+    for (i = 0; i < 6; ++i) {
+        CHECK(gptps_tui_press(t, 'm') == 3);
+        t->status[0] = 0;                                     /* its toast */
+        snprintf(want, sizeof want, "kpi:%s (collecting full) mode:", NM[i]);
+        CHECK(has(t, want) && health(t).kpi == GPTPS_TUI_KPI_FULL && has(t, "finished 1"));
+        CHECK((strstr(frame, " peak ") != NULL) == (i >= 1));
+        CHECK((strstr(frame, "FAILED   bad") != NULL) == (i >= 2) && (strstr(frame, "problems only") != NULL) == (i == 2 || i == 3));
+        CHECK((strstr(frame, "TASKS") != NULL) == (i >= 3));
+        CHECK((strstr(frame, "FINISHED good") != NULL) == (i >= 4));
+        CHECK((strstr(frame, "max ms") != NULL) == (i >= 5) && strstr(frame, "p50") == NULL && strstr(frame, "no memory") == NULL);
+        CHECK((strstr(frame, "40.0") != NULL) == (i >= 5));   /* avg ms is LATENCY's */
+        CHECK(gptps_settings_get(e, "tui.kpi", v, sizeof v) == GPTPS_OK && !strcmp(v, "full"));   /* what 'w' saves */
+        for (w = 20; w <= 130; w += 11) for (h = 5; h <= 40; h += 5) {      /* it fits everywhere */
+            const char *c; int rows = 0;
+            t->cols = w; t->rows = h; render(t);
+            for (c = frame; (c = strchr(c, '\n')) != NULL; ++c) ++rows;
+            if (rows > h - 1) { CHECK(!"the frame fits"); printf("%s %dx%d: %d rows\n", NM[i], w, h, rows); }
+        }
+        t->cols = 120; t->rows = 50;
+    }
+    emit(t, GPTPS_EV_FINISHED, "later", 3, T0 + 1000);        /* collected while something less is shown */
+    CHECK(gptps_tui_press(t, 'm') == 3); t->status[0] = 0;
+    CHECK(has(t, "FINISHED later") && has(t, "FINISHED good") && has(t, "FAILED   bad") && hasnt(t, "collecting"));
+    CHECK(strstr(before, "FINISHED good") != NULL && has(t, "p50") && has(t, "40.0"));
+    /* a setting does lower what is collected, and ends the view; back up, RECENT says it is new */
+    gptps_tui_press(t, 'm');
+    CHECK(gptps_settings_set(e, "tui.kpi", "gauge") == GPTPS_OK);
+    CHECK(has(t, "kpi:gauge mode:") && health(t).kpi == GPTPS_TUI_KPI_GAUGE && t->act == NULL && t->tasks == NULL);
+    tui_fake_ms = T0 + 5000;
+    for (i = 0; i < 5; ++i) gptps_tui_press(t, 'm');           /* above what runs: it is collected */
+    CHECK(health(t).kpi == GPTPS_TUI_KPI_FULL);
+    CHECK(has(t, "started empty when switched on or resized; nothing since") && hasnt(t, "nothing in the last"));
+    tui_fake_ms = T0 + 6000 + 600000;                          /* now it is true */
+    CHECK(has(t, "nothing in the last 10 min") && hasnt(t, "started empty"));
+    CHECK(gptps_tui_set_kpi(t, GPTPS_TUI_KPI_OFF) == GPTPS_OK && gptps_tui_press(t, 'm') == 3);
+    CHECK(health(t).kpi == GPTPS_TUI_KPI_MINIMAL);
+    tui_fake_ms = 0;
+    done(e, t);
+}
+
 int main(void)
 {
     test_progress();
@@ -699,6 +759,7 @@ int main(void)
     test_hold();
     test_submit_ext();
     test_age();
+    test_m_key();
     test_fit();
     test_look();
     test_threads();

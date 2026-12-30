@@ -7,6 +7,20 @@ the release version and is documented in `include/gptps.h`.
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-30
+
+Dashboard fixes: a key press no longer erases the log. No core change: the ABI stays 2.12,
+and nothing asks for a change in an existing host.
+
+### Fixed
+
+- **The dashboard's `m` key no longer erases RECENT and the TASKS counts.** It now changes
+  only what is shown, and the line says so: `kpi:minimal (collecting full)`. A level above
+  the one collected is still collected from then on. To collect less and free the memory,
+  set `tui.kpi`.
+- **An empty RECENT no longer claims that nothing ran.** After the log is switched on or
+  resized it says that it started empty, instead of "nothing in the last 10 min".
+
 ## [1.18.0] - 2026-12-29
 
 A new add-on, `gptps_failsafe`, feeds a hardware watchdog only while the critical work gets
