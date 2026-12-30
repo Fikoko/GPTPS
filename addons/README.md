@@ -1220,7 +1220,7 @@ enabled automatically). Panes/metrics:
 
 - **Cost is a budgeted knob** — the dashboard runs on the engine's worker threads, so
   its own CPU/RAM is tunable **at runtime**:
-  - **KPI tier** (`gptps_tui_set_kpi`, `tui.kpi`, or `m` live) — a ladder, each tier the
+  - **KPI tier** (`gptps_tui_set_kpi` or `tui.kpi`; `m` steps what is shown) — a ladder, each tier the
     one below plus exactly one layer, in order of what it costs per event:
 
     | tier | `tui.kpi` | adds | per event | measured | memory it adds (default) |
@@ -1254,9 +1254,12 @@ enabled automatically). Panes/metrics:
     up: it is allocated with the lock released, swapped in under it, and **freed when you
     drop below its tier** (the per-task counts start again when the table is rebuilt); the
     event path never allocates. `cfg.show_tasks` / `cfg.show_recent` < 0 also stop
-    collecting what they hide. `m` steps **up** the ladder, `minimal` → `gauge` → … →
+    collecting what they hide. `m` steps what is **shown** up the ladder, `minimal` → `gauge` → … →
     `full`, then back to `minimal` — never *into* `off`, so a stray keypress cannot blind
-    the dashboard (from `off` it goes to `minimal`).
+    the dashboard (from `off` it goes to `minimal`). Below the tier that runs it changes the
+    view only (1.18.1): the RECENT log and the TASKS counts are kept, and the line reads
+    `kpi:minimal (collecting full)`. Above it, it raises the tier. To collect less, set
+    `tui.kpi`.
   - **Latency window** (`gptps_tui_set_latency_window`, or `tui.latency_window`): the
     live handles the **handle table** of `latency` and `full` tracks (1.11: a hash table, one hash operation
     an event at any size; 64 KiB at the default 1024, 64 MiB at the 1<<20 cap). Size it
@@ -1387,7 +1390,7 @@ enabled automatically). Panes/metrics:
     -activity -percentiles (pressure: render) - 'u' restores full`. Only an operator clears
     it (and the pane interval goes back to `pane_refresh_ms`): `u`, `gptps_tui_set_kpi` (any
     level), a `tui.kpi` write, `gptps_tui_set_adapt` or a `tui.adapt` write build the request
-    again; `m` clears it too but steps up one tier from what runs (`full` degraded to
+    again; `m` clears it too when it steps above what runs (`full` degraded to
     `problems`, then `m`, gives `tasks`).
 - **A memory budget: `tui.budget_kb`** (1.13; `cfg.budget_kb`, `gptps_tui_set_budget_kb`; 0,
   the default, is none). What the dashboard holds is computed by an exact formula from its
@@ -1491,7 +1494,7 @@ enabled automatically). Panes/metrics:
 - **Ordering:** `gptps_tui_close()` after `gptps_shutdown()`.
 
 Live keys: hotkeys submit their task (a refused submit says why) · `k`/`j` scroll ·
-`m` steps the KPI tier up, `minimal` → `gauge` → `problems` → `tasks` → `normal` →
+`m` steps the KPI tier shown up, `minimal` → `gauge` → `problems` → `tasks` → `normal` →
 `latency` → `full` → `minimal` (the rule: up one tier, wrapping to `minimal`, never into
 `off`; from `off` it goes to `minimal`) · `u` undoes a degrade (the requested tier
 again) · `p` pauses/resumes · `s` settings · `t` tasks ·

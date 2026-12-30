@@ -2252,7 +2252,8 @@ static void test_ladder_names(void)
     CHECK(gptps_tui_set_kpi(t, GPTPS_TUI_KPI_OFF) == GPTPS_OK);
     for (i = 0; i < sizeof up / sizeof up[0]; ++i) {
         CHECK(gptps_tui_press(t, 'm') == 3);
-        CHECK(t->kpi == up[i]);
+        /* below what runs only the view steps (1.18.1): what is collected never goes down */
+        CHECK(TUI_LADDER[shown_tier(t)] == up[i] && t->kpi == (i < 7 ? up[i] : GPTPS_TUI_KPI_FULL));
         CHECK(t->kpi != GPTPS_TUI_KPI_OFF);
     }
     for (i = 0; i < 40; ++i) { gptps_tui_press(t, 'm'); CHECK(t->kpi != GPTPS_TUI_KPI_OFF); }
@@ -3885,10 +3886,14 @@ static void test_adapt_degrade(void)
             case 0: CHECK(gptps_tui_set_kpi(t, GPTPS_TUI_KPI_FULL) == GPTPS_OK); break;     /* the same level */
             case 1: CHECK(gptps_settings_set(e, "tui.kpi", "full") == GPTPS_OK); break;
             case 2: CHECK(gptps_settings_set(e, "tui.adapt", "degrade") == GPTPS_OK); break;
-            default: CHECK(gptps_tui_press(t, 'm') == 3); break;                         /* FULL wraps to minimal */
+            default: CHECK(gptps_tui_press(t, 'm') == 3); break;                         /* FULL shows minimal */
+        }
+        if (k == 3) {   /* 1.18.1: only the view; what was shed stays shed until an operator's word on the tier */
+            CHECK(t->shed == GPTPS_TUI_SHED_ACTIVITY && t->kpi == GPTPS_TUI_KPI_FULL && shown_tier(t) == TUI_T_COUNT);
+            CHECK(gptps_tui_press(t, 'u') == 3 && shown_tier(t) == TUI_T_FULL);
         }
         CHECK(t->shed == 0 && health(t).pressure_windows == 0);
-        CHECK(k == 3 ? t->kpi == GPTPS_TUI_KPI_MINIMAL : (t->kpi == GPTPS_TUI_KPI_FULL && t->act != NULL));
+        CHECK(t->kpi == GPTPS_TUI_KPI_FULL && t->act != NULL);
     }
     /* REQUESTED settings stay requested: tui.activity reads back while its journal is shed */
     CHECK(gptps_tui_set_kpi(t, GPTPS_TUI_KPI_NORMAL) == GPTPS_OK);

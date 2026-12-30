@@ -9,9 +9,9 @@
  * 'export' reports how far it is (gptps_progress) and 'check' waits for something outside
  * the engine by snoozing: the "now:" line under TASKS shows both. In the tasks pane, [h]
  * holds a type's queued work and releases it. RECENT forgets lines after ten minutes.
- * `m` steps up the KPI ladder (minimal, gauge, problems, tasks, normal, latency,
- * full, then minimal again) - how much the dashboard computes - at runtime, so
- * its own CPU/RAM cost is tunable live; `s` opens a live editor over the unified
+ * `m` steps how much is shown up the KPI ladder (minimal, gauge, problems, tasks,
+ * normal, latency, full, then minimal again) and keeps what was collected; the setting
+ * tui.kpi sets how much is collected, and so its own CPU/RAM cost; `s` opens a live editor over the unified
  * settings registry (navigate with j/k, Enter to edit, w to save).
  *
  * On a terminal it also keeps a statistics history, one JSON line every few seconds, in
