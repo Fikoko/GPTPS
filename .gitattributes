@@ -2,3 +2,5 @@
 # CRLF - core.autocrlf, which Windows runners set - would replay other inputs than
 # the ones the fuzzers kept.
 tests/fuzz/corpus/** -text
+# Compared byte for byte with what tools/gptps_config_header writes (config_header_current).
+tests/config_header_gen.h text eol=lf

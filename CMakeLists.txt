@@ -1762,22 +1762,26 @@ endif()
 endif()
 
 # tools/gptps_config_header: a config file as a C header, for a device with no file
-# system. The test compiles the header it makes and holds the engine it sets up to the
-# one gptps_open makes from the file. The tool runs during the build, so not in a cross
-# build that has no way to run it.
-if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+# system. test_config_header compiles tests/config_header_gen.h, which the tool made from
+# tests/config_header.toml, and holds the engine it sets up to the one gptps_open makes
+# from the file. The header is checked in, and config_header_current fails while it is not
+# what the tool writes: the build itself never runs the tool, so a cross build needs no
+# emulator. To renew it: gptps_config_header --name dev tests/config_header.toml
+# tests/config_header_gen.h
 add_executable(gptps_config_header tools/gptps_config_header.c)
 target_include_directories(gptps_config_header
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(gptps_config_header PRIVATE gptps)
 set(GPTPS_CFGH_DIR ${CMAKE_CURRENT_BINARY_DIR}/config_header)
 file(MAKE_DIRECTORY ${GPTPS_CFGH_DIR})
-add_custom_command(OUTPUT ${GPTPS_CFGH_DIR}/config_header_gen.h
-    COMMAND gptps_config_header --name dev ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_header.toml
-            ${GPTPS_CFGH_DIR}/config_header_gen.h
-    DEPENDS gptps_config_header ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_header.toml)
-add_executable(test_config_header tests/test_config_header.c ${GPTPS_CFGH_DIR}/config_header_gen.h)
-target_include_directories(test_config_header PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${GPTPS_CFGH_DIR})
+add_test(NAME config_header_write COMMAND gptps_config_header --name dev
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_header.toml ${GPTPS_CFGH_DIR}/now.h)
+add_test(NAME config_header_current COMMAND ${CMAKE_COMMAND} -E compare_files
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_header_gen.h ${GPTPS_CFGH_DIR}/now.h)
+set_tests_properties(config_header_write PROPERTIES TIMEOUT 30 FIXTURES_SETUP config_header_now)
+set_tests_properties(config_header_current PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED config_header_now)
+add_executable(test_config_header tests/test_config_header.c)
+target_include_directories(test_config_header PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(test_config_header PRIVATE gptps)
 target_compile_definitions(test_config_header PRIVATE
     CONFIG_HEADER_TOML="${CMAKE_CURRENT_SOURCE_DIR}/tests/config_header.toml")
@@ -1795,7 +1799,6 @@ set_tests_properties(config_header_refuses_bad PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "did you mean limits.max_intake_depth.*no header written")
 set_tests_properties(config_header_refuses_addons PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "Empty the list first")
-endif()
 
 # docs/CONFIG.md is generated from the settings registry (tools/gptps_config_reference.c);
 # this fails while the two disagree. It reads the shipped add-ons' keys too, so it
