@@ -464,7 +464,8 @@ task costs of them, and every task's policy. It is read once, at open, and again
 when you call `gptps_settings_reload`; nothing in it costs anything per task. The live
 tools — the settings API and the [dashboard](#live-terminal-dashboard) — are there when
 you want them: an engine that never installs the `tui` add-on runs no dashboard and no
-observer for it.
+observer for it. A device with no file system takes the same file as a C header:
+`tools/gptps_config_header` writes it ([docs/HAL.md](docs/HAL.md#no-file-system)).
 
 **Reload and save.** `gptps_settings_reload(e, NULL)` re-reads the file with the same
 checks. A file that does not parse changes nothing; otherwise every valid value is
@@ -1141,6 +1142,7 @@ gptps/
 ├── tests/               ← CTest suite (`ctest -N` counts it) + consumer/ (an out-of-tree find_package consumer)
 ├── tools/
 │   ├── amalgamate.sh    single-file gptps.c + gptps.h, and one .c/.h pair per add-on
+│   ├── gptps_config_header.c  a config file as a C header, for a device with no files
 │   ├── gptps_conformance.c  prove a binary plug-in before you ship it (installs to bin/)
 │   └── check_addon_coverage.sh  every add-on is built, obtainable and documented
 ├── CMakeLists.txt
@@ -1195,7 +1197,7 @@ and an amalgamation pair, so you can take a subset without cloning.
 
 At a glance: **76** public functions · **ABI 2.12** (append-only; 2.0 was the first
 and, by design, the last breaking change) · **23** add-on modules + 1 example binary
-plug-in · **187** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
+plug-in · **193** tests · **14** CI runs (13 job definitions; `build-test` is a 2-way
 matrix), every one required to pass - and a release tag publishes nothing until all of
 them have passed at that tag (`release.yml` runs `ci.yml` as its gate).
 

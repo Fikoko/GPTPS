@@ -1,0 +1,48 @@
+# What tests/test_config_header.c turns into a header: every kind of key a file has.
+addons = []
+
+[limits]
+max_concurrent_tasks = 3
+max_memory_gb = 5.5            # past 32 bits
+max_intake_depth = 77
+max_dead_letters = 0           # no limit: the file's 0, not gptps_config's
+shutdown_grace_ms = 0
+
+[bounded]
+max_items = 16
+max_payload_bytes = 64
+max_result_bytes = 32
+
+[scheduler]
+reserve_after_skips = 3
+
+[measure]
+inproc_cpu = true
+
+[resources]
+gpu = 5000000000
+"odd name" = 2
+
+[task_defaults]
+max_retries = 4
+priority = -7
+
+[tasks.alpha]
+timeout_seconds = 9
+on_failure = "drop"
+priority = 12
+
+[tasks."resize v2"]
+max_retries = 1
+
+[tasks."resize v2".resources]
+gpu = 3
+
+[app]
+high = 90                      # refused while app.limit is still 50: applied on the second pass
+limit = 100
+ratio = 0.25
+text = "a \"quoted\" back\\slash, a trigraph ??/ and \u00fc1"
+
+[tui]
+kpi = "minimal"
